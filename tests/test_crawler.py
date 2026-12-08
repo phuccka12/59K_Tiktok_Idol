@@ -1,0 +1,668 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from openpyxl import load_workbook
+from TikTokLive.proto import BadgeSceneType, BadgeStruct, CombineBadgeStruct, PrivilegeLogExtra
+from TikTokLiveProto.v3.webcast.model import UserHonor
+from TikTokLiveProto.v3.webcast.model.base import ImageModel
+from TikTokLiveProto.v3.webcast.model.base.user import FollowInfo, User
+
+from src.clipboard_watcher import extract_tiktok_usernames_from_text
+from src.discoverer import (
+    DiscoveredLiveRoom,
+    extract_live_usernames_from_hrefs,
+    extract_rooms_from_feed_json,
+    save_discovered_to_idols_file,
+)
+from src.enricher import _merge_public_data, _parse_public_profile_html
+from src.extractor import (
+    extract_cohost_opponents,
+    extract_contacts_from_bio,
+    extract_fan_club_level,
+    extract_gifter_level,
+    extract_pk_opponents,
+    extract_user_profile,
+    matches_level_range,
+    normalize_tiktok_username,
+)
+from src.foreign_filter import classify_user_nationality, matches_foreign_filter
+from src.models import UserProfile
+from src.storage import ProfileStorage
+
+
+def test_normalize_tiktok_username() -> None:
+    assert normalize_tiktok_username("@idol_vn") == "idol_vn"
+    assert normalize_tiktok_username("idol_vn") == "idol_vn"
+    assert normalize_tiktok_username("https://www.tiktok.com/@idol_vn/live") == "idol_vn"
+    assert normalize_tiktok_username("https://www.tiktok.com/@idol_vn?lang=vi") == "idol_vn"
+    assert normalize_tiktok_username("tiktok.com/@idol_vn/live") == "idol_vn"
+    assert normalize_tiktok_username("   ") == ""
+
+
+def test_matches_level_range_21_to_27() -> None:
+    assert matches_level_range(None, 21, 27) is False
+    assert matches_level_range(20, 21, 27) is False
+    assert matches_level_range(21, 21, 27) is True
+    assert matches_level_range(24, 21, 27) is True
+    assert matches_level_range(27, 21, 27) is True
+    assert matches_level_range(28, 21, 27) is False
+
+
+def test_extract_profile_from_real_v3_proto_user_grade_badge() -> None:
+    user = User(
+        id=123456789,
+        display_id="vip_viewer_25",
+        nickname="VIP Viewer 25",
+        bio_description="Thich xem live idol",
+        sec_uid="MS4wLjABAAAA_test",
+        verified=False,
+        follow_info=FollowInfo(follower_count=1500, following_count=120),
+        avatar_large=ImageModel(url_list=["https://cdn.example.com/avatar.jpg"]),
+        badge_list=[
+            BadgeStruct(
+                scene_type=BadgeSceneType.USER_GRADE,
+                privilege_log_extra=PrivilegeLogExtra(level="25"),
+            ),
+            BadgeStruct(
+                scene_type=BadgeSceneType.FANS,
+                privilege_log_extra=PrivilegeLogExtra(level="12"),
+            ),
+            BadgeStruct(
+                scene_type=BadgeSceneType.ADMIN,
+            ),
+        ],
+    )
+
+    level, source = extract_gifter_level(user)
+    assert level == 25
+    assert "user_grade" in source
+    assert extract_fan_club_level(user) == 12
+
+    profile = extract_user_profile(user, idol_username="idol_abc", event_type="join")
+    assert profile is not None
+    assert profile.user_id == "123456789"
+    assert profile.username == "vip_viewer_25"
+    assert profile.nickname == "VIP Viewer 25"
+    assert profile.profile_url == "https://www.tiktok.com/@vip_viewer_25"
+    assert profile.gifter_level == 25
+    assert profile.fan_club_level == 12
+    assert profile.follower_count == 1500
+    assert profile.following_count == 120
+    assert profile.avatar_url == "https://cdn.example.com/avatar.jpg"
+    assert profile.is_moderator is True
+    assert matches_level_range(profile.gifter_level, 21, 27) is True
+
+
+def test_extract_gifter_level_from_combine_badge_and_pay_grade() -> None:
+    user_combine = User(
+        id=222,
+        display_id="viewer_combine",
+        badge_list=[
+            BadgeStruct(
+                scene_type=BadgeSceneType.USER_GRADE,
+                combine=CombineBadgeStruct(str="27"),
+            )
+        ],
+    )
+    lvl_c, src_c = extract_gifter_level(user_combine)
+    assert lvl_c == 27
+    assert "combine.str" in src_c
+
+    user_pay = User(
+        id=333,
+        display_id="viewer_pay_grade",
+        pay_grade=UserHonor(level=21),
+    )
+    lvl_p, src_p = extract_gifter_level(user_pay)
+    assert lvl_p == 21
+    assert src_p == "pay_grade.level"
+
+    # Trường hợp tương thích schema cũ (badge_scene + log_extra)
+    legacy_user = SimpleNamespace(
+        id=444,
+        unique_id="legacy_23",
+        badges=[
+            SimpleNamespace(
+                badge_scene="BADGE_SCENE_TYPE_USER_GRADE",
+                log_extra=SimpleNamespace(level="23"),
+            )
+        ],
+    )
+    lvl_l, _ = extract_gifter_level(legacy_user)
+    assert lvl_l == 23
+
+
+def test_extract_pk_opponents() -> None:
+    fake_event = SimpleNamespace(
+        anchors_info=[
+            SimpleNamespace(
+                value=SimpleNamespace(
+                    user=SimpleNamespace(display_id="idol_goc", room_id=1001)
+                )
+            ),
+            SimpleNamespace(
+                value=SimpleNamespace(
+                    user=SimpleNamespace(display_id="idol_pk_doi_thu", room_id=2002)
+                )
+            ),
+            SimpleNamespace(
+                value=SimpleNamespace(
+                    user=SimpleNamespace(display_id="idol_pk_doi_thu", room_id=2002)
+                )
+            ),
+        ]
+    )
+    opponents = extract_pk_opponents(fake_event, current_idol="@idol_goc")
+    assert opponents == [("idol_pk_doi_thu", 2002)]
+
+
+def test_public_profile_html_enrichment() -> None:
+    payload = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.user-detail": {
+                "userInfo": {
+                    "user": {
+                        "nickname": "Ten Moi",
+                        "signature": "Bio cong khai",
+                        "secUid": "SEC_123",
+                        "avatarLarger": "https://cdn.example.com/large.jpg",
+                        "verified": True,
+                    },
+                    "stats": {
+                        "followerCount": 9876,
+                        "followingCount": 54,
+                        "heartCount": 123456,
+                        "videoCount": 42,
+                    },
+                }
+            }
+        }
+    }
+    html = (
+        '<html><head><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+        + json.dumps(payload)
+        + "</script></head></html>"
+    )
+    parsed = _parse_public_profile_html(html)
+    assert parsed is not None
+
+    profile = UserProfile(user_id="1", username="demo_user", gifter_level=22)
+    _merge_public_data(profile, parsed)
+    assert profile.bio == "Bio cong khai"
+    assert profile.follower_count == 9876
+    assert profile.heart_count == 123456
+    assert profile.video_count == 42
+    assert profile.verified is True
+
+
+def test_storage_upsert_dedupe_and_exports(tmp_path: Path) -> None:
+    db_path = tmp_path / "users.db"
+    storage = ProfileStorage(db_path)
+    try:
+        p1 = UserProfile(
+            user_id="1001",
+            username="viewer_a",
+            nickname="Viewer A",
+            gifter_level=22,
+            follower_count=500,
+            idol_username="idol_1",
+            event_type="join",
+        )
+        is_new, _ = storage.upsert(p1)
+        assert is_new is True
+
+        # Cùng user xuất hiện ở phòng idol_2 với level tăng lên 23 -> merge không tạo dòng trùng
+        p1_again = UserProfile(
+            user_id="1001",
+            username="viewer_a",
+            nickname="Viewer A",
+            gifter_level=23,
+            bio="Hello world",
+            idol_username="idol_2",
+            event_type="comment",
+        )
+        is_new2, merged = storage.upsert(p1_again)
+        assert is_new2 is False
+        assert merged.gifter_level == 23
+        assert merged.seen_count == 2
+        assert merged.bio == "Hello world"
+        assert "idol_1" in merged.idol_username and "idol_2" in merged.idol_username
+
+        # Thêm user cấp 26
+        p2 = UserProfile(
+            user_id="1002",
+            username="viewer_b",
+            nickname="Viewer B",
+            gifter_level=26,
+            follower_count=2000,
+            idol_username="idol_1",
+            event_type="gift",
+        )
+        storage.upsert(p2)
+
+        stats = storage.get_stats()
+        assert stats["total_users"] == 2
+        assert stats["by_level"] == {23: 1, 26: 1}
+        assert stats["by_idol"]["idol_1"] == 2
+        assert stats["by_idol"]["idol_2"] == 1
+
+        exported = storage.export_all(tmp_path, "test_out", min_level=21, max_level=27)
+        assert exported["csv"].exists()
+        assert exported["json"].exists()
+        assert exported["xlsx"].exists()
+
+        # Kiểm tra CSV
+        with exported["csv"].open("r", encoding="utf-8-sig") as f:
+            csv_rows = list(csv.DictReader(f))
+        assert len(csv_rows) == 2
+        assert csv_rows[0]["username"] == "viewer_b"  # sort gifter_level DESC
+
+        # Kiểm tra JSON
+        json_rows = json.loads(exported["json"].read_text(encoding="utf-8"))
+        assert len(json_rows) == 2
+
+        # Kiểm tra Excel + hyperlink
+        wb = load_workbook(exported["xlsx"])
+        ws = wb.active
+        assert ws.max_row == 3  # 1 header + 2 rows
+        headers = [cell.value for cell in ws[1]]
+        url_col = headers.index("profile_url") + 1
+        assert ws.cell(row=2, column=url_col).hyperlink is not None
+    finally:
+        storage.close()
+
+
+def test_foreign_nationality_classifier() -> None:
+    # Người Việt Nam thực tế bắt được trước đó -> phải bị nhận diện là vietnamese
+    vn1 = classify_user_nationality(username="iee.1910", nickname="💄doimoixinh💋")
+    assert vn1.status == "vietnamese"
+    assert matches_foreign_filter(vn1, "foreign_strict") is False
+    assert matches_foreign_filter(vn1, "exclude_vn") is False
+
+    vn2 = classify_user_nationality(username="dhieu5928_", nickname="🦅🍽️🐛")
+    assert vn2.status == "vietnamese"
+
+    vn3 = classify_user_nationality(username="abc999", nickname="Alex", comment="xinh quá trời", comment_language="vi")
+    assert vn3.status == "vietnamese"
+
+    # Ký tự trang trí kiểu Gen-Z Việt Nam (nơ ۶ৎ, chữ kiểu ๖ۣۜ) KHÔNG được nhận nhầm là Ả Rập / Thái
+    vn_bow = classify_user_nationality(username="nglinh.zzz", nickname="nglinh ۶ৎ")
+    assert vn_bow.status == "vietnamese"
+    assert matches_foreign_filter(vn_bow, "foreign_strict") is False
+
+    vn_fancy_thai = classify_user_nationality(username="utmii_9.6", nickname="๖ۣۜMii࿐")
+    assert vn_fancy_thai.status == "vietnamese"
+    assert matches_foreign_filter(vn_fancy_thai, "foreign_strict") is False
+
+    # Ký tự trang trí đơn lẻ trên tên trung tính cũng không được xác nhận là nước ngoài
+    fancy_unknown = classify_user_nationality(username="abc_001", nickname="๖ۣۜStar ۶ৎ")
+    assert fancy_unknown.status == "unknown"
+    assert matches_foreign_filter(fancy_unknown, "foreign_strict") is False
+
+    # Người nước ngoài -> phải nhận diện là foreign_confirmed
+    jp = classify_user_nationality(username="kenji_99", nickname="健二🇯🇵")
+    assert jp.status == "foreign_confirmed"
+    assert jp.detected_country == "JP"
+    assert matches_foreign_filter(jp, "foreign_strict") is True
+
+    kr = classify_user_nationality(username="minsoo_kr", nickname="민수")
+    assert kr.status == "foreign_confirmed"
+    assert "korean" in kr.reason
+
+    ar = classify_user_nationality(username="omar77", nickname="عمر", comment="hello", comment_language="en")
+    assert ar.status == "foreign_confirmed"
+
+    en_cmt = classify_user_nationality(username="john_doe", nickname="John", comment="Hello from London", comment_language="en")
+    assert en_cmt.status == "foreign_confirmed"
+    assert matches_foreign_filter(en_cmt, "foreign_strict") is True
+
+    us_cdn = classify_user_nationality(
+        username="user8811",
+        nickname="Mike",
+        avatar_url="https://p16-sign-va.tiktokcdn.com/tos-maliva-avt-0068/abc.webp",
+    )
+    assert us_cdn.status == "foreign_confirmed"
+
+    # User trung tính chưa đủ tín hiệu -> unknown (bị loại ở foreign_strict, giữ ở exclude_vn)
+    amb = classify_user_nationality(username="user123456", nickname="✨🌙")
+    assert amb.status == "unknown"
+    assert matches_foreign_filter(amb, "foreign_strict") is False
+    assert matches_foreign_filter(amb, "exclude_vn") is True
+
+
+def test_storage_region_filtering_and_reassessment(tmp_path: Path) -> None:
+    db_path = tmp_path / "region_test.db"
+    storage = ProfileStorage(db_path)
+    try:
+        storage.upsert(
+            UserProfile(
+                user_id="1",
+                username="kenji",
+                nickname="健二🇯🇵",
+                gifter_level=25,
+                nationality_status="foreign_confirmed",
+                detected_country="JP",
+            )
+        )
+        storage.upsert(
+            UserProfile(
+                user_id="2",
+                username="nguyen_vn",
+                nickname="Nguyễn A",
+                gifter_level=24,
+                nationality_status="vietnamese",
+                detected_country="VN",
+            )
+        )
+        storage.upsert(
+            UserProfile(
+                user_id="3",
+                username="user999",
+                nickname="⭐",
+                gifter_level=22,
+                nationality_status="unknown",
+            )
+        )
+
+        strict_rows = storage.fetch_users(min_level=21, max_level=27, region_mode="foreign_strict")
+        assert [r["username"] for r in strict_rows] == ["kenji"]
+
+        exclude_vn_rows = storage.fetch_users(min_level=21, max_level=27, region_mode="exclude_vn")
+        assert [r["username"] for r in exclude_vn_rows] == ["kenji", "user999"]
+
+        # Kiểm tra lọc tài khoản riêng tư (public_only & verified_public_only)
+        storage.upsert(
+            UserProfile(
+                user_id="4",
+                username="private_vip",
+                nickname="Secret VIP 🇺🇸",
+                gifter_level=26,
+                nationality_status="foreign_confirmed",
+                detected_country="US",
+                is_private=True,
+                privacy_status="private",
+            )
+        )
+        storage.upsert(
+            UserProfile(
+                user_id="5",
+                username="verified_pub_vip",
+                nickname="Open VIP 🇯🇵",
+                gifter_level=25,
+                nationality_status="foreign_confirmed",
+                detected_country="JP",
+                is_private=False,
+                privacy_status="public_confirmed",
+            )
+        )
+        pub_rows = storage.fetch_users(min_level=21, max_level=27, region_mode="foreign_strict", public_only=True)
+        assert {r["username"] for r in pub_rows} == {"kenji", "verified_pub_vip"}
+
+        verified_rows = storage.fetch_users(
+            min_level=21, max_level=27, region_mode="foreign_strict", verified_public_only=True
+        )
+        assert [r["username"] for r in verified_rows] == ["verified_pub_vip"]
+    finally:
+        storage.close()
+
+
+def test_discoverer_href_and_feed_json_parsing(tmp_path: Path) -> None:
+    hrefs = [
+        "/@idol_alpha/live",
+        "https://www.tiktok.com/@idol_beta/live?enter_from=live_feed",
+        "/@idol_alpha/live",
+        "/explore",
+    ]
+    assert extract_live_usernames_from_hrefs(hrefs) == ["idol_alpha", "idol_beta"]
+
+    feed_payload = {
+        "data": [
+            {
+                "data": {
+                    "id": 999888,
+                    "title": "Hello from Tokyo!",
+                    "user_count": 1250,
+                    "owner": {"display_id": "tokyo_idol", "nickname": "東京アイドル"},
+                }
+            },
+            {
+                "data": {
+                    "id": 777666,
+                    "title": "Hát nhạc Việt nhé",
+                    "user_count": 300,
+                    "owner": {"display_id": "ngoc_vn", "nickname": "Ngọc Xinh"},
+                }
+            },
+        ]
+    }
+    rooms = extract_rooms_from_feed_json(feed_payload)
+    by_user = {r.username: r for r in rooms}
+    assert "tokyo_idol" in by_user
+    assert by_user["tokyo_idol"].viewer_count == 1250
+    assert by_user["tokyo_idol"].nationality_status == "foreign_confirmed"
+    assert by_user["ngoc_vn"].nationality_status == "vietnamese"
+
+    idols_file = tmp_path / "idols.txt"
+    added, total = save_discovered_to_idols_file(
+        [DiscoveredLiveRoom(username="tokyo_idol"), DiscoveredLiveRoom(username="seoul_star")],
+        idols_file=idols_file,
+        replace=False,
+    )
+    assert added == 2 and total == 2
+    added2, total2 = save_discovered_to_idols_file(
+        [DiscoveredLiveRoom(username="tokyo_idol"), DiscoveredLiveRoom(username="london_live")],
+        idols_file=idols_file,
+        replace=False,
+    )
+    assert added2 == 1 and total2 == 3
+
+
+def test_extract_cohost_opponents() -> None:
+    fake_link_event = SimpleNamespace(
+        invite_content=SimpleNamespace(
+            from_user=SimpleNamespace(display_id="cohost_one"),
+            from_room_id=555001,
+        ),
+        reply_content=None,
+        cohost_list_change_content=SimpleNamespace(
+            users=[
+                SimpleNamespace(user=SimpleNamespace(display_id="current_host"), room_id=1),
+                SimpleNamespace(user=SimpleNamespace(display_id="cohost_two"), room_id=555002),
+            ]
+        ),
+        linked_list_change_content=None,
+    )
+    res = extract_cohost_opponents(fake_link_event, current_idol="@current_host")
+    assert res == [("cohost_one", 555001), ("cohost_two", 555002)]
+
+
+def test_clipboard_tiktok_url_extraction() -> None:
+    text = (
+        "Check out https://www.tiktok.com/@global_star/live?enter_from=live "
+        "and https://vt.tiktok.com/ZSNabc123/ and https://m.tiktok.com/@idol_jp/live"
+    )
+    users, shorts = extract_tiktok_usernames_from_text(text)
+    assert users == ["global_star", "idol_jp"]
+    assert shorts == ["https://vt.tiktok.com/ZSNabc123/"]
+
+
+def test_extract_contacts_from_bio_and_crm_update(tmp_path: Path) -> None:
+    bio = (
+        "BANGKOK PROPERTY\n"
+        "Line: bestiesbaby  Vx: Dinghongfdc\n"
+        "纸飞机：@Dinghongkefu | IG: @bkk_vip | sales@bkk.io"
+    )
+    contacts = extract_contacts_from_bio(bio)
+    assert "Email: sales@bkk.io" in contacts
+    assert "IG: bkk_vip" in contacts
+    assert "Line: bestiesbaby" in contacts
+    assert "WeChat: Dinghongfdc" in contacts
+    assert "TG: Dinghongkefu" in contacts
+
+    db_path = tmp_path / "crm.db"
+    st = ProfileStorage(db_path)
+    try:
+        st.upsert(
+            UserProfile(
+                user_id="9001",
+                username="lizhuuuu",
+                gifter_level=22,
+                bio=bio,
+                nationality_status="foreign_confirmed",
+                privacy_status="public_confirmed",
+            )
+        )
+        assert st.update_crm("9001", contacted=True, note="Da nhan TG") is True
+        rows = st.fetch_users(contacted=True, has_contact=True)
+        assert len(rows) == 1
+        assert rows[0]["note"] == "Da nhan TG"
+        assert "Line: bestiesbaby" in rows[0]["contact_in_bio"]
+    finally:
+        st.close()
+
+
+def test_web_app_routes_smoke() -> None:
+    from fastapi.testclient import TestClient
+    import web_app
+
+    client = TestClient(web_app.app)
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "TikTok Live User Manager" in r_home.text
+
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 200
+    assert "stats" in r_state.json()
+
+    r_csv = client.get("/api/export/csv")
+    assert r_csv.status_code == 200
+    assert "user_id,username" in r_csv.text
+
+    r_top = client.get("/api/gifts/top")
+    assert r_top.status_code == 200
+    assert "gifters" in r_top.json()
+
+    r_rec = client.get("/api/gifts/recent")
+    assert r_rec.status_code == 200
+    assert "gifts" in r_rec.json()
+
+    r_top_csv = client.get("/api/export/top-gifters-csv")
+    assert r_top_csv.status_code == 200
+    assert "total_coins" in r_top_csv.text
+
+    r_leads = client.get("/api/leads?period=month")
+    assert r_leads.status_code == 200
+    assert "leads" in r_leads.json()
+
+    r_leads_csv = client.get("/api/export/leads-csv?period=week")
+    assert r_leads_csv.status_code == 200
+    assert "lead_score" in r_leads_csv.text
+
+
+def test_gift_recording_and_top_gifters_ranking(tmp_path: Path) -> None:
+    st = ProfileStorage(tmp_path / "gifts.db")
+    try:
+        st.upsert(
+            UserProfile(
+                user_id="501",
+                username="whale_jp",
+                nickname="鯨🇯🇵",
+                gifter_level=27,
+                nationality_status="foreign_confirmed",
+                detected_country="JP",
+                privacy_status="public_confirmed",
+            )
+        )
+        st.record_gift(
+            user_id="501",
+            username="whale_jp",
+            nickname="鯨🇯🇵",
+            profile_url="https://www.tiktok.com/@whale_jp",
+            gifter_level=27,
+            nationality_status="foreign_confirmed",
+            detected_country="JP",
+            idol_username="idol_a",
+            gift_id=1,
+            gift_name="Galaxy",
+            repeat_count=2,
+            unit_coins=1000,
+            total_coins=2000,
+            sent_at="2026-12-08T12:58:00+07:00",
+        )
+        st.record_gift(
+            user_id="502",
+            username="small_gifter",
+            nickname="Rose Fan",
+            profile_url="https://www.tiktok.com/@small_gifter",
+            gifter_level=15,
+            nationality_status="unknown",
+            detected_country="",
+            idol_username="idol_a",
+            gift_id=2,
+            gift_name="Rose",
+            repeat_count=5,
+            unit_coins=1,
+            total_coins=5,
+            sent_at="2026-12-08T12:59:00+07:00",
+        )
+
+        top = st.fetch_top_gifters(min_coins=100)
+        assert len(top) == 1
+        assert top[0]["username"] == "whale_jp"
+        assert top[0]["total_coins"] == 2000
+        assert "Galaxy x2" in top[0]["biggest_gift"]
+
+        users = st.fetch_users()
+        assert users[0]["total_coins"] == 2000
+        assert users[0]["gift_count"] == 2
+
+        summary = st.get_gift_summary()
+        assert summary["total_drops"] == 2
+        assert summary["unique_gifters"] == 2
+        assert summary["total_coins"] == 2005
+
+        # Kiểm tra hồ sơ chi tiết đại gia (Whale Profile)
+        detail = st.fetch_gifter_detail("501")
+        assert detail is not None
+        assert detail["total_coins"] == 2000
+        assert len(detail["by_idol"]) == 1
+        assert detail["by_idol"][0]["idol_username"] == "idol_a"
+        assert len(detail["history"]) == 1
+
+        # Kiểm tra bảng xếp hạng Idol
+        idol_ranks = st.fetch_idol_rankings()
+        assert len(idol_ranks) == 1
+        assert idol_ranks[0]["idol_username"] == "idol_a"
+        assert idol_ranks[0]["total_coins"] == 2005
+        assert "@whale_jp" in idol_ranks[0]["top_gifter"]
+
+        # Kiểm tra Top đóng góp phòng từ RoomUserSeqEvent
+        st.upsert_room_supporter(
+            idol_username="idol_a",
+            user_id="601",
+            username="pre_join_whale",
+            nickname="Boss 🇺🇸",
+            profile_url="https://www.tiktok.com/@pre_join_whale",
+            gifter_level=26,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            rank_pos=1,
+            room_score=8500,
+            updated_at="2026-12-08T13:00:00+07:00",
+        )
+        supporters = st.fetch_room_supporters(min_score=1000, region_mode="foreign_strict")
+        assert len(supporters) == 1
+        assert supporters[0]["username"] == "pre_join_whale"
+        assert supporters[0]["room_score"] == 8500
+
+        # Kiểm tra thống kê tuần/tháng trong Whale Profile & chấm điểm khách hàng tiềm năng
+        assert len(detail["weekly_stats"]) >= 1
+        assert len(detail["monthly_stats"]) >= 1
+        leads = st.fetch_potential_leads(period="all", region_mode="foreign_strict", tier="hot")
+        assert any(l["username"] == "whale_jp" and l["lead_score"] >= 65 for l in leads)
+    finally:
+        st.close()
