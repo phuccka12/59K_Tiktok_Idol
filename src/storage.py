@@ -58,8 +58,12 @@ class ProfileStorage:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(self.db_path, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=15000")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -128,12 +132,14 @@ class ProfileStorage:
                 username TEXT NOT NULL,
                 nickname TEXT DEFAULT '',
                 profile_url TEXT DEFAULT '',
+                avatar_url TEXT DEFAULT '',
                 gifter_level INTEGER,
                 nationality_status TEXT DEFAULT 'unknown',
                 detected_country TEXT DEFAULT '',
                 idol_username TEXT NOT NULL,
                 gift_id INTEGER DEFAULT 0,
                 gift_name TEXT DEFAULT '',
+                gift_icon_url TEXT DEFAULT '',
                 repeat_count INTEGER DEFAULT 1,
                 unit_coins INTEGER DEFAULT 0,
                 total_coins INTEGER DEFAULT 0,
@@ -142,6 +148,13 @@ class ProfileStorage:
             )
             """
         )
+        gift_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(gifts)").fetchall()
+        }
+        if "gift_icon_url" not in gift_cols:
+            self._conn.execute("ALTER TABLE gifts ADD COLUMN gift_icon_url TEXT DEFAULT ''")
+        if "avatar_url" not in gift_cols:
+            self._conn.execute("ALTER TABLE gifts ADD COLUMN avatar_url TEXT DEFAULT ''")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gifts_sent_at ON gifts(sent_at DESC)"
         )
@@ -152,6 +165,12 @@ class ProfileStorage:
             "CREATE INDEX IF NOT EXISTS idx_gifts_idol ON gifts(idol_username)"
         )
         self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gifts_user_coins ON gifts(user_id, total_coins DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gifts_idol_user ON gifts(idol_username, user_id)"
+        )
+        self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS room_supporters (
                 idol_username TEXT NOT NULL,
@@ -159,6 +178,7 @@ class ProfileStorage:
                 username TEXT NOT NULL,
                 nickname TEXT DEFAULT '',
                 profile_url TEXT DEFAULT '',
+                avatar_url TEXT DEFAULT '',
                 gifter_level INTEGER,
                 nationality_status TEXT DEFAULT 'unknown',
                 detected_country TEXT DEFAULT '',
@@ -169,6 +189,11 @@ class ProfileStorage:
             )
             """
         )
+        sup_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(room_supporters)").fetchall()
+        }
+        if "avatar_url" not in sup_cols:
+            self._conn.execute("ALTER TABLE room_supporters ADD COLUMN avatar_url TEXT DEFAULT ''")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_supporters_score ON room_supporters(room_score DESC)"
         )
@@ -176,6 +201,73 @@ class ProfileStorage:
 
     def close(self) -> None:
         self._conn.close()
+
+    def get_all_user_ids(self) -> set[str]:
+        rows = self._conn.execute("SELECT user_id FROM users").fetchall()
+        return {str(r["user_id"]) for r in rows}
+
+    def _fetch_gift_breakdowns(
+        self,
+        user_ids: list[str],
+        since_iso: Optional[str] = None,
+    ) -> dict[str, dict]:
+        """Gom nhóm các món quà từng user đã tặng trong 1 truy vấn batch (tránh N+1 query)."""
+        clean_ids = list(dict.fromkeys(uid for uid in user_ids if uid))
+        if not clean_ids:
+            return {}
+
+        grouped: dict[str, list[dict]] = {}
+        chunk_size = 450
+        for i in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            params: list = list(chunk)
+            time_clause = ""
+            if since_iso:
+                time_clause = " AND sent_at >= ?"
+                params.append(since_iso)
+
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    user_id,
+                    gift_name,
+                    MAX(COALESCE(gift_icon_url, '')) AS gift_icon_url,
+                    SUM(repeat_count) AS total_qty,
+                    SUM(total_coins) AS total_coins,
+                    MAX(unit_coins) AS unit_coins
+                FROM gifts
+                WHERE user_id IN ({placeholders}){time_clause}
+                GROUP BY user_id, gift_name
+                ORDER BY user_id, total_coins DESC, total_qty DESC
+                """,
+                params,
+            ).fetchall()
+            for r in rows:
+                grouped.setdefault(r["user_id"], []).append(
+                    {
+                        "gift_name": r["gift_name"] or "Gift",
+                        "gift_icon_url": r["gift_icon_url"] or "",
+                        "total_qty": int(r["total_qty"] or 0),
+                        "total_coins": int(r["total_coins"] or 0),
+                        "unit_coins": int(r["unit_coins"] or 0),
+                    }
+                )
+
+        out: dict[str, dict] = {}
+        for uid, items in grouped.items():
+            top = items[0]
+            biggest_gift = f"{top['gift_name']} x{top['total_qty']} ({top['total_coins']:,} xu)"
+            summary_parts = [f"{it['gift_name']} x{it['total_qty']}" for it in items[:4]]
+            if len(items) > 4:
+                summary_parts.append(f"+{len(items) - 4} loại")
+            out[uid] = {
+                "biggest_gift": biggest_gift,
+                "gifts_summary": " · ".join(summary_parts),
+                "gift_types_count": len(items),
+                "gifts_breakdown": items[:10],
+            }
+        return out
 
     def delete_user(self, user_id: str) -> None:
         self._conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
@@ -263,12 +355,14 @@ class ProfileStorage:
         username: str,
         nickname: str,
         profile_url: str,
+        avatar_url: str = "",
         gifter_level: Optional[int],
         nationality_status: str,
         detected_country: str,
         idol_username: str,
         gift_id: int,
         gift_name: str,
+        gift_icon_url: str = "",
         repeat_count: int,
         unit_coins: int,
         total_coins: int,
@@ -279,22 +373,24 @@ class ProfileStorage:
         self._conn.execute(
             """
             INSERT INTO gifts (
-                user_id, username, nickname, profile_url, gifter_level,
+                user_id, username, nickname, profile_url, avatar_url, gifter_level,
                 nationality_status, detected_country, idol_username,
-                gift_id, gift_name, repeat_count, unit_coins, total_coins, est_usd, sent_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                gift_id, gift_name, gift_icon_url, repeat_count, unit_coins, total_coins, est_usd, sent_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
                 username.lstrip("@").strip(),
                 nickname,
                 profile_url,
+                avatar_url or "",
                 gifter_level,
                 nationality_status,
                 detected_country,
                 idol_username.lstrip("@").strip(),
                 int(gift_id or 0),
                 gift_name,
+                gift_icon_url or "",
                 int(repeat_count),
                 int(unit_coins),
                 int(total_coins),
@@ -326,28 +422,35 @@ class ProfileStorage:
         params: list = []
 
         if idol_username:
-            clauses.append("LOWER(idol_username) LIKE ?")
+            clauses.append("LOWER(g.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
         if min_coins > 0:
-            clauses.append("total_coins >= ?")
+            clauses.append("g.total_coins >= ?")
             params.append(int(min_coins))
         if min_level is not None:
-            clauses.append("gifter_level >= ?")
+            clauses.append("g.gifter_level >= ?")
             params.append(min_level)
         if max_level is not None:
-            clauses.append("gifter_level <= ?")
+            clauses.append("g.gifter_level <= ?")
             params.append(max_level)
 
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("nationality_status != 'vietnamese'")
+            clauses.append("g.nationality_status != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("nationality_status = 'foreign_confirmed'")
+            clauses.append("g.nationality_status = 'foreign_confirmed'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 1000)))
         rows = self._conn.execute(
-            f"SELECT * FROM gifts {where_sql} ORDER BY id DESC LIMIT ?",
+            f"""
+            SELECT g.*, COALESCE(NULLIF(g.avatar_url, ''), NULLIF(u.avatar_url, ''), '') AS avatar_url
+            FROM gifts g
+            LEFT JOIN users u ON u.user_id = g.user_id
+            {where_sql}
+            ORDER BY g.id DESC
+            LIMIT ?
+            """,
             params,
         ).fetchall()
         return [dict(r) for r in rows]
@@ -371,72 +474,67 @@ class ProfileStorage:
 
         since_iso = _period_to_since_iso(period)
         if since_iso:
-            clauses.append("sent_at >= ?")
+            clauses.append("g.sent_at >= ?")
             params.append(since_iso)
         if idol_username:
-            clauses.append("LOWER(idol_username) LIKE ?")
+            clauses.append("LOWER(g.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
         if min_level is not None:
-            clauses.append("gifter_level >= ?")
+            clauses.append("g.gifter_level >= ?")
             params.append(min_level)
         if max_level is not None:
-            clauses.append("gifter_level <= ?")
+            clauses.append("g.gifter_level <= ?")
             params.append(max_level)
 
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("nationality_status != 'vietnamese'")
+            clauses.append("g.nationality_status != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("nationality_status = 'foreign_confirmed'")
+            clauses.append("g.nationality_status = 'foreign_confirmed'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        having_sql = "HAVING SUM(total_coins) >= ?" if min_coins > 0 else ""
+        having_sql = "HAVING SUM(g.total_coins) >= ?" if min_coins > 0 else ""
         if min_coins > 0:
             params.append(int(min_coins))
         params.append(max(1, min(limit, 500)))
 
         query = f"""
             SELECT
-                user_id,
-                MAX(username) AS username,
-                MAX(nickname) AS nickname,
-                MAX(profile_url) AS profile_url,
-                MAX(gifter_level) AS gifter_level,
-                MAX(nationality_status) AS nationality_status,
-                MAX(detected_country) AS detected_country,
-                GROUP_CONCAT(DISTINCT idol_username) AS idols,
-                COUNT(DISTINCT SUBSTR(sent_at, 1, 10)) AS active_days,
+                g.user_id,
+                MAX(g.username) AS username,
+                MAX(g.nickname) AS nickname,
+                MAX(g.profile_url) AS profile_url,
+                COALESCE(NULLIF(MAX(g.avatar_url), ''), NULLIF(MAX(u.avatar_url), ''), '') AS avatar_url,
+                MAX(g.gifter_level) AS gifter_level,
+                MAX(g.nationality_status) AS nationality_status,
+                MAX(g.detected_country) AS detected_country,
+                GROUP_CONCAT(DISTINCT g.idol_username) AS idols,
+                COUNT(DISTINCT SUBSTR(g.sent_at, 1, 10)) AS active_days,
                 COUNT(*) AS drop_events,
-                SUM(repeat_count) AS total_gifts,
-                SUM(total_coins) AS total_coins,
-                ROUND(SUM(total_coins) * 0.005, 2) AS est_usd,
-                MAX(total_coins) AS biggest_drop_coins,
-                MAX(sent_at) AS last_gift_at
-            FROM gifts
+                SUM(g.repeat_count) AS total_gifts,
+                SUM(g.total_coins) AS total_coins,
+                ROUND(SUM(g.total_coins) * 0.005, 2) AS est_usd,
+                MAX(g.total_coins) AS biggest_drop_coins,
+                MAX(g.sent_at) AS last_gift_at
+            FROM gifts g
+            LEFT JOIN users u ON u.user_id = g.user_id
             {where_sql}
-            GROUP BY user_id
+            GROUP BY g.user_id
             {having_sql}
             ORDER BY total_coins DESC, total_gifts DESC, last_gift_at DESC
             LIMIT ?
         """
         rows = self._conn.execute(query, params).fetchall()
-        result: list[dict] = []
-        for r in rows:
-            item = dict(r)
-            top_g = self._conn.execute(
-                """
-                SELECT gift_name, repeat_count, total_coins
-                FROM gifts WHERE user_id = ?
-                ORDER BY total_coins DESC, id DESC LIMIT 1
-                """,
-                (item["user_id"],),
-            ).fetchone()
-            item["biggest_gift"] = (
-                f"{top_g['gift_name']} x{top_g['repeat_count']} ({top_g['total_coins']:,} xu)"
-                if top_g
-                else ""
-            )
-            result.append(item)
+        result: list[dict] = [dict(r) for r in rows]
+        breakdowns = self._fetch_gift_breakdowns(
+            [item["user_id"] for item in result],
+            since_iso=since_iso,
+        )
+        for item in result:
+            bd = breakdowns.get(item["user_id"])
+            item["biggest_gift"] = bd["biggest_gift"] if bd else ""
+            item["gifts_summary"] = bd["gifts_summary"] if bd else ""
+            item["gifts_breakdown"] = bd["gifts_breakdown"] if bd else []
         return result
 
     def get_gift_summary(self) -> dict:
@@ -465,6 +563,7 @@ class ProfileStorage:
         username: str,
         nickname: str,
         profile_url: str,
+        avatar_url: str = "",
         gifter_level: Optional[int],
         nationality_status: str,
         detected_country: str,
@@ -478,14 +577,15 @@ class ProfileStorage:
         self._conn.execute(
             """
             INSERT INTO room_supporters (
-                idol_username, user_id, username, nickname, profile_url,
+                idol_username, user_id, username, nickname, profile_url, avatar_url,
                 gifter_level, nationality_status, detected_country,
                 rank_pos, room_score, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(idol_username, user_id) DO UPDATE SET
                 username = CASE WHEN excluded.username != '' THEN excluded.username ELSE room_supporters.username END,
                 nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE room_supporters.nickname END,
                 profile_url = CASE WHEN excluded.profile_url != '' THEN excluded.profile_url ELSE room_supporters.profile_url END,
+                avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE room_supporters.avatar_url END,
                 gifter_level = COALESCE(MAX(room_supporters.gifter_level, excluded.gifter_level), excluded.gifter_level, room_supporters.gifter_level),
                 nationality_status = CASE WHEN excluded.nationality_status != 'unknown' THEN excluded.nationality_status ELSE room_supporters.nationality_status END,
                 detected_country = CASE WHEN excluded.detected_country != '' THEN excluded.detected_country ELSE room_supporters.detected_country END,
@@ -499,6 +599,7 @@ class ProfileStorage:
                 username.lstrip("@").strip(),
                 nickname,
                 profile_url,
+                avatar_url or "",
                 gifter_level,
                 nationality_status,
                 detected_country,
@@ -519,16 +620,16 @@ class ProfileStorage:
         clauses: list[str] = []
         params: list = []
         if idol_username:
-            clauses.append("LOWER(idol_username) LIKE ?")
+            clauses.append("LOWER(rs.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
         if min_score > 0:
-            clauses.append("room_score >= ?")
+            clauses.append("rs.room_score >= ?")
             params.append(int(min_score))
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("nationality_status != 'vietnamese'")
+            clauses.append("rs.nationality_status != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("nationality_status = 'foreign_confirmed'")
+            clauses.append("rs.nationality_status = 'foreign_confirmed'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 500)))
@@ -540,6 +641,7 @@ class ProfileStorage:
                 rs.username,
                 rs.nickname,
                 rs.profile_url,
+                COALESCE(NULLIF(rs.avatar_url, ''), NULLIF(u.avatar_url, ''), NULLIF(g.avatar_url, ''), '') AS avatar_url,
                 COALESCE(rs.gifter_level, u.gifter_level, g.max_lv) AS gifter_level,
                 CASE
                     WHEN rs.nationality_status != 'unknown' THEN rs.nationality_status
@@ -555,10 +657,11 @@ class ProfileStorage:
             FROM room_supporters rs
             LEFT JOIN users u ON u.user_id = rs.user_id
             LEFT JOIN (
-                SELECT user_id, MAX(gifter_level) AS max_lv, MAX(nationality_status) AS nat, MAX(detected_country) AS country
+                SELECT user_id, MAX(gifter_level) AS max_lv, MAX(nationality_status) AS nat,
+                       MAX(detected_country) AS country, MAX(COALESCE(avatar_url, '')) AS avatar_url
                 FROM gifts GROUP BY user_id
             ) g ON g.user_id = rs.user_id
-            {where_sql.replace('idol_username', 'rs.idol_username').replace('room_score', 'rs.room_score').replace('nationality_status', 'rs.nationality_status')}
+            {where_sql}
             ORDER BY rs.room_score DESC, rs.rank_pos ASC
             LIMIT ?
             """,
@@ -586,27 +689,39 @@ class ProfileStorage:
             (max(1, min(limit, 200)),),
         ).fetchall()
 
-        result: list[dict] = []
-        for r in rows:
-            item = dict(r)
-            top_supporter = self._conn.execute(
-                """
-                SELECT username, nickname, SUM(total_coins) AS coins
+        result: list[dict] = [dict(r) for r in rows]
+        if not result:
+            return result
+
+        idol_names = [item["idol_username"] for item in result]
+        placeholders = ",".join("?" for _ in idol_names)
+        top_rows = self._conn.execute(
+            f"""
+            SELECT idol_username, username, coins
+            FROM (
+                SELECT
+                    idol_username,
+                    MAX(username) AS username,
+                    SUM(total_coins) AS coins,
+                    ROW_NUMBER() OVER (PARTITION BY idol_username ORDER BY SUM(total_coins) DESC) AS rn
                 FROM gifts
-                WHERE idol_username = ?
-                GROUP BY user_id
-                ORDER BY coins DESC
-                LIMIT 1
-                """,
-                (item["idol_username"],),
-            ).fetchone()
+                WHERE idol_username IN ({placeholders})
+                GROUP BY idol_username, user_id
+            )
+            WHERE rn = 1
+            """,
+            idol_names,
+        ).fetchall()
+        top_map = {r["idol_username"]: r for r in top_rows}
+
+        for item in result:
+            top_supporter = top_map.get(item["idol_username"])
             item["top_gifter"] = (
                 f"@{top_supporter['username']} ({int(top_supporter['coins']):,} xu)"
                 if top_supporter
                 else "-"
             )
             item["idol_url"] = f"https://www.tiktok.com/@{item['idol_username']}/live"
-            result.append(item)
         return result
 
     def fetch_gifter_detail(self, user_id: str) -> Optional[dict]:
@@ -618,6 +733,7 @@ class ProfileStorage:
                 MAX(username) AS username,
                 MAX(nickname) AS nickname,
                 MAX(profile_url) AS profile_url,
+                MAX(COALESCE(avatar_url, '')) AS avatar_url,
                 MAX(gifter_level) AS gifter_level,
                 MAX(nationality_status) AS nationality_status,
                 MAX(detected_country) AS detected_country,
@@ -666,7 +782,8 @@ class ProfileStorage:
             dict(r)
             for r in self._conn.execute(
                 """
-                SELECT sent_at, idol_username, gift_name, repeat_count, unit_coins, total_coins, est_usd
+                SELECT sent_at, idol_username, gift_name, COALESCE(gift_icon_url, '') AS gift_icon_url,
+                       repeat_count, unit_coins, total_coins, est_usd
                 FROM gifts
                 WHERE user_id = ?
                 ORDER BY id DESC
@@ -694,6 +811,7 @@ class ProfileStorage:
             "username": user_row["username"],
             "nickname": user_row["nickname"],
             "profile_url": user_row["profile_url"],
+            "avatar_url": user_row["avatar_url"] or "",
             "gifter_level": user_row["gifter_level"],
             "nationality_status": user_row["nationality_status"],
             "detected_country": user_row["detected_country"],
@@ -705,6 +823,8 @@ class ProfileStorage:
             "last_gift_at": user_row["last_seen_at"],
         }
         if user_row is not None:
+            if not base.get("avatar_url") and user_row["avatar_url"]:
+                base["avatar_url"] = user_row["avatar_url"]
             base["bio"] = user_row["bio"] or ""
             base["contact_in_bio"] = user_row["contact_in_bio"] or ""
             base["follower_count"] = user_row["follower_count"]
@@ -722,6 +842,37 @@ class ProfileStorage:
         base["by_idol"] = by_idol
         base["history"] = history
         base["peak_hours"] = peak_hours
+
+        # Tổng hợp từng loại quà user đã tặng (giúp xem rõ user tặng cái gì nhiều nhất)
+        total_user_coins = max(1, int(base.get("total_coins") or 0))
+        by_gift_rows = self._conn.execute(
+            """
+            SELECT
+                gift_name,
+                MAX(COALESCE(gift_icon_url, '')) AS gift_icon_url,
+                COUNT(*) AS drops,
+                SUM(repeat_count) AS total_qty,
+                MAX(unit_coins) AS unit_coins,
+                SUM(total_coins) AS total_coins,
+                ROUND(SUM(total_coins) * 0.005, 2) AS est_usd,
+                MAX(sent_at) AS last_gift_at
+            FROM gifts
+            WHERE user_id = ?
+            GROUP BY gift_name
+            ORDER BY total_coins DESC, total_qty DESC
+            LIMIT 30
+            """,
+            (user_id,),
+        ).fetchall()
+        base["by_gift"] = [
+            {
+                **dict(r),
+                "share_pct": round((int(r["total_coins"] or 0) / total_user_coins) * 100, 1)
+                if int(base.get("total_coins") or 0) > 0
+                else 0.0,
+            }
+            for r in by_gift_rows
+        ]
 
         # Tổng hợp lịch sử donate theo tuần (ISO week) & theo tháng (YYYY-MM)
         weekly_rows = self._conn.execute(
@@ -758,6 +909,53 @@ class ProfileStorage:
         ).fetchall()
         base["weekly_stats"] = [dict(r) for r in weekly_rows]
         base["monthly_stats"] = [dict(r) for r in monthly_rows]
+
+        # Thống kê trung bình trong vòng 30 ngày gần nhất (1 tháng)
+        since_30d = _period_to_since_iso("month")
+        daily_30d_rows = self._conn.execute(
+            """
+            SELECT
+                SUBSTR(sent_at, 1, 10) AS day_label,
+                COUNT(*) AS drops,
+                COALESCE(SUM(repeat_count), 0) AS total_gifts,
+                COALESCE(SUM(total_coins), 0) AS total_coins,
+                ROUND(COALESCE(SUM(total_coins), 0) * 0.005, 2) AS est_usd
+            FROM gifts
+            WHERE user_id = ? AND sent_at >= ?
+            GROUP BY day_label
+            ORDER BY day_label ASC
+            """,
+            (user_id, since_30d),
+        ).fetchall()
+        daily_30d = [dict(r) for r in daily_30d_rows]
+        coins_30d = sum(int(d["total_coins"] or 0) for d in daily_30d)
+        gifts_30d = sum(int(d["total_gifts"] or 0) for d in daily_30d)
+        drops_30d = sum(int(d["drops"] or 0) for d in daily_30d)
+        active_days_30d = len(daily_30d)
+        avg_per_active_day = round(coins_30d / active_days_30d, 1) if active_days_30d > 0 else 0.0
+        avg_per_calendar_day = round(coins_30d / 30.0, 1) if coins_30d > 0 else 0.0
+        avg_per_week = round(coins_30d / (30.0 / 7.0), 1) if coins_30d > 0 else 0.0
+        avg_per_drop = round(coins_30d / drops_30d, 1) if drops_30d > 0 else 0.0
+        peak_day = max(daily_30d, key=lambda x: int(x["total_coins"] or 0), default=None)
+
+        base["month_avg"] = {
+            "coins_30d": coins_30d,
+            "est_usd_30d": round(coins_30d * 0.005, 2),
+            "gifts_30d": gifts_30d,
+            "drops_30d": drops_30d,
+            "active_days_30d": active_days_30d,
+            "avg_coins_per_active_day": avg_per_active_day,
+            "avg_usd_per_active_day": round(avg_per_active_day * 0.005, 2),
+            "avg_coins_per_day_30d": avg_per_calendar_day,
+            "avg_usd_per_day_30d": round(avg_per_calendar_day * 0.005, 2),
+            "avg_coins_per_week": avg_per_week,
+            "avg_usd_per_week": round(avg_per_week * 0.005, 2),
+            "avg_coins_per_drop": avg_per_drop,
+            "peak_day_coins": int(peak_day["total_coins"] or 0) if peak_day else 0,
+            "peak_day_usd": round(int(peak_day["total_coins"] or 0) * 0.005, 2) if peak_day else 0.0,
+            "peak_day_date": peak_day["day_label"] if peak_day else "",
+            "daily_series": daily_30d,
+        }
         return base
 
     def fetch_potential_leads(
@@ -768,6 +966,9 @@ class ProfileStorage:
         min_level: Optional[int] = None,
         max_level: Optional[int] = None,
         min_coins: int = 0,
+        min_idols: int = 0,
+        min_days: int = 0,
+        only_public: bool = False,
         tier: str = "all",
         only_uncontacted: bool = False,
         has_contact: bool = False,
@@ -790,6 +991,7 @@ class ProfileStorage:
                 MAX(username) AS username,
                 MAX(nickname) AS nickname,
                 MAX(profile_url) AS profile_url,
+                MAX(COALESCE(avatar_url, '')) AS avatar_url,
                 MAX(gifter_level) AS gifter_level,
                 MAX(nationality_status) AS nationality_status,
                 MAX(detected_country) AS detected_country,
@@ -817,6 +1019,7 @@ class ProfileStorage:
                 MAX(username) AS username,
                 MAX(nickname) AS nickname,
                 MAX(profile_url) AS profile_url,
+                MAX(COALESCE(avatar_url, '')) AS avatar_url,
                 MAX(gifter_level) AS gifter_level,
                 MAX(nationality_status) AS nationality_status,
                 MAX(detected_country) AS detected_country,
@@ -847,6 +1050,7 @@ class ProfileStorage:
                 continue
             nickname = (u["nickname"] if u else "") or (g["nickname"] if g else "") or (s["nickname"] if s else "")
             profile_url = (u["profile_url"] if u else "") or (g["profile_url"] if g else "") or (s["profile_url"] if s else f"https://www.tiktok.com/@{username}")
+            avatar_url = (u["avatar_url"] if u else "") or (g["avatar_url"] if g else "") or (s["avatar_url"] if s else "")
 
             levels = [x for x in (
                 u["gifter_level"] if u else None,
@@ -892,17 +1096,32 @@ class ProfileStorage:
                 continue
 
             privacy_status = (u["privacy_status"] if u else "unverified") or "unverified"
+            if only_public and privacy_status != "public_confirmed":
+                continue
             bio = (u["bio"] if u else "") or ""
             note = (u["note"] if u else "") or ""
             follower_count = u["follower_count"] if u else None
             seen_count = int(u["seen_count"] or 1) if u else (int(g["drop_events"] or 1) if g else 1)
             active_days = int(g["active_days"] or 0) if g else 0
+            if active_days == 0 and u:
+                days_set = {
+                    str(d)[:10]
+                    for d in (u.get("first_seen_at"), u.get("last_seen_at"))
+                    if d
+                }
+                active_days = len(days_set)
             period_gifts = int(g["period_gifts"] or 0) if g else 0
 
             idols_merged = _merge_csv_tokens(
                 _merge_csv_tokens(u["idol_username"] if u else "", g["gift_idols"] if g else ""),
                 s["sup_idols"] if s else "",
             )
+            idol_count = len([t for t in idols_merged.split(",") if t.strip()])
+            if min_idols > 0 and idol_count < min_idols:
+                continue
+            if min_days > 0 and active_days < min_days:
+                continue
+
             last_active = max(
                 [x for x in (
                     u["last_seen_at"] if u else "",
@@ -912,50 +1131,57 @@ class ProfileStorage:
                 default="",
             )
 
-            # Chấm điểm Khách hàng tiềm năng (0 - 100 điểm)
+            # Chấm điểm Khách hàng tiềm năng (0 - 100 điểm) — ưu tiên khách xuất hiện & chi tiền qua nhiều phiên live
             score = 0
             reasons: list[str] = []
 
             if gifter_level is not None:
                 if 25 <= gifter_level <= 27:
-                    score += 30
+                    score += 28
                     reasons.append(f"Lv.{gifter_level} cao")
                 elif 21 <= gifter_level <= 24:
-                    score += 24
+                    score += 22
                     reasons.append(f"Lv.{gifter_level}")
                 elif gifter_level > 27:
-                    score += 32
+                    score += 30
                     reasons.append(f"VIP Lv.{gifter_level}")
                 elif gifter_level >= 15:
-                    score += 12
+                    score += 10
 
             if effective_coins >= 2000:
-                score += 35
+                score += 32
                 reasons.append(f"Đập mạnh {effective_coins:,} xu")
             elif effective_coins >= 500:
-                score += 25
+                score += 24
                 reasons.append(f"Đập {effective_coins:,} xu")
             elif effective_coins >= 100:
                 score += 15
                 reasons.append(f"Đập {effective_coins:,} xu")
             elif effective_coins > 0:
+                score += 7
+
+            if idol_count >= 3:
+                score += 14
+                reasons.append(f"Đi {idol_count} phòng live")
+            elif idol_count == 2:
                 score += 8
+                reasons.append("Đi 2 phòng live")
 
             if active_days >= 3:
                 score += 12
                 reasons.append(f"Đều {active_days} ngày")
             elif active_days == 2:
                 score += 7
-                reasons.append("Đập 2 ngày")
+                reasons.append("Hoạt động 2 ngày")
 
             if privacy_status == "public_confirmed":
-                score += 12
+                score += 10
                 reasons.append("TK công khai")
             if contact_in_bio:
-                score += 15
+                score += 14
                 reasons.append("Có liên hệ Bio")
             if seen_count >= 3:
-                score += 6
+                score += 5
 
             score = min(100, score)
             if score >= 65:
@@ -977,6 +1203,7 @@ class ProfileStorage:
                     "username": username,
                     "nickname": nickname,
                     "profile_url": profile_url,
+                    "avatar_url": avatar_url,
                     "gifter_level": gifter_level,
                     "lead_score": score,
                     "lead_tier": lead_tier,
@@ -997,6 +1224,8 @@ class ProfileStorage:
                     "contacted": contacted,
                     "note": note,
                     "idols": idols_merged,
+                    "idol_count": idol_count,
+                    "seen_count": seen_count,
                     "last_active": last_active,
                 }
             )
@@ -1005,7 +1234,17 @@ class ProfileStorage:
             key=lambda x: (x["lead_score"], x["effective_coins"], x["gifter_level"] or 0, x["last_active"]),
             reverse=True,
         )
-        return leads[: max(1, min(limit, 500))]
+        top_leads = leads[: max(1, min(limit, 500))]
+        breakdowns = self._fetch_gift_breakdowns(
+            [item["user_id"] for item in top_leads if item["period_coins"] > 0 or item["period_gifts"] > 0],
+            since_iso=since_iso,
+        )
+        for item in top_leads:
+            bd = breakdowns.get(item["user_id"])
+            item["biggest_gift"] = bd["biggest_gift"] if bd else ""
+            item["gifts_summary"] = bd["gifts_summary"] if bd else ""
+            item["gifts_breakdown"] = bd["gifts_breakdown"] if bd else []
+        return top_leads
 
     def upsert(self, profile: UserProfile) -> tuple[bool, UserProfile]:
         """
@@ -1278,7 +1517,19 @@ class ProfileStorage:
             item["total_coins"] = int(item.get("total_coins") or 0)
             item["is_moderator"] = bool(item["is_moderator"])
             item["is_top_gifter"] = bool(item["is_top_gifter"])
+            item["gifts_summary"] = ""
+            item["biggest_gift"] = ""
+            item["gifts_breakdown"] = []
             result.append(item)
+        gifted_ids = [item["user_id"] for item in result if item["total_coins"] > 0 or item["gift_count"] > 0]
+        if gifted_ids:
+            breakdowns = self._fetch_gift_breakdowns(gifted_ids)
+            for item in result:
+                bd = breakdowns.get(item["user_id"])
+                if bd:
+                    item["gifts_summary"] = bd["gifts_summary"]
+                    item["biggest_gift"] = bd["biggest_gift"]
+                    item["gifts_breakdown"] = bd["gifts_breakdown"]
         return result
 
     def get_stats(self) -> dict:

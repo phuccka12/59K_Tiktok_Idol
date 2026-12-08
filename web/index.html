@@ -6,204 +6,723 @@
   <title>TikTok Live User Manager (Lv.21–27)</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --panel-2: #0b1220;
-      --border: #334155;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --green: #22c55e;
+      --bg: #070b14;
+      --bg-elevated: #0d1424;
+      --panel: rgba(15, 23, 42, 0.78);
+      --panel-solid: #0f172a;
+      --panel-2: #09101f;
+      --panel-hover: rgba(30, 41, 68, 0.72);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.24);
+      --text: #f8fafc;
+      --text-soft: #cbd5e1;
+      --muted: #8a9bb8;
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(34, 211, 238, 0.14);
+      --rose: #fb7185;
+      --tiktok-pink: #fe2c55;
+      --green: #10b981;
+      --green-soft: rgba(16, 185, 129, 0.15);
+      --gold: #fbbf24;
+      --gold-soft: rgba(251, 191, 36, 0.15);
+      --purple: #c084fc;
       --red: #ef4444;
-      --yellow: #f59e0b;
-      --purple: #a855f7;
+      --radius: 14px;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
+
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: var(--bg);
+      font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 12% -10%, rgba(34, 211, 238, 0.13), transparent 60%),
+        radial-gradient(ellipse 70% 45% at 88% -12%, rgba(254, 44, 85, 0.10), transparent 58%),
+        radial-gradient(ellipse 60% 40% at 50% 100%, rgba(139, 92, 246, 0.07), transparent 65%);
+      background-attachment: fixed;
       color: var(--text);
-      line-height: 1.45;
+      line-height: 1.48;
+      font-size: 13.5px;
+      -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 1480px; margin: 0 auto; padding: 18px 20px 40px; }
-    header {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
-    }
-    h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
-    .status-pill {
-      display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px;
-      border-radius: 999px; font-size: 13px; font-weight: 600;
-      background: #1e293b; border: 1px solid var(--border);
-    }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
-    .status-pill.running { border-color: var(--green); color: #86efac; }
-    .status-pill.running .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
 
-    .grid-top { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; margin-bottom: 16px; }
-    @media (max-width: 1024px) { .grid-top { grid-template-columns: 1fr; } }
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.4); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
+
+    .num { font-variant-numeric: tabular-nums; }
+    .container { max-width: 1580px; margin: 0 auto; padding: 14px 22px 48px; }
+
+    /* Sticky Glass Header */
+    header {
+      position: sticky; top: 10px; z-index: 40;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 16px; padding: 12px 18px;
+      background: rgba(11, 18, 33, 0.82);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-logo {
+      width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0;
+      display: grid; place-items: center;
+      background: linear-gradient(135deg, #22d3ee 0%, #6366f1 52%, #fe2c55 100%);
+      box-shadow: 0 6px 18px rgba(34, 211, 238, 0.25);
+    }
+    .brand h1 {
+      margin: 0; font-size: 17.5px; font-weight: 800; letter-spacing: -0.3px;
+      background: linear-gradient(90deg, #ffffff 0%, #bae6fd 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .brand .subtitle { font-size: 12px; color: var(--muted); font-weight: 500; margin-top: 1px; }
+    .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+      border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border);
+      color: var(--text-soft); transition: all .2s;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); position: relative; }
+    .status-pill.running {
+      border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; background: rgba(6, 78, 59, 0.35);
+    }
+    .status-pill.running .dot { background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .status-pill.running .dot::after {
+      content: ""; position: absolute; inset: -4px; border-radius: 50%;
+      border: 2px solid var(--green); animation: ripple 1.8s infinite;
+    }
+    .status-pill.sse-ok {
+      border-color: rgba(34, 211, 238, 0.45); color: #67e8f9; background: rgba(8, 51, 68, 0.4);
+    }
+    .status-pill.sse-ok .dot { background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
+    @keyframes ripple {
+      0% { transform: scale(0.7); opacity: 0.9; }
+      100% { transform: scale(1.9); opacity: 0; }
+    }
+
+    /* Live Gift Ticker */
+    .live-ticker {
+      display: none; align-items: center; gap: 12px; padding: 10px 14px;
+      margin-bottom: 16px; border-radius: 13px;
+      background: linear-gradient(90deg, rgba(251, 191, 36, 0.14) 0%, rgba(254, 44, 85, 0.10) 45%, rgba(15, 23, 42, 0.85) 100%);
+      border: 1px solid rgba(251, 191, 36, 0.38);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      font-size: 13px; overflow: hidden;
+    }
+    .live-ticker.visible { display: flex; }
+    .ticker-badge {
+      background: linear-gradient(135deg, #fbbf24, #f59e0b); color: #1c1917;
+      font-weight: 800; font-size: 11px; letter-spacing: 0.4px;
+      padding: 4px 9px; border-radius: 7px; white-space: nowrap; text-transform: uppercase;
+      box-shadow: 0 2px 10px rgba(251, 191, 36, 0.35);
+    }
+    .ticker-items { display: flex; gap: 10px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+    .ticker-items::-webkit-scrollbar { display: none; }
+    .ticker-item {
+      display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+      padding: 4px 10px; border-radius: 999px;
+      background: rgba(9, 16, 31, 0.78);
+      border: 1px solid rgba(251, 191, 36, 0.25);
+      transition: transform .15s, border-color .15s;
+    }
+    .ticker-item:hover { border-color: var(--gold); transform: translateY(-1px); }
+
+    /* KPI Strip */
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px;
+    }
+    @media (max-width: 1220px) { .kpi-strip { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 640px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+    .stat-box {
+      position: relative; overflow: hidden;
+      background: var(--panel);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 13px 15px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      transition: transform .18s, border-color .18s;
+    }
+    .stat-box:hover { transform: translateY(-2px); border-color: var(--border-strong); }
+    .stat-box::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+      background: var(--kpi-accent, var(--cyan)); opacity: 0.75;
+    }
+    .stat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .stat-box .label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .stat-icon {
+      width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center;
+      font-size: 13px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border);
+    }
+    .stat-box .val {
+      font-size: 24px; font-weight: 800; margin-top: 6px; letter-spacing: -0.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-box .hint { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    .val.green { color: #34d399; }
+    .val.accent { color: var(--cyan); }
+    .val.yellow { color: var(--gold); }
+    .val.purple { color: var(--purple); }
+
+    /* Control Panel & Live Log */
+    .grid-top { display: grid; grid-template-columns: 1.38fr 1fr; gap: 16px; margin-bottom: 18px; }
+    .grid-top.collapsed { display: none; }
+    @media (max-width: 1060px) { .grid-top { grid-template-columns: 1fr; } }
 
     .card {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: 12px; padding: 16px;
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 18px;
+      box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     }
-    .card h2 { margin: 0 0 10px; font-size: 15px; color: #e2e8f0; display: flex; justify-content: space-between; align-items: center; }
+    .card h2 {
+      margin: 0 0 12px; font-size: 14.5px; font-weight: 700; color: #f1f5f9;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
 
     textarea, input[type="text"], input[type="number"], input[type="password"], select {
       width: 100%; background: var(--panel-2); color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
-      font-family: inherit; font-size: 13.5px; outline: none;
+      border: 1px solid var(--border); border-radius: 9px; padding: 8.5px 11px;
+      font-family: inherit; font-size: 13px; outline: none;
+      transition: border-color .15s, box-shadow .15s;
     }
-    textarea:focus, input:focus, select:focus { border-color: var(--accent); }
-    textarea { min-height: 128px; resize: vertical; font-family: Consolas, monospace; font-size: 13px; }
+    textarea:focus, input:focus, select:focus {
+      border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+    }
+    textarea { min-height: 112px; resize: vertical; font-family: Consolas, "Cascadia Code", monospace; font-size: 12.5px; }
 
-    .form-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; align-items: end; }
-    .field { flex: 1; min-width: 110px; }
-    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-    .checks { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 11px; font-size: 13px; }
-    .checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+    .form-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: end; }
+    .field { flex: 1; min-width: 105px; }
+    .field label { display: block; font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 5px; }
 
-    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .checks { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; font-size: 12.5px; }
+    .checks label {
+      display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none;
+      padding: 5px 10px; border-radius: 8px; background: rgba(9, 16, 31, 0.65);
+      border: 1px solid var(--border); transition: border-color .15s;
+    }
+    .checks label:hover { border-color: var(--border-strong); }
+    input[type="checkbox"] { accent-color: var(--cyan); width: 15px; height: 15px; cursor: pointer; }
+
+    .actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 14px; }
     button, .btn {
-      border: none; border-radius: 8px; padding: 9px 15px; font-size: 13.5px; font-weight: 600;
-      cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
-      text-decoration: none; transition: opacity .15s, transform .05s;
+      border: 1px solid transparent; border-radius: 9px; padding: 8.5px 15px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px;
+      text-decoration: none; transition: all .15s;
     }
-    button:hover, .btn:hover { opacity: 0.9; }
-    button:active { transform: translateY(1px); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary { background: var(--green); color: #052e16; }
-    .btn-danger { background: var(--red); color: #fff; }
-    .btn-accent { background: var(--accent); color: #082f49; }
-    .btn-ghost { background: #334155; color: #f1f5f9; }
-    .btn-sm { padding: 5px 9px; font-size: 12px; border-radius: 6px; }
-
-    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
-    .stat-box {
-      background: var(--panel-2); border: 1px solid var(--border);
-      border-radius: 10px; padding: 10px 12px;
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.38; cursor: not-allowed; transform: none; }
+    .btn-primary {
+      background: linear-gradient(135deg, #10b981, #059669); color: #ecfdf5;
+      box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);
     }
-    .stat-box .label { font-size: 11.5px; color: var(--muted); }
-    .stat-box .val { font-size: 21px; font-weight: 700; margin-top: 2px; }
-    .val.green { color: var(--green); }
-    .val.accent { color: var(--accent); }
-    .val.yellow { color: var(--yellow); }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-danger {
+      background: linear-gradient(135deg, #ef4444, #dc2626); color: #fff;
+      box-shadow: 0 4px 14px rgba(239, 68, 68, 0.28);
+    }
+    .btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-accent {
+      background: linear-gradient(135deg, #22d3ee, #0ea5e9); color: #042f2e;
+      box-shadow: 0 4px 14px rgba(34, 211, 238, 0.25);
+    }
+    .btn-accent:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-ghost {
+      background: rgba(30, 41, 59, 0.85); color: var(--text-soft); border-color: var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) { background: rgba(51, 65, 85, 0.9); color: #fff; border-color: var(--border-strong); }
+    .btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+    .icon-btn {
+      width: 26px; height: 26px; padding: 0; border-radius: 7px;
+      display: inline-grid; place-items: center; font-size: 12px;
+      background: rgba(148, 163, 184, 0.08); color: var(--muted);
+      border: 1px solid transparent; transition: all .15s;
+    }
+    .icon-btn:hover {
+      background: rgba(34, 211, 238, 0.16); color: var(--cyan);
+      border-color: rgba(34, 211, 238, 0.35);
+    }
+    .btn-export {
+      background: rgba(15, 23, 42, 0.85); color: var(--text-soft);
+      border: 1px solid var(--border-strong); padding: 6px 12px; border-radius: 8px;
+      font-size: 12px; font-weight: 600;
+    }
+    .btn-export:hover { border-color: var(--cyan); color: #fff; background: rgba(34, 211, 238, 0.12); }
 
     .log-box {
-      background: #020617; border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; height: 175px; overflow-y: auto;
-      font-family: Consolas, monospace; font-size: 12px; color: #cbd5e1;
-      white-space: pre-wrap; word-break: break-word;
+      background: #040812; border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 12px; height: 222px; overflow-y: auto;
+      font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; color: #cbd5e1;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.55;
     }
-    .active-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .active-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; min-height: 26px; align-items: center; }
     .tag {
-      font-size: 12px; padding: 3px 8px; border-radius: 999px;
-      background: #0c4a6e; color: #bae6fd; border: 1px solid #0284c7;
+      font-size: 11.5px; padding: 3px 10px; border-radius: 999px;
+      background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4);
+      font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
     }
 
+    /* Segmented Tabs */
+    .tabs {
+      display: inline-flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px;
+      padding: 5px; border-radius: 13px;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border);
+    }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: 1px solid transparent;
+      padding: 8px 15px; border-radius: 9px; font-weight: 700; font-size: 13px;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+    .tab-btn.active {
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.2), rgba(56, 189, 248, 0.12));
+      color: #e0f2fe; border-color: rgba(34, 211, 238, 0.45);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    }
+    .tab-count {
+      display: inline-block; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; background: rgba(255, 255, 255, 0.08); margin-left: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .tab-btn.active .tab-count { background: rgba(34, 211, 238, 0.25); color: #67e8f9; }
+
+    /* Toolbars & Tables */
     .toolbar {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
-      margin-bottom: 12px;
+      margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
     }
     .toolbar-left { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; }
-    .toolbar-left input[type="text"] { max-width: 280px; }
-    .toolbar-left select { width: auto; min-width: 145px; }
+    .toolbar-left input[type="text"] { max-width: 260px; }
+    .toolbar-left select { width: auto; min-width: 142px; }
     .toolbar-right { display: flex; flex-wrap: wrap; gap: 8px; }
+    .filter-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+      border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+      font-size: 12.5px; cursor: pointer; user-select: none;
+    }
+    .preset-bar {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;
+    }
+    .preset-btn {
+      background: rgba(15, 23, 42, 0.78); color: var(--text-soft);
+      border: 1px solid var(--border); padding: 7px 12px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all .15s;
+    }
+    .preset-btn:hover { border-color: var(--cyan); color: #fff; }
+    .preset-btn.active {
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.22), rgba(34, 211, 238, 0.18));
+      border-color: rgba(251, 191, 36, 0.55); color: #fef3c7;
+    }
+    .coverage-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 7px; font-size: 11.5px; font-weight: 700;
+      background: rgba(34, 211, 238, 0.14); color: #67e8f9; border: 1px solid rgba(34, 211, 238, 0.3);
+      margin-bottom: 3px; white-space: nowrap;
+    }
 
-    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+    .table-wrap {
+      overflow-x: auto; border: 1px solid var(--border); border-radius: 12px;
+      background: var(--panel-2);
+    }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     thead th {
-      background: #0f172a; color: #cbd5e1; text-align: left;
-      padding: 10px 10px; font-weight: 600; border-bottom: 1px solid var(--border);
-      white-space: nowrap; position: sticky; top: 0;
+      background: #0b1222; color: #94a3b8; text-align: left;
+      padding: 11px 11px; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px;
+      border-bottom: 1px solid var(--border-strong); white-space: nowrap; position: sticky; top: 0; z-index: 2;
     }
     tbody td {
-      padding: 9px 10px; border-bottom: 1px solid #1e293b; vertical-align: middle;
+      padding: 10px 11px; border-bottom: 1px solid rgba(148, 163, 184, 0.08); vertical-align: middle;
     }
-    tbody tr { background: #131c31; }
-    tbody tr:nth-child(even) { background: #16213a; }
-    tbody tr.is-contacted { opacity: 0.65; }
-    tbody tr:hover { background: #1e2d4d; }
+    tbody tr { background: transparent; transition: background .12s; }
+    tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.015); }
+    tbody tr.is-contacted { opacity: 0.52; }
+    tbody tr:hover { background: var(--panel-hover); }
+    tbody tr.flash-new { animation: flashRow 2.6s ease-out; }
+    @keyframes flashRow {
+      0% { background: rgba(251, 191, 36, 0.32); }
+      100% { background: transparent; }
+    }
 
+    /* User Cell & Avatar */
+    .user-flex { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .user-meta { min-width: 0; flex: 1; }
+    .user-line { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+    .user-handle {
+      color: #f1f5f9; font-weight: 700; font-size: 13px; text-decoration: none;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 155px;
+      cursor: pointer;
+    }
+    .user-handle:hover { color: var(--cyan); }
+    .user-subline {
+      font-size: 11.5px; color: var(--muted); white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; max-width: 195px; margin-top: 2px;
+    }
+    .avatar-wrap { position: relative; flex-shrink: 0; }
+    .avatar {
+      width: 38px; height: 38px; border-radius: 50%; flex-shrink: 0;
+      display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #fff;
+      text-transform: uppercase; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      overflow: hidden; border: 1.5px solid rgba(148, 163, 184, 0.28);
+      position: relative;
+    }
+    .avatar.sm { width: 22px; height: 22px; font-size: 10px; }
+    .avatar.lg { width: 46px; height: 46px; font-size: 17px; border-color: rgba(34, 211, 238, 0.55); }
+    .avatar img {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+    .user-cell a { color: #f1f5f9; font-weight: 700; text-decoration: none; }
+    .user-cell a:hover { color: var(--cyan); }
+    .row-actions {
+      display: inline-flex; gap: 4px; opacity: 0.45; transition: opacity .15s; flex-shrink: 0;
+    }
+    tbody tr:hover .row-actions, .feed-item:hover .row-actions { opacity: 1; }
+    tbody tr.clickable-row { cursor: pointer; }
+    .sub { font-size: 11.5px; color: var(--muted); }
+    .nowrap { white-space: nowrap; }
+    .rank-num { font-weight: 800; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .rank-medal { font-size: 17px; }
+
+    /* Badges & Chips */
     .lv-badge {
-      display: inline-block; padding: 3px 8px; border-radius: 6px;
-      font-weight: 700; font-size: 12px; background: #1e3a8a; color: #93c5fd;
+      display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 6px;
+      font-weight: 800; font-size: 11px; font-variant-numeric: tabular-nums;
+      background: rgba(59, 130, 246, 0.16); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.3);
+      white-space: nowrap;
+    }
+    .lv-badge.lv-high {
+      background: rgba(168, 85, 247, 0.18); color: #e9d5ff; border-color: rgba(168, 85, 247, 0.4);
+    }
+    .lv-badge.lv-vip {
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.24), rgba(245, 158, 11, 0.14));
+      color: #fde68a; border-color: rgba(251, 191, 36, 0.5);
     }
     .sig-badge {
       display: inline-block; padding: 2px 7px; border-radius: 6px;
-      font-size: 11.5px; background: #3b0764; color: #e9d5ff;
+      font-size: 11px; background: rgba(139, 92, 246, 0.16); color: #ddd6fe;
+      border: 1px solid rgba(139, 92, 246, 0.3); font-weight: 600;
+    }
+    .idol-pill {
+      display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11.5px;
+      background: rgba(148, 163, 184, 0.08); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.14);
+      margin: 1px 3px 1px 0; white-space: nowrap;
     }
     .contact-chip {
-      display: inline-block; padding: 3px 7px; border-radius: 6px;
-      font-size: 11.5px; background: #064e3b; color: #6ee7b7;
-      max-width: 240px; word-break: break-word;
+      display: inline-block; padding: 3px 8px; border-radius: 7px;
+      font-size: 11.5px; background: var(--green-soft); color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      max-width: 240px; word-break: break-word; margin-bottom: 3px; font-weight: 600;
     }
-    .bio-text { font-size: 11.5px; color: var(--muted); max-width: 240px; white-space: pre-line; }
-    .note-input {
-      width: 150px !important; padding: 5px 7px !important; font-size: 12px !important;
+    .gift-chips { display: flex; flex-wrap: wrap; gap: 5px; max-width: 310px; }
+    .gift-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      background: rgba(15, 23, 42, 0.9); color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      white-space: nowrap; transition: border-color .15s;
     }
-    .user-cell a { color: var(--accent); font-weight: 600; text-decoration: none; }
-    .user-cell a:hover { text-decoration: underline; }
-    .sub { font-size: 11.5px; color: var(--muted); }
-    .toast {
-      position: fixed; bottom: 20px; right: 20px; background: #0ea5e9; color: #082f49;
-      padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 13.5px;
-      display: none; box-shadow: 0 8px 24px rgba(0,0,0,.4); z-index: 99;
+    .gift-chip:hover { border-color: rgba(34, 211, 238, 0.45); }
+    .gift-chip .qty { color: var(--cyan); font-weight: 800; font-variant-numeric: tabular-nums; }
+    .gift-chip.big {
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.14), rgba(15, 23, 42, 0.95));
+      color: #fef3c7; border-color: rgba(251, 191, 36, 0.42);
     }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
-    .tab-btn {
-      background: #1e293b; color: var(--muted); border: 1px solid var(--border);
-      padding: 9px 16px; border-radius: 9px; font-weight: 700; font-size: 14px;
+    .gift-chip.big .qty { color: var(--gold); }
+    .gift-img {
+      width: 20px; height: 20px; object-fit: contain; vertical-align: middle;
+      border-radius: 4px; flex-shrink: 0; filter: drop-shadow(0 1px 3px rgba(0,0,0,0.45));
     }
-    .tab-btn.active { background: #0ea5e9; color: #082f49; border-color: #38bdf8; }
+    .gift-img.lg { width: 24px; height: 24px; }
+    .coins-val {
+      font-weight: 800; font-size: 14px; color: #fde68a; font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
     .coins-badge {
-      display: inline-block; padding: 3px 8px; border-radius: 6px;
-      font-weight: 700; font-size: 12px; background: #78350f; color: #fde68a;
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 7px;
+      font-weight: 800; font-size: 12px; font-variant-numeric: tabular-nums;
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.2), rgba(217, 119, 6, 0.14));
+      color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.36); white-space: nowrap;
     }
-    .gift-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
-    @media (max-width: 1120px) { .gift-grid { grid-template-columns: 1fr; } }
+    .bio-text { font-size: 11.5px; color: var(--muted); max-width: 230px; white-space: pre-line; }
+    .note-input { width: 145px !important; padding: 5px 8px !important; font-size: 12px !important; }
+
+    /* Split Panel & Live Activity Feed */
+    .gift-grid { display: grid; grid-template-columns: 1.32fr 1fr; gap: 16px; }
+    @media (max-width: 1200px) { .gift-grid { grid-template-columns: 1fr; } }
+    .sub-panel {
+      background: rgba(8, 14, 27, 0.72); border: 1px solid var(--border);
+      border-radius: 13px; overflow: hidden; display: flex; flex-direction: column;
+    }
+    .sub-panel-head {
+      padding: 12px 15px; background: rgba(15, 23, 42, 0.85);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 13.5px; font-weight: 700; color: #f1f5f9;
+    }
+    .feed-list { max-height: 620px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .feed-item {
+      display: flex; align-items: center; gap: 11px; padding: 9px 12px;
+      border-radius: 11px; background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.1);
+      cursor: pointer; transition: all .15s;
+    }
+    .feed-item:hover { background: var(--panel-hover); border-color: rgba(34, 211, 238, 0.3); transform: translateX(2px); }
+    .feed-item.big-drop {
+      background: linear-gradient(90deg, rgba(251, 191, 36, 0.11), rgba(15, 23, 42, 0.78));
+      border-color: rgba(251, 191, 36, 0.32);
+    }
+    .feed-item.flash-new { animation: flashFeed 2.4s ease-out; }
+    @keyframes flashFeed {
+      0% { background: rgba(251, 191, 36, 0.32); border-color: var(--gold); }
+      100% { background: rgba(15, 23, 42, 0.65); }
+    }
+    .feed-body { flex: 1; min-width: 0; }
+    .feed-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .feed-gift-row { display: flex; align-items: center; gap: 7px; margin-top: 5px; flex-wrap: wrap; }
+    .feed-right { text-align: right; flex-shrink: 0; }
+    .section-title {
+      margin: 0 0 10px; font-size: 14px; font-weight: 700; color: #e2e8f0;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+
+    .tier-hot {
+      background: rgba(239, 68, 68, 0.2); color: #fecaca; border: 1px solid rgba(239, 68, 68, 0.45);
+      padding: 3px 8px; border-radius: 7px; font-weight: 700; font-size: 11.5px; white-space: nowrap;
+    }
+    .tier-warm {
+      background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.45);
+      padding: 3px 8px; border-radius: 7px; font-weight: 700; font-size: 11.5px; white-space: nowrap;
+    }
+    .tier-normal {
+      background: rgba(16, 185, 129, 0.18); color: #a7f3d0; border: 1px solid rgba(16, 185, 129, 0.4);
+      padding: 3px 8px; border-radius: 7px; font-weight: 700; font-size: 11.5px; white-space: nowrap;
+    }
+
+    .empty-state {
+      text-align: center; padding: 38px 20px; color: var(--muted);
+    }
+    .empty-state .empty-icon { font-size: 28px; margin-bottom: 6px; opacity: 0.7; }
+
+    /* Progress bar for gift share */
+    .bar-track {
+      width: 96px; height: 7px; background: rgba(148, 163, 184, 0.14);
+      border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 7px;
+    }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #fbbf24, #22d3ee); border-radius: 999px; }
+
+    /* Modal */
     .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(2,6,23,.78);
-      display: none; align-items: center; justify-content: center; z-index: 200; padding: 16px;
+      position: fixed; inset: 0; background: rgba(3, 7, 18, 0.8);
+      backdrop-filter: blur(6px);
+      display: none; align-items: center; justify-content: center; z-index: 200; padding: 18px;
     }
-    .modal-backdrop.open { display: flex; }
+    .modal-backdrop.open { display: flex; animation: fadeIn .16s ease-out; }
     .modal {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-      width: 100%; max-width: 820px; max-height: 88vh; overflow-y: auto; padding: 18px 20px;
-      box-shadow: 0 20px 50px rgba(0,0,0,.6);
+      background: #0d1527; border: 1px solid var(--border-strong); border-radius: 18px;
+      width: 100%; max-width: 920px; max-height: 90vh; overflow-y: auto; padding: 22px 24px;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      animation: popIn .18s ease-out;
     }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes popIn { from { opacity: 0; transform: scale(0.96) translateY(8px); } to { opacity: 1; transform: scale(1) translateY(0); } }
     .modal-head {
       display: flex; justify-content: space-between; align-items: center;
-      border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 14px;
+      border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 16px;
     }
-    .tier-hot { background: #7f1d1d; color: #fecaca; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; }
-    .tier-warm { background: #78350f; color: #fde68a; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; }
-    .tier-normal { background: #14532d; color: #bbf7d0; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; }
+    .modal-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+    .avg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    @media (max-width: 760px) { .avg-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 640px) { .modal-stats { grid-template-columns: 1fr; } }
+    .avg-card {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    .avg-card .k { font-size: 11px; color: var(--muted); font-weight: 600; }
+    .avg-card .v { font-size: 16px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .avg-card .h { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .mini-chart {
+      display: flex; align-items: flex-end; gap: 6px; height: 74px; padding: 10px 12px 6px;
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      margin-bottom: 16px; overflow-x: auto;
+    }
+    .mini-col {
+      display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 28px; flex: 1; max-width: 48px;
+    }
+    .mini-bar {
+      width: 100%; min-height: 4px; border-radius: 5px 5px 2px 2px;
+      background: linear-gradient(180deg, #22d3ee, #6366f1);
+      transition: filter .15s;
+    }
+    .mini-bar:hover { filter: brightness(1.25); }
+    .mini-lbl { font-size: 10px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+    .toast {
+      position: fixed; bottom: 22px; right: 22px;
+      background: linear-gradient(135deg, #22d3ee, #0ea5e9); color: #042f2e;
+      padding: 11px 18px; border-radius: 10px; font-weight: 700; font-size: 13px;
+      display: none; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5); z-index: 300;
+    }
+
+    /* Whale Alert / Big Gift Notification Stack */
+    .whale-stack {
+      position: fixed; top: 76px; right: 20px; z-index: 260;
+      display: flex; flex-direction: column; gap: 10px;
+      width: 390px; max-width: calc(100vw - 32px); pointer-events: none;
+    }
+    .whale-alert {
+      pointer-events: auto; position: relative; overflow: hidden;
+      background: linear-gradient(135deg, rgba(24, 18, 6, 0.96) 0%, rgba(15, 23, 42, 0.97) 58%, rgba(42, 12, 28, 0.95) 100%);
+      border: 1.5px solid rgba(251, 191, 36, 0.72);
+      border-radius: 15px; padding: 13px 15px;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65), 0 0 28px rgba(251, 191, 36, 0.22);
+      animation: whaleSlideIn .35s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .whale-alert::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+      background: linear-gradient(90deg, #fbbf24, #fe2c55, #22d3ee, #fbbf24);
+      background-size: 200% 100%; animation: shimmerBar 2.2s linear infinite;
+    }
+    @keyframes shimmerBar { 0% { background-position: 0% 0; } 100% { background-position: 200% 0; } }
+    @keyframes whaleSlideIn {
+      from { opacity: 0; transform: translateX(48px) scale(0.95); }
+      to { opacity: 1; transform: translateX(0) scale(1); }
+    }
+    .whale-alert.leaving {
+      opacity: 0; transform: translateX(40px); transition: all .25s ease-in;
+    }
+    .whale-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 9px;
+    }
+    .whale-tag {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 800; letter-spacing: 0.4px; text-transform: uppercase;
+      color: #1c1917; background: linear-gradient(135deg, #fde047, #f59e0b);
+      padding: 3px 9px; border-radius: 999px;
+      box-shadow: 0 2px 10px rgba(251, 191, 36, 0.38);
+    }
+    .whale-close {
+      background: transparent; color: var(--muted); border: none; padding: 2px 6px;
+      font-size: 14px; cursor: pointer; border-radius: 6px;
+    }
+    .whale-close:hover { background: rgba(255,255,255,0.08); color: #fff; }
+    .whale-body { display: flex; align-items: center; gap: 11px; }
+    .whale-info { flex: 1; min-width: 0; }
+    .whale-coins-big {
+      font-size: 18px; font-weight: 900; color: #fde047; font-variant-numeric: tabular-nums;
+      letter-spacing: -0.3px;
+    }
+    .whale-actions {
+      display: flex; gap: 6px; margin-top: 10px; padding-top: 9px;
+      border-top: 1px solid rgba(251, 191, 36, 0.16);
+    }
+    .alert-ctrl {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .alert-ctrl select {
+      width: auto; border: none; background: transparent; color: #fde68a;
+      padding: 2px 4px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .alert-ctrl select:focus { box-shadow: none; }
+    .alert-ctrl select option { background: #0f172a; color: #f1f5f9; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>🎯 TikTok Live User Manager <span style="font-size:13px;font-weight:500;color:var(--muted)">Lọc User Nước Ngoài Công Khai Lv.21–27</span></h1>
-      <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Đang dừng</span></div>
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/>
+          </svg>
+        </div>
+        <div>
+          <h1>TikTok Live Analytics Studio</h1>
+          <div class="subtitle">Lọc User Nước Ngoài Công Khai Lv.21–27 · Theo dõi Quà &amp; Đại Gia Realtime</div>
+        </div>
+      </div>
+      <div class="header-right">
+        <div class="alert-ctrl" title="Mốc xu tự động nổ thông báo đại gia">
+          <button id="btnSoundToggle" class="icon-btn" style="width:22px;height:22px" onclick="toggleAlertSound()" title="Bật/tắt âm báo">🔔</button>
+          <select id="whaleThreshold">
+            <option value="100">Báo ≥ 100 xu</option>
+            <option value="500" selected>Báo ≥ 500 xu</option>
+            <option value="1000">Báo ≥ 1,000 xu</option>
+            <option value="5000">Báo ≥ 5,000 xu</option>
+            <option value="0">Tắt báo</option>
+          </select>
+        </div>
+        <button class="btn-ghost btn-sm" onclick="testWhaleAlert()" title="Xem thử thông báo nổ đơn to">🔥 Thử nổ đơn to</button>
+        <div id="ssePill" class="status-pill"><span class="dot"></span><span id="sseText">Realtime: Đang kết nối...</span></div>
+        <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Đang dừng</span></div>
+        <button id="btnTogglePanel" class="btn-ghost btn-sm" onclick="toggleControlPanel()">▲ Ẩn cấu hình</button>
+      </div>
     </header>
 
-    <div class="grid-top">
-      <!-- Bảng điều khiển & Ném link -->
+    <!-- Live Gift Ticker (Realtime SSE) -->
+    <div id="liveTicker" class="live-ticker">
+      <span class="ticker-badge">⚡ Vừa tặng quà</span>
+      <div id="tickerItems" class="ticker-items"></div>
+    </div>
+
+    <!-- KPI Strip -->
+    <div class="kpi-strip">
+      <div class="stat-box" style="--kpi-accent:#10b981">
+        <div class="stat-top"><span class="label">Tổng User đạt chuẩn</span><span class="stat-icon">👤</span></div>
+        <div class="val green" id="stTotal">0</div>
+        <div class="hint" id="stTodayHint">Mới hôm nay: +0</div>
+      </div>
+      <div class="stat-box" style="--kpi-accent:#fbbf24">
+        <div class="stat-top"><span class="label">Chưa nhắn tin</span><span class="stat-icon">📩</span></div>
+        <div class="val yellow" id="stUncontacted">0</div>
+        <div class="hint" id="stContactHint">Có Bio liên hệ: 0</div>
+      </div>
+      <div class="stat-box" style="--kpi-accent:#f59e0b">
+        <div class="stat-top"><span class="label">Tổng Xu ghi nhận</span><span class="stat-icon">🪙</span></div>
+        <div class="val yellow" id="stCoins">0</div>
+        <div class="hint" id="stUsdHint">~$0.00 USD</div>
+      </div>
+      <div class="stat-box" style="--kpi-accent:#22d3ee">
+        <div class="stat-top"><span class="label">Người đập quà</span><span class="stat-icon">🎁</span></div>
+        <div class="val accent" id="stGifters">0</div>
+        <div class="hint" id="stDropsHint">0 lượt tặng quà</div>
+      </div>
+      <div class="stat-box" style="--kpi-accent:#c084fc">
+        <div class="stat-top"><span class="label">Sự kiện đã quét</span><span class="stat-icon">📡</span></div>
+        <div class="val purple" id="stEvents">0</div>
+        <div class="hint" id="stFilteredHint">Loại VN: 0 · Riêng tư: 0</div>
+      </div>
+      <div class="stat-box" style="--kpi-accent:#fe2c55">
+        <div class="stat-top"><span class="label">Phòng đang mở</span><span class="stat-icon">📺</span></div>
+        <div class="val accent" id="stRooms">0</div>
+        <div class="hint" id="stPoolHint">Bể xoay vòng: 0 idol</div>
+      </div>
+    </div>
+
+    <!-- Control Panel & Live Log -->
+    <div id="controlGrid" class="grid-top">
       <div class="card">
         <h2>
-          <span>1. Dán link Live Idol (mỗi link 1 dòng)</span>
+          <span>🎛️ 1. Cấu hình &amp; Danh sách Link Live Idol</span>
           <span class="sub" id="keyBadge"></span>
         </h2>
-        <textarea id="linksInput" placeholder="Dán 1 hoặc nhiều link live vào đây, ví dụ:&#10;https://www.tiktok.com/@star.e.101/live&#10;https://www.tiktok.com/@orzlyson1807/live"></textarea>
+        <textarea id="linksInput" placeholder="Dán 1 hoặc nhiều link live vào đây (mỗi dòng 1 link), ví dụ:&#10;https://www.tiktok.com/@star.e.101/live&#10;https://www.tiktok.com/@orzlyson1807/live"></textarea>
 
         <div class="form-row">
-          <div class="field" style="max-width:95px">
+          <div class="field" style="max-width:86px">
             <label>Cấp từ</label>
             <input type="number" id="minLevel" value="21" min="1" max="50" />
           </div>
-          <div class="field" style="max-width:95px">
+          <div class="field" style="max-width:86px">
             <label>Đến cấp</label>
             <input type="number" id="maxLevel" value="27" min="1" max="50" />
           </div>
@@ -219,7 +738,7 @@
             <label>Phòng song song</label>
             <input type="number" id="maxRooms" value="5" min="1" max="20" />
           </div>
-          <div class="field" style="max-width:120px">
+          <div class="field" style="max-width:115px">
             <label>Đổi phòng (phút)</label>
             <input type="number" id="roomMaxMinutes" value="30" min="5" max="240" />
           </div>
@@ -230,65 +749,135 @@
         </div>
 
         <div class="checks">
-          <label><input type="checkbox" id="continuousRotate" checked /> 🔄 Chạy nguyên ngày 24/7 (tự nhảy phòng)</label>
-          <label><input type="checkbox" id="verifiedPublicOnly" checked /> Chỉ TK công khai</label>
-          <label><input type="checkbox" id="autoPk" checked /> Tự mở rộng PK / Co-host</label>
-          <label><input type="checkbox" id="watchClipboard" checked /> Tự bắt link Copy (Clipboard)</label>
+          <label><input type="checkbox" id="continuousRotate" checked /> 🔄 Chạy 24/7 xoay vòng</label>
+          <label><input type="checkbox" id="verifiedPublicOnly" checked /> 🔓 Chỉ TK công khai</label>
+          <label><input type="checkbox" id="autoPk" checked /> ⚔️ Tự mở rộng PK / Co-host</label>
+          <label><input type="checkbox" id="watchClipboard" checked /> 📋 Tự bắt link Copy</label>
         </div>
 
         <div class="actions">
           <button id="btnStart" class="btn-primary" onclick="startCrawl()">▶ Bắt đầu Crawl</button>
-          <button id="btnAddHot" class="btn-accent" onclick="addHotLinks()" style="display:none">＋ Thêm link vào phiên đang chạy</button>
-          <button id="btnStop" class="btn-danger" onclick="stopCrawl()" disabled>■ Dừng & Lưu</button>
+          <button id="btnAddHot" class="btn-accent" onclick="addHotLinks()" style="display:none">＋ Thêm link nóng</button>
+          <button id="btnStop" class="btn-danger" onclick="stopCrawl()" disabled>■ Dừng &amp; Lưu</button>
         </div>
       </div>
 
-      <!-- Thống kê & Live Log -->
       <div class="card">
-        <h2><span>2. Tiến độ & Log trực tiếp</span><span class="sub" id="dbName"></span></h2>
-        <div class="stats-grid">
-          <div class="stat-box"><div class="label">Tổng User trong DB</div><div class="val green" id="stTotal">0</div></div>
-          <div class="stat-box"><div class="label">Chưa nhắn tin</div><div class="val yellow" id="stUncontacted">0</div></div>
-          <div class="stat-box"><div class="label">Mới hôm nay</div><div class="val accent" id="stToday">0</div></div>
-          <div class="stat-box"><div class="label">Tổng Xu đã ghi nhận</div><div class="val yellow" id="stCoins">0</div></div>
-          <div class="stat-box"><div class="label">Người đập quà (unique)</div><div class="val accent" id="stGifters">0</div></div>
-          <div class="stat-box"><div class="label">Sự kiện / Loại (VN-RT)</div><div class="val" style="font-size:16px" id="stEvents">0</div></div>
-        </div>
+        <h2><span>📟 2. Phòng đang LIVE &amp; Nhật ký trực tiếp</span><span class="sub" id="dbName"></span></h2>
         <div id="activeRooms" class="active-tags"></div>
         <div id="logBox" class="log-box">Chưa bắt đầu phiên crawl. Dán link live bên trái rồi bấm "Bắt đầu Crawl"...</div>
       </div>
     </div>
 
-    <!-- Tabs chuyển đổi -->
+    <!-- Navigation Tabs -->
     <div class="tabs">
-      <button id="tabBtnUsers" class="tab-btn active" onclick="switchTab('users')">👤 Danh sách User lọc (<span id="tabUsersCount">0</span>)</button>
-      <button id="tabBtnLeads" class="tab-btn" onclick="switchTab('leads')">💎 Khách hàng tiềm năng (<span id="tabLeadsCount">0</span>)</button>
-      <button id="tabBtnGifts" class="tab-btn" onclick="switchTab('gifts')">🎁 Ai đang đập quà trực tiếp (<span id="tabGiftsCount">0</span> người)</button>
-      <button id="tabBtnIdols" class="tab-btn" onclick="switchTab('idols')">🏆 Xếp hạng Idol & Top Phòng</button>
+      <button id="tabBtnGifts" class="tab-btn active" onclick="switchTab('gifts')">
+        🎁 Đập quà Realtime <span class="tab-count" id="tabGiftsCount">0</span>
+      </button>
+      <button id="tabBtnUsers" class="tab-btn" onclick="switchTab('users')">
+        👤 Danh sách User lọc <span class="tab-count" id="tabUsersCount">0</span>
+      </button>
+      <button id="tabBtnLeads" class="tab-btn" onclick="switchTab('leads')">
+        💎 Khách hàng tiềm năng <span class="tab-count" id="tabLeadsCount">0</span>
+      </button>
+      <button id="tabBtnIdols" class="tab-btn" onclick="switchTab('idols')">
+        🏆 Xếp hạng Idol &amp; Top Phòng
+      </button>
     </div>
 
-    <!-- Tab 1: Bảng quản lý User & Xuất CSV -->
-    <div id="tabUsers" class="card">
+    <!-- Tab 1 (Default): Đập quà Realtime -->
+    <div id="tabGifts" class="card">
       <div class="toolbar">
         <div class="toolbar-left">
-          <h2 style="margin:0 8px 0 0">3. Danh sách User (<span id="shownCount">0</span>)</h2>
-          <input type="text" id="filterSearch" placeholder="Tìm username, nickname, bio, idol..." oninput="loadUsers()" />
+          <select id="giftPeriod" onchange="loadGifts()">
+            <option value="all" selected>Kỳ: Toàn thời gian</option>
+            <option value="today">Kỳ: Hôm nay</option>
+            <option value="week">Kỳ: 7 ngày (Tuần)</option>
+            <option value="month">Kỳ: 30 ngày (Tháng)</option>
+          </select>
+          <input type="text" id="giftIdolFilter" placeholder="🔍 Lọc theo phòng Idol..." oninput="debouncedLoadGifts()" />
+          <select id="giftMinCoins" onchange="loadGifts()">
+            <option value="0" selected>Tất cả mức xu (kể cả quà nhỏ)</option>
+            <option value="10">Đập từ ≥ 10 xu</option>
+            <option value="50">Đập từ ≥ 50 xu</option>
+            <option value="100">Đập từ ≥ 100 xu</option>
+            <option value="500">Đập từ ≥ 500 xu</option>
+            <option value="1000">Đập từ ≥ 1,000 xu</option>
+            <option value="5000">Đập từ ≥ 5,000 xu</option>
+          </select>
+          <select id="giftRegion" onchange="loadGifts()">
+            <option value="all" selected>Quốc tịch: Tất cả</option>
+            <option value="foreign_strict">Chỉ nước ngoài</option>
+            <option value="exclude_vn">Loại Việt Nam</option>
+          </select>
+          <label class="filter-pill">
+            <input type="checkbox" id="giftOnlyLv2127" onchange="loadGifts()" /> Chỉ Lv.21–27
+          </label>
+        </div>
+        <div class="toolbar-right">
+          <button class="btn-export" onclick="downloadGiftCsv('top-gifters-csv')">⬇ CSV Top Đập Quà</button>
+          <button class="btn-export" onclick="downloadGiftCsv('gifts-csv')">⬇ CSV Lịch Sử Quà</button>
+        </div>
+      </div>
+
+      <div class="gift-grid">
+        <div class="sub-panel">
+          <div class="sub-panel-head">
+            <span>🏆 Top Người Đập Quà</span>
+            <span class="sub num"><b id="topGifterCount">0</b> người · bấm dòng xem hồ sơ</span>
+          </div>
+          <div style="max-height:620px;overflow:auto">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:42px">#</th>
+                  <th>Người tặng</th>
+                  <th style="width:128px">Tổng Xu</th>
+                  <th>Quà đã tặng</th>
+                  <th>Phòng Idol</th>
+                </tr>
+              </thead>
+              <tbody id="topGiftersBody">
+                <tr><td colspan="5"><div class="empty-state"><div class="empty-icon">🎁</div>Đang tải dữ liệu đập quà...</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sub-panel">
+          <div class="sub-panel-head">
+            <span>⚡ Luồng Tặng Quà Trực Tiếp</span>
+            <span class="sub num"><b id="recentGiftCount">0</b> lượt gần nhất</span>
+          </div>
+          <div id="recentGiftsBody" class="feed-list">
+            <div class="empty-state"><div class="empty-icon">⚡</div>Đang chờ tín hiệu đập quà realtime...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Danh sách User lọc & CRM -->
+    <div id="tabUsers" class="card" style="display:none">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input type="text" id="filterSearch" placeholder="🔍 Tìm username, nickname, bio, idol..." oninput="debouncedLoadUsers()" />
           <select id="filterContacted" onchange="loadUsers()">
             <option value="all">Trạng thái: Tất cả</option>
             <option value="no">Chưa nhắn tin</option>
             <option value="yes">Đã nhắn tin</option>
           </select>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="filterToday" onchange="loadUsers()" /> Chỉ mới hôm nay
+          <label class="filter-pill">
+            <input type="checkbox" id="filterToday" onchange="loadUsers()" /> Mới hôm nay
           </label>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="filterHasContact" onchange="loadUsers()" /> Có IG/TG/Line ở Bio
+          <label class="filter-pill">
+            <input type="checkbox" id="filterHasContact" onchange="loadUsers()" /> Có IG/TG/Line
           </label>
+          <span class="sub num">Hiển thị: <b id="shownCount">0</b></span>
         </div>
         <div class="toolbar-right">
-          <button class="btn-accent" onclick="downloadExport('csv')">⬇ Tải CSV</button>
-          <button class="btn-primary" onclick="downloadExport('xlsx')">⬇ Tải Excel (.xlsx)</button>
-          <button class="btn-ghost" onclick="downloadExport('json')">⬇ JSON</button>
+          <button class="btn-accent btn-sm" onclick="downloadExport('csv')">⬇ CSV</button>
+          <button class="btn-primary btn-sm" onclick="downloadExport('xlsx')">⬇ Excel (.xlsx)</button>
+          <button class="btn-ghost btn-sm" onclick="downloadExport('json')">⬇ JSON</button>
         </div>
       </div>
 
@@ -298,65 +887,85 @@
             <tr>
               <th>#</th>
               <th>Cấp</th>
-              <th>User & Link TikTok</th>
-              <th>Xu đã đập</th>
+              <th>User &amp; Link TikTok</th>
+              <th>Quà đã tặng &amp; Xu</th>
               <th>Follower / Following</th>
               <th>Liên hệ trong Bio</th>
-              <th>Tín hiệu</th>
+              <th>Quốc tịch</th>
               <th>Idol</th>
-              <th>Thời gian</th>
+              <th>Gần nhất</th>
               <th>Đã nhắn</th>
               <th>Ghi chú</th>
               <th></th>
             </tr>
           </thead>
           <tbody id="usersBody">
-            <tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">Đang tải danh sách...</td></tr>
+            <tr><td colspan="12"><div class="empty-state"><div class="empty-icon">👤</div>Đang tải danh sách...</div></td></tr>
           </tbody>
         </table>
       </div>
     </div>
 
-    <!-- Tab 2: Khách hàng tiềm năng (Lead Scoring + Donate theo Tuần / Tháng) -->
+    <!-- Tab 3: Khách hàng tiềm năng -->
     <div id="tabLeads" class="card" style="display:none">
+      <div class="preset-bar">
+        <button id="presetAll" class="preset-btn active" onclick="applyLeadPreset('all')">⭐ Tất cả tiềm năng</button>
+        <button id="presetMulti" class="preset-btn" onclick="applyLeadPreset('multi_quality')">🔥 Chất lượng nhiều phiên (≥2 phòng · ≥100 xu)</button>
+        <button id="presetWhale" class="preset-btn" onclick="applyLeadPreset('vip_whale')">👑 Đại Gia VIP (≥500 xu · HOT)</button>
+        <button id="presetReady" class="preset-btn" onclick="applyLeadPreset('ready_dm')">📩 Sẵn sàng nhắn ngay (Có Bio · Công khai)</button>
+      </div>
       <div class="toolbar">
         <div class="toolbar-left">
-          <select id="leadPeriod" onchange="loadLeads()">
+          <select id="leadPeriod" onchange="clearPresetHighlight(); loadLeads()">
             <option value="today">Kỳ: Hôm nay</option>
-            <option value="week">Kỳ: 7 ngày (Hàng tuần)</option>
-            <option value="month" selected>Kỳ: 30 ngày (Hàng tháng)</option>
+            <option value="week">Kỳ: 7 ngày (Tuần)</option>
+            <option value="month" selected>Kỳ: 30 ngày (Tháng)</option>
             <option value="all">Kỳ: Toàn thời gian</option>
           </select>
-          <select id="leadTier" onchange="loadLeads()">
+          <select id="leadTier" onchange="clearPresetHighlight(); loadLeads()">
             <option value="all" selected>Phân hạng: Tất cả</option>
-            <option value="hot">🔥 HOT VIP (≥65 điểm)</option>
+            <option value="hot">🔥 HOT VIP (≥65đ)</option>
             <option value="warm">⭐ Tiềm năng cao (42–64đ)</option>
             <option value="normal">✅ Tiềm năng (&lt;42đ)</option>
           </select>
-          <select id="leadRegion" onchange="loadLeads()">
+          <select id="leadMinIdols" onchange="clearPresetHighlight(); loadLeads()">
+            <option value="0" selected>Mọi số phòng live</option>
+            <option value="2">≥ 2 phiên/phòng live</option>
+            <option value="3">≥ 3 phiên/phòng live</option>
+            <option value="5">≥ 5 phiên/phòng live</option>
+          </select>
+          <select id="leadMinDays" onchange="clearPresetHighlight(); loadLeads()">
+            <option value="0" selected>Mọi số ngày</option>
+            <option value="2">Hoạt động ≥ 2 ngày</option>
+            <option value="3">Hoạt động ≥ 3 ngày</option>
+          </select>
+          <select id="leadRegion" onchange="clearPresetHighlight(); loadLeads()">
             <option value="foreign_strict" selected>Chỉ nước ngoài</option>
             <option value="exclude_vn">Loại Việt Nam</option>
             <option value="all">Tất cả quốc tịch</option>
           </select>
-          <select id="leadMinCoins" onchange="loadLeads()">
+          <select id="leadMinCoins" onchange="clearPresetHighlight(); loadLeads()">
             <option value="0" selected>Mọi mức xu</option>
             <option value="100">Đập ≥ 100 xu</option>
             <option value="500">Đập ≥ 500 xu</option>
             <option value="1000">Đập ≥ 1,000 xu</option>
             <option value="5000">Đập ≥ 5,000 xu</option>
           </select>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="leadOnlyLv2127" onchange="loadLeads()" /> Chỉ Lv.21–27
+          <label class="filter-pill">
+            <input type="checkbox" id="leadOnlyLv2127" onchange="clearPresetHighlight(); loadLeads()" /> Chỉ Lv.21–27
           </label>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="leadUncontacted" checked onchange="loadLeads()" /> Chỉ chưa nhắn
+          <label class="filter-pill">
+            <input type="checkbox" id="leadOnlyPublic" onchange="clearPresetHighlight(); loadLeads()" /> Chỉ TK công khai
           </label>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="leadHasContact" onchange="loadLeads()" /> Có IG/TG/Line
+          <label class="filter-pill">
+            <input type="checkbox" id="leadUncontacted" checked onchange="clearPresetHighlight(); loadLeads()" /> Chưa nhắn
+          </label>
+          <label class="filter-pill">
+            <input type="checkbox" id="leadHasContact" onchange="clearPresetHighlight(); loadLeads()" /> Có Bio liên hệ
           </label>
         </div>
         <div class="toolbar-right">
-          <button class="btn-primary" onclick="downloadLeadsCsv()">⬇ Tải CSV Khách Tiềm Năng</button>
+          <button class="btn-primary btn-sm" onclick="downloadLeadsCsv()">⬇ Tải CSV Khách Tiềm Năng</button>
         </div>
       </div>
 
@@ -367,105 +976,26 @@
               <th>#</th>
               <th>Điểm / Hạng</th>
               <th>Cấp</th>
-              <th>Khách hàng & Link</th>
-              <th>Donate kỳ này</th>
+              <th>Khách hàng &amp; Link</th>
+              <th>Donate &amp; Quà đã tặng</th>
+              <th>Độ phủ phiên live</th>
               <th>Lý do tiềm năng</th>
               <th>Liên hệ Bio</th>
-              <th>Phòng Idol</th>
-              <th>Hoạt động</th>
+              <th>Đã nhắn</th>
             </tr>
           </thead>
           <tbody id="leadsBody">
-            <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px">Đang tính điểm khách hàng tiềm năng...</td></tr>
+            <tr><td colspan="9"><div class="empty-state"><div class="empty-icon">💎</div>Đang tính điểm khách hàng tiềm năng...</div></td></tr>
           </tbody>
         </table>
       </div>
     </div>
 
-    <!-- Tab 2: Ai đang đập quà trực tiếp (Top Gifters & Luồng Live) -->
-    <div id="tabGifts" class="card" style="display:none">
-      <div class="toolbar">
-        <div class="toolbar-left">
-          <select id="giftPeriod" onchange="loadGifts()">
-            <option value="all" selected>Kỳ: Toàn thời gian</option>
-            <option value="today">Kỳ: Hôm nay</option>
-            <option value="week">Kỳ: 7 ngày (Tuần)</option>
-            <option value="month">Kỳ: 30 ngày (Tháng)</option>
-          </select>
-          <input type="text" id="giftIdolFilter" placeholder="Lọc theo phòng Idol (VD: orzlyson1807)..." oninput="loadGifts()" />
-          <select id="giftMinCoins" onchange="loadGifts()">
-            <option value="0">Tất cả mức xu</option>
-            <option value="10">Đập từ ≥ 10 xu</option>
-            <option value="50">Đập từ ≥ 50 xu</option>
-            <option value="100" selected>Đập từ ≥ 100 xu</option>
-            <option value="500">Đập từ ≥ 500 xu</option>
-            <option value="1000">Đập từ ≥ 1,000 xu</option>
-            <option value="5000">Đập từ ≥ 5,000 xu</option>
-          </select>
-          <select id="giftRegion" onchange="loadGifts()">
-            <option value="all" selected>Quốc tịch: Tất cả</option>
-            <option value="foreign_strict">Chỉ nước ngoài</option>
-            <option value="exclude_vn">Loại Việt Nam</option>
-          </select>
-          <label style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-            <input type="checkbox" id="giftOnlyLv2127" onchange="loadGifts()" /> Chỉ cấp 21–27
-          </label>
-        </div>
-        <div class="toolbar-right">
-          <button class="btn-primary" onclick="downloadGiftCsv('top-gifters-csv')">⬇ CSV Top Đập Quà</button>
-          <button class="btn-accent" onclick="downloadGiftCsv('gifts-csv')">⬇ CSV Lịch Sử Quà</button>
-        </div>
-      </div>
-
-      <div class="gift-grid">
-        <div>
-          <h2 style="margin:0 0 8px">🏆 Top Người Đập Quà Nhiều Nhất (<span id="topGifterCount">0</span>)</h2>
-          <div class="table-wrap" style="max-height:540px;overflow-y:auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Cấp</th>
-                  <th>Người đập & Link</th>
-                  <th>Tổng Xu</th>
-                  <th>Quà lớn nhất</th>
-                  <th>Phòng Idol</th>
-                </tr>
-              </thead>
-              <tbody id="topGiftersBody">
-                <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">Chưa có lượt đập quà nào khớp bộ lọc. Hãy chạy crawl để ghi nhận trực tiếp!</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div>
-          <h2 style="margin:0 0 8px">⚡ Luồng Đập Quà Trực Tiếp (<span id="recentGiftCount">0</span>)</h2>
-          <div class="table-wrap" style="max-height:540px;overflow-y:auto">
-            <table>
-              <thead>
-                <tr>
-                  <th>Giờ</th>
-                  <th>Người đập</th>
-                  <th>Quà & SL</th>
-                  <th>Xu</th>
-                  <th>Idol</th>
-                </tr>
-              </thead>
-              <tbody id="recentGiftsBody">
-                <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Đang chờ tín hiệu đập quà...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Tab 3: Xếp hạng Idol & Top Đóng Góp Trong Phòng (kiểu TikLeap / TikRadar) -->
+    <!-- Tab 4: Xếp hạng Idol & Top Phòng -->
     <div id="tabIdols" class="card" style="display:none">
       <div class="toolbar">
         <div class="toolbar-left">
-          <input type="text" id="supIdolFilter" placeholder="Lọc theo phòng Idol..." oninput="loadIdolsAndSupporters()" />
+          <input type="text" id="supIdolFilter" placeholder="🔍 Lọc theo phòng Idol..." oninput="debouncedLoadIdols()" />
           <select id="supMinScore" onchange="loadIdolsAndSupporters()">
             <option value="0">Top phòng: Mọi mức điểm</option>
             <option value="100" selected>Top phòng ≥ 100 xu</option>
@@ -480,35 +1010,41 @@
           </select>
         </div>
         <div class="toolbar-right">
-          <button class="btn-primary" onclick="window.location.href='/api/export/idols-csv'">⬇ CSV Xếp hạng Idol</button>
-          <button class="btn-accent" onclick="downloadSupportersCsv()">⬇ CSV Top Phòng</button>
+          <button class="btn-primary btn-sm" onclick="window.location.href='/api/export/idols-csv'">⬇ CSV Xếp hạng Idol</button>
+          <button class="btn-accent btn-sm" onclick="downloadSupportersCsv()">⬇ CSV Top Phòng</button>
         </div>
       </div>
 
       <div class="gift-grid">
         <div>
-          <h2 style="margin:0 0 8px">🔥 Xếp hạng Phòng Idol hút nhiều Xu nhất (<span id="idolRankCount">0</span>)</h2>
-          <div class="table-wrap" style="max-height:540px;overflow-y:auto">
+          <div class="section-title">
+            <span>🔥 Xếp hạng Phòng Idol hút nhiều Xu nhất</span>
+            <span class="sub num"><b id="idolRankCount">0</b> phòng</span>
+          </div>
+          <div class="table-wrap" style="max-height:580px;overflow-y:auto">
             <table>
               <thead>
                 <tr>
                   <th>#</th>
                   <th>Phòng Idol</th>
                   <th>Tổng Xu</th>
-                  <th>Đại gia (unique)</th>
+                  <th>Đại gia</th>
                   <th>Top #1 phòng</th>
                 </tr>
               </thead>
               <tbody id="idolRankBody">
-                <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Chưa có dữ liệu quà tặng theo phòng.</td></tr>
+                <tr><td colspan="5"><div class="empty-state"><div class="empty-icon">🏆</div>Chưa có dữ liệu quà tặng theo phòng.</div></td></tr>
               </tbody>
             </table>
           </div>
         </div>
 
         <div>
-          <h2 style="margin:0 0 8px">💎 Top Đóng Góp Trong Phòng (cả đập trước khi bật tool) (<span id="supCount">0</span>)</h2>
-          <div class="table-wrap" style="max-height:540px;overflow-y:auto">
+          <div class="section-title">
+            <span>💎 Top Đóng Góp Trong Phòng</span>
+            <span class="sub num"><b id="supCount">0</b> người</span>
+          </div>
+          <div class="table-wrap" style="max-height:580px;overflow-y:auto">
             <table>
               <thead>
                 <tr>
@@ -520,7 +1056,7 @@
                 </tr>
               </thead>
               <tbody id="supportersBody">
-                <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Đang chờ tín hiệu bảng xếp hạng phòng (RoomUserSeqEvent)...</td></tr>
+                <tr><td colspan="5"><div class="empty-state"><div class="empty-icon">💎</div>Đang chờ tín hiệu bảng xếp hạng phòng...</div></td></tr>
               </tbody>
             </table>
           </div>
@@ -529,35 +1065,475 @@
     </div>
   </div>
 
-  <!-- Modal Hồ Sơ Chi Tiết Đại Gia (Whale Profile kiểu TikMonitor / TikRadar) -->
+  <!-- Modal Hồ Sơ Chi Tiết Đại Gia -->
   <div id="profileModal" class="modal-backdrop" onclick="if(event.target===this) closeProfileModal()">
     <div class="modal">
       <div class="modal-head">
-        <h2 style="margin:0" id="modalTitle">📊 Hồ sơ đại gia</h2>
+        <h2 style="margin:0;font-size:16.5px" id="modalTitle">📊 Hồ sơ chi tiết</h2>
         <button class="btn-ghost btn-sm" onclick="closeProfileModal()">✕ Đóng</button>
       </div>
       <div id="modalBody">Đang tải...</div>
     </div>
   </div>
 
+  <div id="whaleStack" class="whale-stack"></div>
   <div id="toast" class="toast"></div>
 
   <script>
     let initialLinksLoaded = false;
+    let currentTab = "gifts";
+    let panelCollapsed = false;
+    let liveTickerQueue = [];
+    let sseSource = null;
+    let giftRefreshTimer = null;
+    let userRefreshTimer = null;
+    let alertSoundEnabled = true;
+
+    function toggleAlertSound() {
+      alertSoundEnabled = !alertSoundEnabled;
+      document.getElementById("btnSoundToggle").textContent = alertSoundEnabled ? "🔔" : "🔕";
+      showToast(alertSoundEnabled ? "Đã bật âm báo nổ đơn to" : "Đã tắt âm báo");
+    }
+
+    function playWhaleChime(coins) {
+      if (!alertSoundEnabled) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const notes = coins >= 2000 ? [587.33, 880, 1174.66, 1567.98] : [659.25, 987.77, 1318.51];
+        notes.forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.085);
+          gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.085);
+          gain.gain.exponentialRampToValueAtTime(0.16, ctx.currentTime + i * 0.085 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.085 + 0.34);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(ctx.currentTime + i * 0.085);
+          osc.stop(ctx.currentTime + i * 0.085 + 0.36);
+        });
+      } catch (_) {}
+    }
+
+    function showWhaleAlert(g, isDemo) {
+      const stack = document.getElementById("whaleStack");
+      if (!stack) return;
+      const coins = Number(g.total_coins || 0);
+      const usd = Number(g.est_usd != null ? g.est_usd : coins * 0.005).toFixed(2);
+      const isSuper = coins >= 2000;
+      playWhaleChime(coins);
+
+      const card = document.createElement("div");
+      card.className = "whale-alert";
+      const tagText = isSuper ? "👑 SIÊU ĐẠI GIA NỔ ĐƠN!" : "🔥 NỔ ĐƠN TO · ĐẬP QUÀ!";
+      const profileAction = isDemo
+        ? `showToast('Đây là thông báo mẫu — khi có đơn thật bấm sẽ mở Hồ sơ đại gia!')`
+        : `openGifterProfile('${esc(g.user_id)}')`;
+
+      card.innerHTML = `
+        <div class="whale-head">
+          <span class="whale-tag">${tagText}${isDemo ? " (DEMO)" : ""}</span>
+          <button class="whale-close" onclick="this.closest('.whale-alert').remove()" title="Đóng">✕</button>
+        </div>
+        <div class="whale-body">
+          ${renderAvatar(g.username, g.avatar_url, "lg")}
+          <div class="whale-info">
+            <div class="user-line">
+              <b style="color:#fff;font-size:14px">@${esc(g.username)}</b>
+              ${renderLevelBadge(g.gifter_level)}
+              ${g.detected_country ? `<span class="sig-badge">${esc(g.detected_country)}</span>` : ""}
+            </div>
+            <div style="margin-top:5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="gift-chip big">${renderGiftIcon(g.gift_name, g.gift_icon_url, true)}<span>${esc(g.gift_name)}</span><span class="qty">×${Number(g.repeat_count||1).toLocaleString()}</span></span>
+              <span class="sub">→ @${esc(g.idol_username)}</span>
+            </div>
+          </div>
+          <div style="text-align:right;flex-shrink:0">
+            <div class="whale-coins-big">${coins.toLocaleString()} xu</div>
+            <div class="sub num" style="color:#86efac;font-weight:700">~$${usd} USD</div>
+          </div>
+        </div>
+        <div class="whale-actions">
+          <button class="btn-accent btn-sm" style="flex:1;justify-content:center" onclick="${profileAction}">📊 Xem hồ sơ</button>
+          <button class="btn-ghost btn-sm" onclick="copyText('@${esc(g.username)}')">📋 Copy</button>
+          <a class="btn-ghost btn-sm" href="${esc(g.profile_url || ('https://www.tiktok.com/@' + g.username))}" target="_blank" rel="noopener">↗ TikTok</a>
+        </div>
+      `;
+
+      stack.prepend(card);
+      while (stack.children.length > 3) {
+        stack.lastElementChild.remove();
+      }
+      setTimeout(() => {
+        if (!card.isConnected) return;
+        card.classList.add("leaving");
+        setTimeout(() => card.remove(), 260);
+      }, 9500);
+    }
+
+    function testWhaleAlert() {
+      const samples = [
+        {
+          user_id: "demo_1",
+          username: "kenji_whale88",
+          nickname: "健二🇯🇵",
+          gifter_level: 27,
+          detected_country: "JP",
+          gift_name: "Galaxy",
+          repeat_count: 3,
+          total_coins: 3000,
+          est_usd: 15.0,
+          idol_username: "dj.lyandi",
+          profile_url: "https://www.tiktok.com/@kenji_whale88",
+        },
+        {
+          user_id: "demo_2",
+          username: "king_dubai_vip",
+          nickname: "Omar 🇦🇪",
+          gifter_level: 31,
+          detected_country: "AE",
+          gift_name: "Lion",
+          repeat_count: 1,
+          total_coins: 29999,
+          est_usd: 150.0,
+          idol_username: "jhebrewarren",
+          profile_url: "https://www.tiktok.com/@king_dubai_vip",
+        },
+        {
+          user_id: "demo_3",
+          username: "travel_king33",
+          nickname: "K1NGDOM",
+          gifter_level: 25,
+          detected_country: "US",
+          gift_name: "Meteor Shower",
+          repeat_count: 2,
+          total_coins: 6000,
+          est_usd: 30.0,
+          idol_username: "cindi_pov",
+          profile_url: "https://www.tiktok.com/@travel_king33",
+        },
+      ];
+      const pick = samples[Math.floor(Math.random() * samples.length)];
+      showWhaleAlert(pick, true);
+    }
+
+    const AVATAR_GRADIENTS = [
+      "linear-gradient(135deg,#06b6d4,#3b82f6)",
+      "linear-gradient(135deg,#8b5cf6,#ec4899)",
+      "linear-gradient(135deg,#f59e0b,#ef4444)",
+      "linear-gradient(135deg,#10b981,#06b6d4)",
+      "linear-gradient(135deg,#6366f1,#a855f7)",
+      "linear-gradient(135deg,#ec4899,#f43f5e)",
+    ];
 
     function showToast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.style.display = "block";
-      setTimeout(() => { el.style.display = "none"; }, 2600);
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 2600);
     }
 
     function esc(str) {
-      return String(str || "")
+      return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function debounce(fn, ms) {
+      let t;
+      return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+    }
+
+    const debouncedLoadUsers = debounce(loadUsers, 250);
+    const debouncedLoadGifts = debounce(loadGifts, 250);
+    const debouncedLoadIdols = debounce(loadIdolsAndSupporters, 250);
+
+    function renderAvatar(name, avatarUrl, size) {
+      const s = String(name || "?").trim();
+      let hash = 0;
+      for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) | 0;
+      const bg = AVATAR_GRADIENTS[Math.abs(hash) % AVATAR_GRADIENTS.length];
+      const ch = s.replace(/^@/, "").charAt(0) || "?";
+      const sizeCls = size ? ` ${size}` : "";
+      if (avatarUrl && /^https?:\/\//i.test(avatarUrl)) {
+        return `<div class="avatar${sizeCls}" style="background:${bg}"><img src="${esc(avatarUrl)}" alt="${esc(s)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith(document.createTextNode('${esc(ch)}'))" /></div>`;
+      }
+      return `<div class="avatar${sizeCls}" style="background:${bg}">${esc(ch)}</div>`;
+    }
+
+    function renderRank(idx) {
+      if (idx === 0) return `<span class="rank-medal">🥇</span>`;
+      if (idx === 1) return `<span class="rank-medal">🥈</span>`;
+      if (idx === 2) return `<span class="rank-medal">🥉</span>`;
+      return `<span class="rank-num">${idx + 1}</span>`;
+    }
+
+    function renderLevelBadge(lv) {
+      if (lv == null) return `<span class="lv-badge">Lv.?</span>`;
+      const n = Number(lv);
+      const cls = n >= 28 ? "lv-badge lv-vip" : (n >= 25 ? "lv-badge lv-high" : "lv-badge");
+      return `<span class="${cls}">Lv.${n}</span>`;
+    }
+
+    const GIFT_EMOJI_MAP = [
+      ["universe", "🪐"], ["galaxy", "🌌"], ["lion", "🦁"], ["dragon", "🐉"],
+      ["whale", "🐋"], ["falcon", "🦅"], ["phoenix", "🔥"], ["castle", "🏰"],
+      ["yacht", "🛥️"], ["jet", "✈️"], ["rocket", "🚀"], ["car", "🏎️"],
+      ["rose", "🌹"], ["bouquet", "💐"], ["flower", "🌸"], ["heart", "❤️"],
+      ["finger", "🫰"], ["love", "💖"], ["kiss", "💋"], ["doughnut", "🍩"],
+      ["donut", "🍩"], ["cake", "🎂"], ["ice cream", "🍦"], ["coffee", "☕"],
+      ["crown", "👑"], ["diamond", "💎"], ["ring", "💍"], ["gem", "💎"],
+      ["swan", "🦢"], ["corgi", "🐕"], ["cat", "🐱"], ["panda", "🐼"],
+      ["bear", "🧸"], ["duck", "🦆"], ["butterfly", "🦋"], ["perfume", "🧴"],
+      ["cap", "🧢"], ["hat", "🎩"], ["glasses", "🕶️"], ["star", "⭐"],
+      ["firework", "🎆"], ["confetti", "🎉"], ["balloon", "🎈"], ["gg", "🎮"],
+      ["money", "💵"], ["coin", "🪙"], ["trophy", "🏆"], ["mic", "🎤"],
+      ["music", "🎵"], ["tiktok", "🎵"], ["hand", "👏"], ["clap", "👏"],
+    ];
+
+    function giftFallbackEmoji(name) {
+      const low = String(name || "").toLowerCase();
+      for (const [k, emoji] of GIFT_EMOJI_MAP) {
+        if (low.includes(k)) return emoji;
+      }
+      return "🎁";
+    }
+
+    function renderGiftIcon(name, iconUrl, large) {
+      const emoji = giftFallbackEmoji(name);
+      if (iconUrl && /^https?:\/\//i.test(iconUrl)) {
+        const cls = large ? "gift-img lg" : "gift-img";
+        return `<img class="${cls}" src="${esc(iconUrl)}" alt="${esc(name)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.replaceWith(document.createTextNode('${emoji}'))" />`;
+      }
+      return `<span>${emoji}</span>`;
+    }
+
+    function renderIdolPills(idolsStr) {
+      const list = String(idolsStr || "").split(",").map(s => s.trim()).filter(Boolean);
+      if (!list.length) return `<span class="sub">—</span>`;
+      const shown = list.slice(0, 2).map(u => `<span class="idol-pill">@${esc(u)}</span>`).join("");
+      const more = list.length > 2 ? `<span class="idol-pill" title="${esc(list.join(', '))}">+${list.length - 2}</span>` : "";
+      return shown + more;
+    }
+
+    function renderGiftChips(summary, breakdown) {
+      if (Array.isArray(breakdown) && breakdown.length) {
+        return `<div class="gift-chips">${breakdown.slice(0, 3).map(it => {
+          const big = Number(it.total_coins || 0) >= 500 ? " big" : "";
+          return `<span class="gift-chip${big}" title="${Number(it.total_coins||0).toLocaleString()} xu">${renderGiftIcon(it.gift_name, it.gift_icon_url)}<span>${esc(it.gift_name)}</span><span class="qty">×${Number(it.total_qty||0).toLocaleString()}</span></span>`;
+        }).join("")}${breakdown.length > 3 ? `<span class="gift-chip">+${breakdown.length - 3}</span>` : ""}</div>`;
+      }
+      if (!summary) return `<span class="sub">—</span>`;
+      return `<div class="gift-chips">${String(summary).split(" · ").slice(0, 3).map(p => `<span class="gift-chip">${giftFallbackEmoji(p)} ${esc(p)}</span>`).join("")}</div>`;
+    }
+
+    function toggleControlPanel() {
+      panelCollapsed = !panelCollapsed;
+      document.getElementById("controlGrid").classList.toggle("collapsed", panelCollapsed);
+      document.getElementById("btnTogglePanel").textContent = panelCollapsed ? "▼ Hiện cấu hình" : "▲ Ẩn cấu hình";
+    }
+
+    // ---- Realtime SSE Connection ----
+    function connectSSE() {
+      if (sseSource) { try { sseSource.close(); } catch (_) {} }
+      const pill = document.getElementById("ssePill");
+      const txt = document.getElementById("sseText");
+
+      sseSource = new EventSource("/api/stream");
+
+      sseSource.addEventListener("connected", () => {
+        pill.className = "status-pill sse-ok";
+        txt.textContent = "⚡ Realtime ON";
+      });
+
+      sseSource.onerror = () => {
+        pill.className = "status-pill";
+        txt.textContent = "Realtime: Đang nối lại...";
+      };
+
+      sseSource.addEventListener("log", (ev) => {
+        try {
+          const { line } = JSON.parse(ev.data);
+          const logBox = document.getElementById("logBox");
+          const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 45;
+          const lines = logBox.textContent ? logBox.textContent.split("\n") : [];
+          lines.push(line);
+          if (lines.length > 150) lines.splice(0, lines.length - 150);
+          logBox.textContent = lines.join("\n");
+          if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+        } catch (_) {}
+      });
+
+      sseSource.addEventListener("gift", (ev) => {
+        try {
+          const g = JSON.parse(ev.data);
+          pushLiveTicker(g);
+          prependRealtimeGiftRow(g);
+          const threshold = Number(document.getElementById("whaleThreshold")?.value || 0);
+          if (threshold > 0 && Number(g.total_coins || 0) >= threshold) {
+            showWhaleAlert(g, false);
+          }
+          clearTimeout(giftRefreshTimer);
+          giftRefreshTimer = setTimeout(() => {
+            loadState();
+            if (currentTab === "gifts") loadGifts();
+          }, 900);
+        } catch (_) {}
+      });
+
+      sseSource.addEventListener("match", () => {
+        clearTimeout(userRefreshTimer);
+        userRefreshTimer = setTimeout(() => {
+          loadState();
+          if (currentTab === "users") loadUsers();
+        }, 1000);
+      });
+    }
+
+    function pushLiveTicker(g) {
+      liveTickerQueue.unshift(g);
+      if (liveTickerQueue.length > 12) liveTickerQueue.length = 12;
+      const bar = document.getElementById("liveTicker");
+      const container = document.getElementById("tickerItems");
+      bar.classList.add("visible");
+      container.innerHTML = liveTickerQueue.map(item => `
+        <span class="ticker-item" onclick="openGifterProfile('${esc(item.user_id)}')" title="Bấm xem hồ sơ chi tiết">
+          ${renderAvatar(item.username, item.avatar_url, "sm")}
+          <b>@${esc(item.username)}</b>
+          <span class="sub">Lv.${esc(item.gifter_level ?? "?")}</span>
+          <span style="color:#fde68a;font-weight:700;display:inline-flex;align-items:center;gap:4px">${renderGiftIcon(item.gift_name, item.gift_icon_url)} ${esc(item.gift_name)} ×${esc(item.repeat_count)}</span>
+          <span class="num" style="color:#6ee7b7;font-weight:700">${Number(item.total_coins||0).toLocaleString()} xu</span>
+          <span class="sub">→ @${esc(item.idol_username)}</span>
+        </span>
+      `).join("");
+    }
+
+    function giftMatchesCurrentFilter(g) {
+      const idolFilter = document.getElementById("giftIdolFilter").value.trim().toLowerCase();
+      const minCoins = Number(document.getElementById("giftMinCoins").value || 0);
+      const region = document.getElementById("giftRegion").value;
+      const only2127 = document.getElementById("giftOnlyLv2127").checked;
+
+      if (idolFilter && !String(g.idol_username || "").toLowerCase().includes(idolFilter)) return false;
+      if (minCoins > 0 && Number(g.total_coins || 0) < minCoins) return false;
+      if (region === "foreign_strict" && g.nationality_status !== "foreign_confirmed") return false;
+      if (region === "exclude_vn" && g.nationality_status === "vietnamese") return false;
+      if (only2127) {
+        const lv = Number(g.gifter_level);
+        if (!lv || lv < 21 || lv > 27) return false;
+      }
+      return true;
+    }
+
+    function buildRecentGiftRowHtml(g, flash) {
+      const tm = String(g.sent_at || "").slice(11, 19);
+      const coins = Number(g.total_coins || 0);
+      const bigCls = coins >= 500 ? " big" : "";
+      const itemCls = "feed-item" + (coins >= 500 ? " big-drop" : "") + (flash ? " flash-new" : "");
+      return `
+        <div class="${itemCls}" onclick="openGifterProfile('${esc(g.user_id)}')">
+          ${renderAvatar(g.username, g.avatar_url)}
+          <div class="feed-body">
+            <div class="feed-top">
+              <span class="user-handle">@${esc(g.username)}</span>
+              ${renderLevelBadge(g.gifter_level)}
+              ${g.detected_country ? `<span class="sig-badge">${esc(g.detected_country)}</span>` : ""}
+              <span class="row-actions" onclick="event.stopPropagation()">
+                <button class="icon-btn" onclick="copyText('@${esc(g.username)}')" title="Copy @username">📋</button>
+                <a class="icon-btn" href="${esc(g.profile_url)}" target="_blank" rel="noopener" title="Mở TikTok">↗</a>
+              </span>
+            </div>
+            <div class="feed-gift-row">
+              <span class="gift-chip${bigCls}">${renderGiftIcon(g.gift_name, g.gift_icon_url, true)}<span>${esc(g.gift_name)}</span><span class="qty">×${Number(g.repeat_count||1).toLocaleString()}</span></span>
+              <span class="sub">→</span>
+              <span class="idol-pill">@${esc(g.idol_username)}</span>
+            </div>
+          </div>
+          <div class="feed-right">
+            <div class="coins-val">${coins.toLocaleString()} xu</div>
+            <div class="sub num">~$${Number(g.est_usd || 0).toFixed(2)} · ${esc(tm)}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function prependRealtimeGiftRow(g) {
+      if (!giftMatchesCurrentFilter(g)) return;
+      const body = document.getElementById("recentGiftsBody");
+      const empty = body.querySelector(".empty-state");
+      if (empty) body.innerHTML = "";
+      body.insertAdjacentHTML("afterbegin", buildRecentGiftRowHtml(g, true));
+      while (body.children.length > 100) {
+        body.removeChild(body.lastElementChild);
+      }
+      const cntEl = document.getElementById("recentGiftCount");
+      cntEl.textContent = String(Math.min(100, (Number(cntEl.textContent) || 0) + 1));
+    }
+
+    // ---- API Loaders ----
+    async function loadState() {
+      try {
+        const res = await fetch("/api/state");
+        const data = await res.json();
+
+        if (!initialLinksLoaded && data.idols_text) {
+          document.getElementById("linksInput").value = data.idols_text;
+          initialLinksLoaded = true;
+        }
+
+        const pill = document.getElementById("statusPill");
+        const stText = document.getElementById("statusText");
+        pill.className = "status-pill" + (data.running ? " running" : "");
+        stText.textContent = data.running
+          ? `Đang chạy · ${data.active_idols.length} phòng · bể ${data.pool_size || 0}`
+          : "Đang dừng";
+
+        document.getElementById("btnStart").disabled = data.running;
+        document.getElementById("btnStop").disabled = !data.running;
+        document.getElementById("btnAddHot").style.display = data.running ? "inline-flex" : "none";
+        document.getElementById("dbName").textContent = data.db_file || "";
+        document.getElementById("keyBadge").textContent = data.has_sign_key
+          ? "✅ Đã có SIGN_API_KEY"
+          : "ℹ Chưa có SIGN_API_KEY (tối đa ~5 phòng/phút)";
+
+        const s = data.stats;
+        document.getElementById("stTotal").textContent = s.db_total.toLocaleString();
+        document.getElementById("stTodayHint").textContent = `Mới hôm nay: +${s.today_count.toLocaleString()}`;
+        document.getElementById("stUncontacted").textContent = s.uncontacted_count.toLocaleString();
+        document.getElementById("stContactHint").textContent = `Có Bio liên hệ: ${s.has_contact_count.toLocaleString()}`;
+        const coins = s.total_gift_coins || 0;
+        document.getElementById("stCoins").textContent = coins.toLocaleString();
+        document.getElementById("stUsdHint").textContent = `~$${(coins * 0.005).toFixed(2)} USD`;
+        document.getElementById("stGifters").textContent = (s.unique_gifters || 0).toLocaleString();
+        document.getElementById("stDropsHint").textContent = `${(s.gift_drops || 0).toLocaleString()} lượt tặng quà`;
+        document.getElementById("stEvents").textContent = s.total_events.toLocaleString();
+        document.getElementById("stFilteredHint").textContent = `Loại VN: ${s.skipped_vn} · Riêng tư: ${s.skipped_private}`;
+        document.getElementById("stRooms").textContent = (data.active_idols || []).length;
+        document.getElementById("stPoolHint").textContent = `Bể xoay vòng: ${data.pool_size || 0} idol`;
+
+        document.getElementById("tabUsersCount").textContent = s.db_total.toLocaleString();
+        document.getElementById("tabGiftsCount").textContent = (s.unique_gifters || 0).toLocaleString();
+
+        const roomsEl = document.getElementById("activeRooms");
+        roomsEl.innerHTML = (data.active_idols || []).length
+          ? data.active_idols.map(u => `<span class="tag">● LIVE @${esc(u)}</span>`).join("")
+          : `<span class="sub">Chưa có phòng live nào đang kết nối</span>`;
+
+        const logBox = document.getElementById("logBox");
+        if (data.logs && data.logs.length > 0 && (!sseSource || sseSource.readyState !== 1 || logBox.textContent.startsWith("Chưa bắt đầu"))) {
+          const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 45;
+          logBox.textContent = data.logs.join("\n");
+          if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+        }
+      } catch (err) {
+        console.error(err);
+      }
     }
 
     function buildFilterParams() {
@@ -573,57 +1549,6 @@
       return p.toString();
     }
 
-    async function loadState() {
-      try {
-        const res = await fetch("/api/state");
-        const data = await res.json();
-
-        if (!initialLinksLoaded && data.idols_text) {
-          document.getElementById("linksInput").value = data.idols_text;
-          initialLinksLoaded = true;
-        }
-
-        const pill = document.getElementById("statusPill");
-        const stText = document.getElementById("statusText");
-        pill.className = "status-pill" + (data.running ? " running" : "");
-        stText.textContent = data.running
-          ? `Đang chạy 24/7 (${data.active_idols.length} phòng live · ${data.pool_size || 0} idol trong bể)`
-          : "Đang dừng";
-
-        document.getElementById("btnStart").disabled = data.running;
-        document.getElementById("btnStop").disabled = !data.running;
-        document.getElementById("btnAddHot").style.display = data.running ? "inline-flex" : "none";
-        document.getElementById("dbName").textContent = data.db_file || "";
-        document.getElementById("keyBadge").textContent = data.has_sign_key
-          ? "✅ Đã có SIGN_API_KEY"
-          : "ℹ Chưa có SIGN_API_KEY (tối đa ~5 phòng/phút)";
-
-        const s = data.stats;
-        document.getElementById("stTotal").textContent = s.db_total.toLocaleString();
-        document.getElementById("stUncontacted").textContent = s.uncontacted_count.toLocaleString();
-        document.getElementById("stToday").textContent = s.today_count.toLocaleString();
-        document.getElementById("stCoins").textContent = (s.total_gift_coins || 0).toLocaleString();
-        document.getElementById("stGifters").textContent = (s.unique_gifters || 0).toLocaleString();
-        document.getElementById("stEvents").textContent = `${s.total_events.toLocaleString()} (${s.skipped_vn}-${s.skipped_private})`;
-        document.getElementById("tabUsersCount").textContent = s.db_total.toLocaleString();
-        document.getElementById("tabGiftsCount").textContent = (s.unique_gifters || 0).toLocaleString();
-
-        const roomsEl = document.getElementById("activeRooms");
-        roomsEl.innerHTML = (data.active_idols || [])
-          .map(u => `<span class="tag">LIVE @${esc(u)}</span>`)
-          .join("");
-
-        const logBox = document.getElementById("logBox");
-        if (data.logs && data.logs.length > 0) {
-          const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
-          logBox.textContent = data.logs.join("\n");
-          if (atBottom) logBox.scrollTop = logBox.scrollHeight;
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    }
-
     async function loadUsers() {
       try {
         const qs = buildFilterParams();
@@ -633,7 +1558,7 @@
 
         const body = document.getElementById("usersBody");
         if (!data.users.length) {
-          body.innerHTML = `<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">Chưa có user nào khớp bộ lọc.</td></tr>`;
+          body.innerHTML = `<tr><td colspan="12"><div class="empty-state"><div class="empty-icon">🔍</div>Chưa có user nào khớp bộ lọc.</div></td></tr>`;
           return;
         }
 
@@ -641,41 +1566,45 @@
           const flw = u.follower_count != null ? Number(u.follower_count).toLocaleString() : "-";
           const flg = u.following_count != null ? Number(u.following_count).toLocaleString() : "-";
           const coinsHtml = u.total_coins > 0
-            ? `<span class="coins-badge">${Number(u.total_coins).toLocaleString()} xu</span><div class="sub">${Number(u.gift_count || 0).toLocaleString()} quà</div>`
-            : `<span class="sub">0</span>`;
+            ? `<span class="coins-badge">${Number(u.total_coins).toLocaleString()} xu</span>
+               <span class="sub num" style="margin-left:4px">${Number(u.gift_count || 0).toLocaleString()} quà</span>
+               ${renderGiftChips(u.gifts_summary, u.gifts_breakdown)}`
+            : `<span class="sub">Chưa tặng quà</span>`;
           const sig = u.detected_country || u.detected_language || u.nationality_reason || "-";
           const seenAt = String(u.last_seen_at || "").slice(0, 16).replace("T", " ");
-          const contactHtml = u.contact_in_bio
-            ? `<div class="contact-chip">${esc(u.contact_in_bio)}</div>`
-            : "";
-          const bioHtml = u.bio
-            ? `<div class="bio-text">${esc(u.bio.slice(0, 120))}</div>`
-            : `<span class="sub">-</span>`;
+          const contactHtml = u.contact_in_bio ? `<div class="contact-chip">${esc(u.contact_in_bio)}</div>` : "";
+          const bioHtml = u.bio ? `<div class="bio-text">${esc(u.bio.slice(0, 120))}</div>` : (!contactHtml ? `<span class="sub">—</span>` : "");
           return `
             <tr class="${u.contacted ? "is-contacted" : ""}">
-              <td class="sub">${idx + 1}</td>
-              <td><span class="lv-badge">Lv.${esc(u.gifter_level ?? "?")}</span></td>
+              <td class="rank-num">${idx + 1}</td>
+              <td>${renderLevelBadge(u.gifter_level)}</td>
               <td class="user-cell">
-                <div>
-                  <a href="${esc(u.profile_url)}" target="_blank" rel="noopener">@${esc(u.username)}</a>
-                  <button class="btn-ghost btn-sm" style="margin-left:5px" onclick="copyText('@${esc(u.username)}')">Copy</button>
-                  <button class="btn-ghost btn-sm" style="margin-left:3px" onclick="openGifterProfile('${esc(u.user_id)}')">Hồ sơ</button>
+                <div class="user-flex">
+                  ${renderAvatar(u.username, u.avatar_url)}
+                  <div class="user-meta">
+                    <div class="user-line">
+                      <span class="user-handle" onclick="openGifterProfile('${esc(u.user_id)}')">@${esc(u.username)}</span>
+                      <span class="row-actions">
+                        <button class="icon-btn" onclick="copyText('@${esc(u.username)}')" title="Copy @username">📋</button>
+                        <button class="icon-btn" onclick="openGifterProfile('${esc(u.user_id)}')" title="Xem hồ sơ chi tiết">📊</button>
+                        <a class="icon-btn" href="${esc(u.profile_url)}" target="_blank" rel="noopener" title="Mở TikTok">↗</a>
+                      </span>
+                    </div>
+                    <div class="user-subline">${esc(u.nickname)}</div>
+                  </div>
                 </div>
-                <div class="sub">${esc(u.nickname)}</div>
               </td>
               <td>${coinsHtml}</td>
-              <td>${flw} <span class="sub">/ ${flg}</span></td>
+              <td class="num">${flw} <span class="sub">/ ${flg}</span></td>
               <td>${contactHtml}${bioHtml}</td>
               <td><span class="sig-badge">${esc(sig)}</span></td>
               <td class="sub">@${esc(u.idol_username)}</td>
-              <td class="sub" style="white-space:nowrap">${esc(seenAt)}</td>
+              <td class="sub num" style="white-space:nowrap">${esc(seenAt)}</td>
               <td style="text-align:center">
-                <input type="checkbox" ${u.contacted ? "checked" : ""}
-                  onchange="updateCrm('${esc(u.user_id)}', this.checked, null)" />
+                <input type="checkbox" ${u.contacted ? "checked" : ""} onchange="updateCrm('${esc(u.user_id)}', this.checked, null)" />
               </td>
               <td>
-                <input class="note-input" type="text" value="${esc(u.note)}" placeholder="Ghi chú..."
-                  onchange="updateCrm('${esc(u.user_id)}', null, this.value)" />
+                <input class="note-input" type="text" value="${esc(u.note)}" placeholder="Ghi chú..." onchange="updateCrm('${esc(u.user_id)}', null, this.value)" />
               </td>
               <td>
                 <button class="btn-ghost btn-sm" title="Xóa dòng này" onclick="deleteUser('${esc(u.user_id)}')">✕</button>
@@ -688,6 +1617,454 @@
       }
     }
 
+    function buildGiftFilterParams() {
+      const p = new URLSearchParams();
+      const period = document.getElementById("giftPeriod").value;
+      const idol = document.getElementById("giftIdolFilter").value.trim();
+      const minCoins = document.getElementById("giftMinCoins").value;
+      const region = document.getElementById("giftRegion").value;
+      const only2127 = document.getElementById("giftOnlyLv2127").checked;
+      if (period && period !== "all") p.set("period", period);
+      if (idol) p.set("idol", idol);
+      if (Number(minCoins) > 0) p.set("min_coins", minCoins);
+      if (region && region !== "all") p.set("region_mode", region);
+      if (only2127) { p.set("min_level", "21"); p.set("max_level", "27"); }
+      return p.toString();
+    }
+
+    async function loadGifts() {
+      try {
+        const qs = buildGiftFilterParams();
+        const suffix = qs ? "?" + qs : "";
+        const [rTop, rRec] = await Promise.all([
+          fetch("/api/gifts/top" + suffix),
+          fetch("/api/gifts/recent" + suffix),
+        ]);
+        const dTop = await rTop.json();
+        const dRec = await rRec.json();
+
+        document.getElementById("topGifterCount").textContent = dTop.total;
+        document.getElementById("recentGiftCount").textContent = dRec.total;
+
+        const topBody = document.getElementById("topGiftersBody");
+        if (!dTop.gifters.length) {
+          topBody.innerHTML = `<tr><td colspan="5"><div class="empty-state"><div class="empty-icon">🎁</div>Chưa có ai đập quà khớp bộ lọc. Hãy bật Crawl để theo dõi trực tiếp!</div></td></tr>`;
+        } else {
+          topBody.innerHTML = dTop.gifters.map((g, i) => `
+            <tr class="clickable-row" onclick="openGifterProfile('${esc(g.user_id)}')">
+              <td>${renderRank(i)}</td>
+              <td class="user-cell">
+                <div class="user-flex">
+                  ${renderAvatar(g.username, g.avatar_url)}
+                  <div class="user-meta">
+                    <div class="user-line">
+                      <span class="user-handle">@${esc(g.username)}</span>
+                      ${renderLevelBadge(g.gifter_level)}
+                      <span class="row-actions" onclick="event.stopPropagation()">
+                        <button class="icon-btn" onclick="copyText('@${esc(g.username)}')" title="Copy @username">📋</button>
+                        <a class="icon-btn" href="${esc(g.profile_url)}" target="_blank" rel="noopener" title="Mở TikTok">↗</a>
+                      </span>
+                    </div>
+                    <div class="user-subline">${esc(g.nickname || g.username)}${g.detected_country ? " · " + esc(g.detected_country) : ""}</div>
+                  </div>
+                </div>
+              </td>
+              <td class="nowrap">
+                <div class="coins-val">${Number(g.total_coins || 0).toLocaleString()} xu</div>
+                <div class="sub num">~$${Number(g.est_usd || 0).toFixed(2)} · ${Number(g.total_gifts || 0).toLocaleString()} quà</div>
+              </td>
+              <td>${renderGiftChips(g.gifts_summary, g.gifts_breakdown)}</td>
+              <td>${renderIdolPills(g.idols)}</td>
+            </tr>
+          `).join("");
+        }
+
+        const recBody = document.getElementById("recentGiftsBody");
+        if (!dRec.gifts.length) {
+          recBody.innerHTML = `<div class="empty-state"><div class="empty-icon">⚡</div>Đang chờ tín hiệu đập quà realtime...</div>`;
+        } else {
+          recBody.innerHTML = dRec.gifts.map(g => buildRecentGiftRowHtml(g, false)).join("");
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    function clearPresetHighlight() {
+      ["presetAll", "presetMulti", "presetWhale", "presetReady"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.remove("active");
+      });
+    }
+
+    function applyLeadPreset(name) {
+      clearPresetHighlight();
+      document.getElementById("leadPeriod").value = "month";
+      document.getElementById("leadTier").value = "all";
+      document.getElementById("leadMinIdols").value = "0";
+      document.getElementById("leadMinDays").value = "0";
+      document.getElementById("leadRegion").value = "foreign_strict";
+      document.getElementById("leadMinCoins").value = "0";
+      document.getElementById("leadOnlyLv2127").checked = false;
+      document.getElementById("leadOnlyPublic").checked = false;
+      document.getElementById("leadUncontacted").checked = true;
+      document.getElementById("leadHasContact").checked = false;
+
+      if (name === "all") {
+        document.getElementById("presetAll").classList.add("active");
+      } else if (name === "multi_quality") {
+        document.getElementById("presetMulti").classList.add("active");
+        document.getElementById("leadMinIdols").value = "2";
+        document.getElementById("leadMinCoins").value = "100";
+      } else if (name === "vip_whale") {
+        document.getElementById("presetWhale").classList.add("active");
+        document.getElementById("leadTier").value = "hot";
+        document.getElementById("leadMinCoins").value = "500";
+      } else if (name === "ready_dm") {
+        document.getElementById("presetReady").classList.add("active");
+        document.getElementById("leadOnlyPublic").checked = true;
+        document.getElementById("leadHasContact").checked = true;
+        document.getElementById("leadUncontacted").checked = true;
+      }
+      loadLeads();
+    }
+
+    function buildLeadParams() {
+      const p = new URLSearchParams();
+      p.set("period", document.getElementById("leadPeriod").value);
+      p.set("tier", document.getElementById("leadTier").value);
+      p.set("region_mode", document.getElementById("leadRegion").value);
+      const mc = Number(document.getElementById("leadMinCoins").value || 0);
+      if (mc > 0) p.set("min_coins", String(mc));
+      const mi = Number(document.getElementById("leadMinIdols").value || 0);
+      if (mi > 0) p.set("min_idols", String(mi));
+      const md = Number(document.getElementById("leadMinDays").value || 0);
+      if (md > 0) p.set("min_days", String(md));
+      if (document.getElementById("leadOnlyLv2127").checked) { p.set("min_level", "21"); p.set("max_level", "27"); }
+      if (document.getElementById("leadOnlyPublic").checked) p.set("only_public", "true");
+      if (document.getElementById("leadUncontacted").checked) p.set("only_uncontacted", "true");
+      if (document.getElementById("leadHasContact").checked) p.set("has_contact", "true");
+      return p.toString();
+    }
+
+    async function loadLeads() {
+      try {
+        const qs = buildLeadParams();
+        const res = await fetch("/api/leads" + (qs ? "?" + qs : ""));
+        const data = await res.json();
+        document.getElementById("tabLeadsCount").textContent = data.total;
+        const body = document.getElementById("leadsBody");
+        if (!data.leads.length) {
+          body.innerHTML = `<tr><td colspan="9"><div class="empty-state"><div class="empty-icon">💎</div>Chưa có khách hàng tiềm năng khớp bộ lọc.</div></td></tr>`;
+          return;
+        }
+        body.innerHTML = data.leads.map((l, idx) => {
+          const tierCls = l.lead_tier === "hot" ? "tier-hot" : (l.lead_tier === "warm" ? "tier-warm" : "tier-normal");
+          const coinsTxt = l.effective_coins > 0
+            ? `<span class="coins-badge">${Number(l.effective_coins).toLocaleString()} xu</span>
+               <div class="sub num">~$${Number(l.est_usd).toFixed(2)}</div>
+               ${(l.gifts_breakdown && l.gifts_breakdown.length) || l.gifts_summary ? renderGiftChips(l.gifts_summary, l.gifts_breakdown) : ""}`
+            : `<span class="sub">Chưa ghi nhận xu</span>`;
+          const contactHtml = l.contact_in_bio ? `<div class="contact-chip">${esc(l.contact_in_bio)}</div>` : `<span class="sub">—</span>`;
+          const lastAt = String(l.last_active || "").slice(0, 16).replace("T", " ");
+          const coverageHtml = `
+            <div class="coverage-badge">📺 ${Number(l.idol_count || 1)} phòng · 📅 ${Number(l.active_days || 1)} ngày</div>
+            <div class="sub" style="max-width:190px">@${esc(l.idols)}</div>
+            <div class="sub num" style="margin-top:2px">${esc(lastAt)}</div>
+          `;
+          return `
+            <tr class="${l.contacted ? "is-contacted" : ""}">
+              <td>${renderRank(idx)}</td>
+              <td>
+                <span class="${tierCls}">${esc(l.tier_label)}</span>
+                <div class="sub num"><b>${esc(l.lead_score)}/100</b> điểm</div>
+              </td>
+              <td>${renderLevelBadge(l.gifter_level)}</td>
+              <td class="user-cell">
+                <div class="user-flex">
+                  ${renderAvatar(l.username, l.avatar_url)}
+                  <div class="user-meta">
+                    <div class="user-line">
+                      <span class="user-handle" onclick="openGifterProfile('${esc(l.user_id)}')">@${esc(l.username)}</span>
+                      <span class="row-actions">
+                        <button class="icon-btn" onclick="copyText('@${esc(l.username)}')" title="Copy @username">📋</button>
+                        <button class="icon-btn" onclick="openGifterProfile('${esc(l.user_id)}')" title="Xem hồ sơ chi tiết">📊</button>
+                        <a class="icon-btn" href="${esc(l.profile_url)}" target="_blank" rel="noopener" title="Mở TikTok">↗</a>
+                      </span>
+                    </div>
+                    <div class="user-subline">${esc(l.nickname)}${l.detected_country ? " · " + esc(l.detected_country) : ""}</div>
+                  </div>
+                </div>
+              </td>
+              <td>${coinsTxt}</td>
+              <td>${coverageHtml}</td>
+              <td class="sub" style="max-width:200px">${esc(l.lead_reasons)}</td>
+              <td>${contactHtml}</td>
+              <td style="text-align:center">
+                <input type="checkbox" ${l.contacted ? "checked" : ""} onchange="updateLeadContacted('${esc(l.user_id)}', this.checked)" title="Đánh dấu đã nhắn tin" />
+              </td>
+            </tr>
+          `;
+        }).join("");
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    async function updateLeadContacted(userId, contacted) {
+      await fetch(`/api/users/${encodeURIComponent(userId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ contacted }),
+      });
+      loadLeads();
+      loadState();
+    }
+
+    function buildSupporterParams() {
+      const p = new URLSearchParams();
+      const idol = document.getElementById("supIdolFilter").value.trim();
+      const minScore = document.getElementById("supMinScore").value;
+      const region = document.getElementById("supRegion").value;
+      if (idol) p.set("idol", idol);
+      if (Number(minScore) > 0) p.set("min_score", minScore);
+      if (region && region !== "all") p.set("region_mode", region);
+      return p.toString();
+    }
+
+    async function loadIdolsAndSupporters() {
+      try {
+        const qs = buildSupporterParams();
+        const [rIdols, rSup] = await Promise.all([
+          fetch("/api/idols/rankings"),
+          fetch("/api/room-supporters" + (qs ? "?" + qs : "")),
+        ]);
+        const dIdols = await rIdols.json();
+        const dSup = await rSup.json();
+
+        document.getElementById("idolRankCount").textContent = dIdols.total;
+        document.getElementById("supCount").textContent = dSup.total;
+
+        const idolBody = document.getElementById("idolRankBody");
+        idolBody.innerHTML = !dIdols.idols.length
+          ? `<tr><td colspan="5"><div class="empty-state"><div class="empty-icon">🏆</div>Chưa có dữ liệu quà tặng theo phòng.</div></td></tr>`
+          : dIdols.idols.map((r, i) => `
+            <tr>
+              <td>${renderRank(i)}</td>
+              <td class="user-cell">
+                <div class="user-flex">
+                  ${renderAvatar(r.idol_username)}
+                  <a href="${esc(r.idol_url)}" target="_blank" rel="noopener">@${esc(r.idol_username)}</a>
+                </div>
+              </td>
+              <td>
+                <span class="coins-badge">${Number(r.total_coins || 0).toLocaleString()} xu</span>
+                <div class="sub num">~$${Number(r.est_usd || 0).toFixed(2)} · ${Number(r.total_gifts || 0).toLocaleString()} quà</div>
+              </td>
+              <td class="num">${Number(r.unique_gifters || 0).toLocaleString()}</td>
+              <td class="sub">${esc(r.top_gifter)}</td>
+            </tr>
+          `).join("");
+
+        const supBody = document.getElementById("supportersBody");
+        supBody.innerHTML = !dSup.supporters.length
+          ? `<tr><td colspan="5"><div class="empty-state"><div class="empty-icon">💎</div>Chưa có dữ liệu Top đóng góp phòng khớp bộ lọc.</div></td></tr>`
+          : dSup.supporters.map(s => `
+            <tr>
+              <td class="rank-num">#${esc(s.rank_pos)}</td>
+              <td>${renderLevelBadge(s.gifter_level)}</td>
+              <td class="user-cell">
+                <div class="user-flex">
+                  ${renderAvatar(s.username, s.avatar_url)}
+                  <div>
+                    <div>
+                      <a href="${esc(s.profile_url)}" target="_blank" rel="noopener">@${esc(s.username)}</a>
+                      <span class="row-actions">
+                        <button class="btn-ghost btn-sm" onclick="copyText('@${esc(s.username)}')">📋</button>
+                        <button class="btn-accent btn-sm" onclick="openGifterProfile('${esc(s.user_id)}')">📊</button>
+                      </span>
+                    </div>
+                    <div class="sub">${esc(s.nickname)} · ${esc(s.detected_country || s.nationality_status)}</div>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <span class="coins-badge">${Number(s.room_score || 0).toLocaleString()} xu</span>
+                <div class="sub num">~$${Number(s.est_usd || 0).toFixed(2)}</div>
+              </td>
+              <td class="sub">@${esc(s.idol_username)}</td>
+            </tr>
+          `).join("");
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // ---- Modal Hồ sơ chi tiết ----
+    async function openGifterProfile(userId) {
+      const modal = document.getElementById("profileModal");
+      const title = document.getElementById("modalTitle");
+      const body = document.getElementById("modalBody");
+      modal.classList.add("open");
+      title.textContent = "📊 Đang tải hồ sơ...";
+      body.innerHTML = `<div class="empty-state">Đang lấy chi tiết quà đã tặng...</div>`;
+      try {
+        const res = await fetch(`/api/gifters/${encodeURIComponent(userId)}`);
+        if (!res.ok) {
+          body.innerHTML = `<div class="empty-state">Chưa có dữ liệu chi tiết cho user này.</div>`;
+          return;
+        }
+        const d = await res.json();
+        title.innerHTML = `
+          <div class="user-flex">
+            ${renderAvatar(d.username, d.avatar_url, "lg")}
+            <span>Hồ sơ <a href="${esc(d.profile_url)}" target="_blank" style="color:var(--cyan);text-decoration:none">@${esc(d.username)}</a></span>
+            ${renderLevelBadge(d.gifter_level)}
+          </div>`;
+
+        const byGiftRows = (d.by_gift || []).map(g => `
+          <tr>
+            <td><span class="gift-chip${Number(g.total_coins||0)>=500?' big':''}">${renderGiftIcon(g.gift_name, g.gift_icon_url, true)} ${esc(g.gift_name)}</span></td>
+            <td class="num"><b>×${Number(g.total_qty || 0).toLocaleString()}</b> <span class="sub">(${g.drops} lượt)</span></td>
+            <td class="sub num">${Number(g.unit_coins || 0).toLocaleString()} xu</td>
+            <td><span class="coins-badge">${Number(g.total_coins || 0).toLocaleString()} xu</span> <span class="sub num">~$${Number(g.est_usd || 0).toFixed(2)}</span></td>
+            <td style="white-space:nowrap">
+              <span class="bar-track"><span class="bar-fill" style="width:${Math.min(100, Number(g.share_pct||0))}%"></span></span>
+              <span class="sub num">${Number(g.share_pct || 0).toFixed(1)}%</span>
+            </td>
+          </tr>
+        `).join("") || `<tr><td colspan="5" class="sub" style="text-align:center;padding:14px">User này chưa có lượt tặng quà nào được ghi nhận.</td></tr>`;
+
+        const idolRows = (d.by_idol || []).map(x => `
+          <tr>
+            <td>@${esc(x.idol_username)}</td>
+            <td><span class="coins-badge">${Number(x.total_coins || 0).toLocaleString()} xu</span></td>
+            <td class="num">~$${Number(x.est_usd || 0).toFixed(2)}</td>
+            <td class="num">${Number(x.total_gifts || 0).toLocaleString()} quà (${x.drops} lượt)</td>
+            <td class="sub num">${esc(String(x.last_gift_at || "").slice(0,16).replace("T"," "))}</td>
+          </tr>
+        `).join("") || `<tr><td colspan="5" class="sub" style="text-align:center">Chưa có dữ liệu</td></tr>`;
+
+        const histRows = (d.history || []).slice(0, 50).map(h => `
+          <tr>
+            <td class="sub num" style="white-space:nowrap">${esc(String(h.sent_at || "").slice(0,19).replace("T"," "))}</td>
+            <td>@${esc(h.idol_username)}</td>
+            <td><span class="gift-chip">${renderGiftIcon(h.gift_name, h.gift_icon_url)} ${esc(h.gift_name)} <b>×${esc(h.repeat_count)}</b></span></td>
+            <td class="sub num">${Number(h.unit_coins || 0).toLocaleString()} xu</td>
+            <td><span class="coins-badge">${Number(h.total_coins || 0).toLocaleString()} xu</span></td>
+          </tr>
+        `).join("") || `<tr><td colspan="5" class="sub" style="text-align:center">Chưa có lịch sử quà</td></tr>`;
+
+        const weekRows = (d.weekly_stats || []).map(w => `
+          <tr>
+            <td class="num">${esc(w.week_label)}</td>
+            <td><span class="coins-badge">${Number(w.total_coins || 0).toLocaleString()} xu</span></td>
+            <td class="num">~$${Number(w.est_usd || 0).toFixed(2)}</td>
+            <td class="num">${Number(w.total_gifts || 0).toLocaleString()} quà</td>
+          </tr>
+        `).join("") || `<tr><td colspan="4" class="sub" style="text-align:center">—</td></tr>`;
+
+        const monthRows = (d.monthly_stats || []).map(m => `
+          <tr>
+            <td class="num">${esc(m.month_label)}</td>
+            <td><span class="coins-badge">${Number(m.total_coins || 0).toLocaleString()} xu</span></td>
+            <td class="num">~$${Number(m.est_usd || 0).toFixed(2)}</td>
+            <td class="num">${Number(m.total_gifts || 0).toLocaleString()} quà</td>
+          </tr>
+        `).join("") || `<tr><td colspan="4" class="sub" style="text-align:center">—</td></tr>`;
+
+        const ma = d.month_avg || {};
+        const series = ma.daily_series || [];
+        const maxDayC = Math.max(1, ...series.map(x => Number(x.total_coins || 0)));
+        const chartHtml = series.length
+          ? `<div class="mini-chart">${series.map(x => {
+              const h = Math.max(6, Math.round((Number(x.total_coins || 0) / maxDayC) * 46));
+              const shortDay = String(x.day_label || "").slice(5);
+              return `<div class="mini-col" title="${esc(x.day_label)}: ${Number(x.total_coins||0).toLocaleString()} xu (~$${Number(x.est_usd||0).toFixed(2)}) · ${x.total_gifts} quà">
+                <div class="mini-bar" style="height:${h}px"></div>
+                <span class="mini-lbl">${esc(shortDay)}</span>
+              </div>`;
+            }).join("")}</div>`
+          : `<div class="sub" style="margin-bottom:14px">Chưa có dữ liệu tặng quà trong 30 ngày gần nhất.</div>`;
+
+        body.innerHTML = `
+          <div class="modal-stats">
+            <div class="stat-box" style="--kpi-accent:#fbbf24"><div class="label">🪙 Tổng Xu đã tặng</div><div class="val yellow">${Number(d.total_coins || 0).toLocaleString()}</div></div>
+            <div class="stat-box" style="--kpi-accent:#10b981"><div class="label">💵 Ước tính giá trị</div><div class="val green">~$${Number(d.est_usd || 0).toFixed(2)}</div></div>
+            <div class="stat-box" style="--kpi-accent:#22d3ee"><div class="label">🎁 Tổng quà / Số lượt</div><div class="val accent">${Number(d.total_gifts || 0).toLocaleString()} / ${Number(d.total_drops || 0)}</div></div>
+          </div>
+
+          <div class="section-title" style="color:#67e8f9"><span>📈 Trung bình lịch sử 30 ngày gần nhất (1 tháng)</span><span class="sub">${Number(ma.active_days_30d || 0)}/30 ngày có đập quà</span></div>
+          <div class="avg-grid">
+            <div class="avg-card">
+              <div class="k">Tổng 30 ngày</div>
+              <div class="v" style="color:var(--gold)">${Number(ma.coins_30d || 0).toLocaleString()} xu</div>
+              <div class="h">~$${Number(ma.est_usd_30d || 0).toFixed(2)} · ${Number(ma.gifts_30d || 0).toLocaleString()} quà</div>
+            </div>
+            <div class="avg-card">
+              <div class="k">TB / ngày có đập</div>
+              <div class="v" style="color:var(--cyan)">${Math.round(Number(ma.avg_coins_per_active_day || 0)).toLocaleString()} xu</div>
+              <div class="h">~$${Number(ma.avg_usd_per_active_day || 0).toFixed(2)} · TB ${Math.round(Number(ma.avg_coins_per_drop || 0)).toLocaleString()} xu/lượt</div>
+            </div>
+            <div class="avg-card">
+              <div class="k">TB / tuần (trong 1 tháng)</div>
+              <div class="v" style="color:#34d399">${Math.round(Number(ma.avg_coins_per_week || 0)).toLocaleString()} xu</div>
+              <div class="h">~$${Number(ma.avg_usd_per_week || 0).toFixed(2)} · ~${Math.round(Number(ma.avg_coins_per_day_30d || 0)).toLocaleString()} xu/ngày</div>
+            </div>
+            <div class="avg-card">
+              <div class="k">Ngày đập mạnh nhất</div>
+              <div class="v" style="color:#fb7185">${Number(ma.peak_day_coins || 0).toLocaleString()} xu</div>
+              <div class="h">${ma.peak_day_date ? esc(ma.peak_day_date) + " (~$" + Number(ma.peak_day_usd || 0).toFixed(2) + ")" : "Chưa có"}</div>
+            </div>
+          </div>
+          ${chartHtml}
+
+          <div style="margin-bottom:16px;padding:12px 14px;background:var(--panel-2);border:1px solid var(--border);border-radius:11px;font-size:13px;line-height:1.6">
+            <b>Nickname:</b> ${esc(d.nickname)} &nbsp;·&nbsp; <b>Quốc tịch:</b> <span class="sig-badge">${esc(d.detected_country || d.nationality_status)}</span>
+            ${d.peak_hours && d.peak_hours.length ? `<br><b>Khung giờ hay tặng nhất:</b> ${esc(d.peak_hours.join(" | "))}` : ""}
+            ${d.contact_in_bio ? `<br><b>Liên hệ công khai trong Bio:</b> <span class="contact-chip">${esc(d.contact_in_bio)}</span>` : ""}
+            ${d.bio ? `<br><b>Bio:</b> <span class="sub">${esc(d.bio)}</span>` : ""}
+          </div>
+
+          <div class="section-title" style="color:#fde68a"><span>🎁 User này đã tặng những quà gì? (Tổng hợp theo loại quà)</span></div>
+          <div class="table-wrap" style="margin-bottom:16px">
+            <table>
+              <thead><tr><th>Món quà</th><th>Số lượng</th><th>Đơn giá</th><th>Tổng Xu</th><th>Tỉ trọng</th></tr></thead>
+              <tbody>${byGiftRows}</tbody>
+            </table>
+          </div>
+
+          <div class="gift-grid" style="margin-bottom:16px">
+            <div>
+              <div class="section-title"><span>📅 Theo Tuần</span></div>
+              <div class="table-wrap"><table><thead><tr><th>Tuần</th><th>Xu</th><th>USD</th><th>Quà</th></tr></thead><tbody>${weekRows}</tbody></table></div>
+            </div>
+            <div>
+              <div class="section-title"><span>🗓️ Theo Tháng</span></div>
+              <div class="table-wrap"><table><thead><tr><th>Tháng</th><th>Xu</th><th>USD</th><th>Quà</th></tr></thead><tbody>${monthRows}</tbody></table></div>
+            </div>
+          </div>
+
+          <div class="section-title"><span>🎯 Các phòng Idol đã tặng quà</span></div>
+          <div class="table-wrap" style="margin-bottom:16px">
+            <table><thead><tr><th>Idol</th><th>Tổng Xu</th><th>USD</th><th>Số quà</th><th>Gần nhất</th></tr></thead><tbody>${idolRows}</tbody></table>
+          </div>
+
+          <div class="section-title"><span>⚡ Lịch sử từng lượt tặng gần đây</span></div>
+          <div class="table-wrap" style="max-height:240px;overflow-y:auto">
+            <table><thead><tr><th>Thời gian</th><th>Idol</th><th>Món quà &amp; SL</th><th>Đơn giá</th><th>Tổng Xu</th></tr></thead><tbody>${histRows}</tbody></table>
+          </div>
+        `;
+      } catch (err) {
+        body.innerHTML = `<div class="empty-state">Lỗi tải hồ sơ: ${esc(err)}</div>`;
+      }
+    }
+
+    function closeProfileModal() {
+      document.getElementById("profileModal").classList.remove("open");
+    }
+
+    // ---- Controls & Actions ----
     async function startCrawl() {
       const payload = {
         links: document.getElementById("linksInput").value,
@@ -733,6 +2110,7 @@
       showToast("Đã dừng và lưu toàn bộ dữ liệu!");
       loadState();
       loadUsers();
+      loadGifts();
     }
 
     async function updateCrm(userId, contacted, note) {
@@ -744,10 +2122,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      if (contacted !== null) {
-        loadUsers();
-        loadState();
-      }
+      if (contacted !== null) { loadUsers(); loadState(); }
     }
 
     async function deleteUser(userId) {
@@ -761,375 +2136,57 @@
       const qs = buildFilterParams();
       window.location.href = `/api/export/${fmt}` + (qs ? "?" + qs : "");
     }
+    function downloadGiftCsv(endpoint) {
+      const qs = buildGiftFilterParams();
+      window.location.href = `/api/export/${endpoint}` + (qs ? "?" + qs : "");
+    }
+    function downloadLeadsCsv() {
+      const qs = buildLeadParams();
+      window.location.href = "/api/export/leads-csv" + (qs ? "?" + qs : "");
+    }
+    function downloadSupportersCsv() {
+      const qs = buildSupporterParams();
+      window.location.href = "/api/export/supporters-csv" + (qs ? "?" + qs : "");
+    }
 
     function copyText(txt) {
       navigator.clipboard.writeText(txt);
       showToast("Đã copy " + txt);
     }
 
-    let currentTab = "users";
     function switchTab(tab) {
       currentTab = tab;
+      document.getElementById("tabGifts").style.display = tab === "gifts" ? "block" : "none";
       document.getElementById("tabUsers").style.display = tab === "users" ? "block" : "none";
       document.getElementById("tabLeads").style.display = tab === "leads" ? "block" : "none";
-      document.getElementById("tabGifts").style.display = tab === "gifts" ? "block" : "none";
       document.getElementById("tabIdols").style.display = tab === "idols" ? "block" : "none";
+      document.getElementById("tabBtnGifts").className = "tab-btn" + (tab === "gifts" ? " active" : "");
       document.getElementById("tabBtnUsers").className = "tab-btn" + (tab === "users" ? " active" : "");
       document.getElementById("tabBtnLeads").className = "tab-btn" + (tab === "leads" ? " active" : "");
-      document.getElementById("tabBtnGifts").className = "tab-btn" + (tab === "gifts" ? " active" : "");
       document.getElementById("tabBtnIdols").className = "tab-btn" + (tab === "idols" ? " active" : "");
-      if (tab === "leads") loadLeads();
-      else if (tab === "gifts") loadGifts();
+      if (tab === "gifts") loadGifts();
+      else if (tab === "leads") loadLeads();
       else if (tab === "idols") loadIdolsAndSupporters();
       else loadUsers();
     }
 
-    function buildLeadParams() {
-      const p = new URLSearchParams();
-      p.set("period", document.getElementById("leadPeriod").value);
-      p.set("tier", document.getElementById("leadTier").value);
-      p.set("region_mode", document.getElementById("leadRegion").value);
-      const mc = Number(document.getElementById("leadMinCoins").value || 0);
-      if (mc > 0) p.set("min_coins", String(mc));
-      if (document.getElementById("leadOnlyLv2127").checked) {
-        p.set("min_level", "21");
-        p.set("max_level", "27");
-      }
-      if (document.getElementById("leadUncontacted").checked) p.set("only_uncontacted", "true");
-      if (document.getElementById("leadHasContact").checked) p.set("has_contact", "true");
-      return p.toString();
-    }
-
-    async function loadLeads() {
-      try {
-        const qs = buildLeadParams();
-        const res = await fetch("/api/leads" + (qs ? "?" + qs : ""));
-        const data = await res.json();
-        document.getElementById("tabLeadsCount").textContent = data.total;
-        const body = document.getElementById("leadsBody");
-        if (!data.leads.length) {
-          body.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px">Chưa có khách hàng tiềm năng khớp bộ lọc.</td></tr>`;
-          return;
-        }
-        body.innerHTML = data.leads.map((l, idx) => {
-          const tierCls = l.lead_tier === "hot" ? "tier-hot" : (l.lead_tier === "warm" ? "tier-warm" : "tier-normal");
-          const coinsTxt = l.effective_coins > 0
-            ? `<span class="coins-badge">${Number(l.effective_coins).toLocaleString()} xu</span><div class="sub">~$${Number(l.est_usd).toFixed(2)} · ${l.active_days || 1} ngày</div>`
-            : `<span class="sub">Chưa ghi nhận xu</span>`;
-          const contactHtml = l.contact_in_bio
-            ? `<div class="contact-chip">${esc(l.contact_in_bio)}</div>`
-            : `<span class="sub">-</span>`;
-          const lastAt = String(l.last_active || "").slice(0, 16).replace("T", " ");
-          return `
-            <tr>
-              <td class="sub">${idx + 1}</td>
-              <td>
-                <span class="${tierCls}">${esc(l.tier_label)}</span>
-                <div class="sub"><b>${esc(l.lead_score)}/100</b> điểm</div>
-              </td>
-              <td><span class="lv-badge">Lv.${esc(l.gifter_level ?? "?")}</span></td>
-              <td class="user-cell">
-                <div>
-                  <a href="${esc(l.profile_url)}" target="_blank" rel="noopener">@${esc(l.username)}</a>
-                  <button class="btn-ghost btn-sm" style="margin-left:4px" onclick="copyText('@${esc(l.username)}')">Copy</button>
-                  <button class="btn-accent btn-sm" style="margin-left:3px" onclick="openGifterProfile('${esc(l.user_id)}')">📊 Hồ sơ</button>
-                </div>
-                <div class="sub">${esc(l.nickname)} · ${esc(l.detected_country || l.nationality_status)}</div>
-              </td>
-              <td>${coinsTxt}</td>
-              <td class="sub" style="max-width:220px">${esc(l.lead_reasons)}</td>
-              <td>${contactHtml}</td>
-              <td class="sub">@${esc(l.idols)}</td>
-              <td class="sub" style="white-space:nowrap">${esc(lastAt)}</td>
-            </tr>
-          `;
-        }).join("");
-      } catch (err) {
-        console.error(err);
-      }
-    }
-
-    function downloadLeadsCsv() {
-      const qs = buildLeadParams();
-      window.location.href = "/api/export/leads-csv" + (qs ? "?" + qs : "");
-    }
-
-    function buildSupporterParams() {
-      const p = new URLSearchParams();
-      const idol = document.getElementById("supIdolFilter").value.trim();
-      const minScore = document.getElementById("supMinScore").value;
-      const region = document.getElementById("supRegion").value;
-      if (idol) p.set("idol", idol);
-      if (Number(minScore) > 0) p.set("min_score", minScore);
-      if (region && region !== "all") p.set("region_mode", region);
-      return p.toString();
-    }
-
-    async function loadIdolsAndSupporters() {
-      try {
-        const qs = buildSupporterParams();
-        const [rIdols, rSup] = await Promise.all([
-          fetch("/api/idols/rankings"),
-          fetch("/api/room-supporters" + (qs ? "?" + qs : "")),
-        ]);
-        const dIdols = await rIdols.json();
-        const dSup = await rSup.json();
-
-        document.getElementById("idolRankCount").textContent = dIdols.total;
-        document.getElementById("supCount").textContent = dSup.total;
-
-        const idolBody = document.getElementById("idolRankBody");
-        if (!dIdols.idols.length) {
-          idolBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Chưa có dữ liệu quà tặng theo phòng.</td></tr>`;
-        } else {
-          idolBody.innerHTML = dIdols.idols.map((r, i) => `
-            <tr>
-              <td class="sub">${i + 1}</td>
-              <td class="user-cell"><a href="${esc(r.idol_url)}" target="_blank" rel="noopener">@${esc(r.idol_username)}</a></td>
-              <td>
-                <span class="coins-badge">${Number(r.total_coins || 0).toLocaleString()} xu</span>
-                <div class="sub">~$${Number(r.est_usd || 0).toFixed(2)} · ${Number(r.total_gifts || 0).toLocaleString()} quà</div>
-              </td>
-              <td>${Number(r.unique_gifters || 0).toLocaleString()}</td>
-              <td class="sub">${esc(r.top_gifter)}</td>
-            </tr>
-          `).join("");
-        }
-
-        const supBody = document.getElementById("supportersBody");
-        if (!dSup.supporters.length) {
-          supBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Chưa có dữ liệu Top đóng góp phòng khớp bộ lọc.</td></tr>`;
-        } else {
-          supBody.innerHTML = dSup.supporters.map(s => `
-            <tr>
-              <td class="sub">#${esc(s.rank_pos)}</td>
-              <td><span class="lv-badge">Lv.${esc(s.gifter_level ?? "?")}</span></td>
-              <td class="user-cell">
-                <div>
-                  <a href="${esc(s.profile_url)}" target="_blank" rel="noopener">@${esc(s.username)}</a>
-                  <button class="btn-ghost btn-sm" style="margin-left:4px" onclick="copyText('@${esc(s.username)}')">Copy</button>
-                  <button class="btn-accent btn-sm" style="margin-left:3px" onclick="openGifterProfile('${esc(s.user_id)}')">📊</button>
-                </div>
-                <div class="sub">${esc(s.nickname)} · ${esc(s.detected_country || s.nationality_status)}</div>
-              </td>
-              <td>
-                <span class="coins-badge">${Number(s.room_score || 0).toLocaleString()} xu</span>
-                <div class="sub">~$${Number(s.est_usd || 0).toFixed(2)}</div>
-              </td>
-              <td class="sub">@${esc(s.idol_username)}</td>
-            </tr>
-          `).join("");
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    }
-
-    function downloadSupportersCsv() {
-      const qs = buildSupporterParams();
-      window.location.href = "/api/export/supporters-csv" + (qs ? "?" + qs : "");
-    }
-
-    async function openGifterProfile(userId) {
-      const modal = document.getElementById("profileModal");
-      const title = document.getElementById("modalTitle");
-      const body = document.getElementById("modalBody");
-      modal.classList.add("open");
-      title.textContent = "📊 Đang tải hồ sơ...";
-      body.innerHTML = `<div class="sub">Đang lấy lịch sử đập quà...</div>`;
-      try {
-        const res = await fetch(`/api/gifters/${encodeURIComponent(userId)}`);
-        if (!res.ok) {
-          body.innerHTML = `<div class="sub">Chưa có lịch sử đập quà chi tiết cho user này.</div>`;
-          return;
-        }
-        const d = await res.json();
-        title.innerHTML = `📊 Hồ sơ đại gia: <a href="${esc(d.profile_url)}" target="_blank" style="color:var(--accent);text-decoration:none">@${esc(d.username)}</a> <span class="lv-badge">Lv.${esc(d.gifter_level ?? "?")}</span>`;
-
-        const idolRows = (d.by_idol || []).map(x => `
-          <tr>
-            <td>@${esc(x.idol_username)}</td>
-            <td><span class="coins-badge">${Number(x.total_coins || 0).toLocaleString()} xu</span></td>
-            <td>~$${Number(x.est_usd || 0).toFixed(2)}</td>
-            <td>${Number(x.total_gifts || 0).toLocaleString()} quà (${x.drops} lượt)</td>
-            <td class="sub">${esc(String(x.last_gift_at || "").slice(0,16).replace("T"," "))}</td>
-          </tr>
-        `).join("") || `<tr><td colspan="5" class="sub" style="text-align:center">Chưa có lượt đập quà được ghi nhận</td></tr>`;
-
-        const histRows = (d.history || []).slice(0, 40).map(h => `
-          <tr>
-            <td class="sub">${esc(String(h.sent_at || "").slice(0,19).replace("T"," "))}</td>
-            <td>@${esc(h.idol_username)}</td>
-            <td>${esc(h.gift_name)} <b>x${esc(h.repeat_count)}</b></td>
-            <td><span class="coins-badge">${Number(h.total_coins || 0).toLocaleString()} xu</span></td>
-          </tr>
-        `).join("") || `<tr><td colspan="4" class="sub" style="text-align:center">Chưa có lịch sử quà</td></tr>`;
-
-        const weekRows = (d.weekly_stats || []).map(w => `
-          <tr>
-            <td>${esc(w.week_label)}</td>
-            <td><span class="coins-badge">${Number(w.total_coins || 0).toLocaleString()} xu</span></td>
-            <td>~$${Number(w.est_usd || 0).toFixed(2)}</td>
-            <td>${Number(w.total_gifts || 0).toLocaleString()} quà (${w.drops} lượt)</td>
-          </tr>
-        `).join("") || `<tr><td colspan="4" class="sub" style="text-align:center">Chưa có dữ liệu tuần</td></tr>`;
-
-        const monthRows = (d.monthly_stats || []).map(m => `
-          <tr>
-            <td>${esc(m.month_label)}</td>
-            <td><span class="coins-badge">${Number(m.total_coins || 0).toLocaleString()} xu</span></td>
-            <td>~$${Number(m.est_usd || 0).toFixed(2)}</td>
-            <td>${Number(m.total_gifts || 0).toLocaleString()} quà (${m.drops} lượt)</td>
-          </tr>
-        `).join("") || `<tr><td colspan="4" class="sub" style="text-align:center">Chưa có dữ liệu tháng</td></tr>`;
-
-        body.innerHTML = `
-          <div class="stats-grid" style="margin-bottom:14px">
-            <div class="stat-box"><div class="label">Tổng Xu đã đập</div><div class="val yellow">${Number(d.total_coins || 0).toLocaleString()}</div></div>
-            <div class="stat-box"><div class="label">Ước tính giá trị</div><div class="val green">~$${Number(d.est_usd || 0).toFixed(2)}</div></div>
-            <div class="stat-box"><div class="label">Tổng số quà / lượt</div><div class="val accent">${Number(d.total_gifts || 0).toLocaleString()} / ${Number(d.total_drops || 0)}</div></div>
-          </div>
-          <div style="margin-bottom:12px;font-size:13px">
-            <b>Nickname:</b> ${esc(d.nickname)} · <b>Quốc tịch:</b> ${esc(d.detected_country || d.nationality_status)}
-            ${d.peak_hours && d.peak_hours.length ? `<br><b>Khung giờ hay đập nhất:</b> ${esc(d.peak_hours.join(" | "))}` : ""}
-            ${d.contact_in_bio ? `<br><b>Liên hệ công khai trong Bio:</b> <span class="contact-chip">${esc(d.contact_in_bio)}</span>` : ""}
-            ${d.bio ? `<br><b>Bio:</b> <span class="sub">${esc(d.bio)}</span>` : ""}
-          </div>
-          <div class="gift-grid" style="margin-bottom:14px">
-            <div>
-              <h3 style="margin:6px 0;font-size:13.5px">📅 Lịch sử donate theo Tuần</h3>
-              <div class="table-wrap"><table><thead><tr><th>Tuần</th><th>Xu</th><th>USD</th><th>Quà</th></tr></thead><tbody>${weekRows}</tbody></table></div>
-            </div>
-            <div>
-              <h3 style="margin:6px 0;font-size:13.5px">🗓️ Lịch sử donate theo Tháng</h3>
-              <div class="table-wrap"><table><thead><tr><th>Tháng</th><th>Xu</th><th>USD</th><th>Quà</th></tr></thead><tbody>${monthRows}</tbody></table></div>
-            </div>
-          </div>
-          <h3 style="margin:10px 0 6px;font-size:14px">🎯 Các phòng Idol đã đập quà</h3>
-          <div class="table-wrap" style="margin-bottom:14px">
-            <table><thead><tr><th>Idol</th><th>Tổng Xu</th><th>USD</th><th>Số quà</th><th>Gần nhất</th></tr></thead><tbody>${idolRows}</tbody></table>
-          </div>
-          <h3 style="margin:10px 0 6px;font-size:14px">⚡ Lịch sử đập quà gần đây</h3>
-          <div class="table-wrap" style="max-height:220px;overflow-y:auto">
-            <table><thead><tr><th>Thời gian</th><th>Idol</th><th>Quà</th><th>Xu</th></tr></thead><tbody>${histRows}</tbody></table>
-          </div>
-        `;
-      } catch (err) {
-        body.innerHTML = `<div class="sub">Lỗi tải hồ sơ: ${esc(err)}</div>`;
-      }
-    }
-
-    function closeProfileModal() {
-      document.getElementById("profileModal").classList.remove("open");
-    }
-
-    function buildGiftFilterParams() {
-      const p = new URLSearchParams();
-      const period = document.getElementById("giftPeriod").value;
-      const idol = document.getElementById("giftIdolFilter").value.trim();
-      const minCoins = document.getElementById("giftMinCoins").value;
-      const region = document.getElementById("giftRegion").value;
-      const only2127 = document.getElementById("giftOnlyLv2127").checked;
-      if (period && period !== "all") p.set("period", period);
-      if (idol) p.set("idol", idol);
-      if (Number(minCoins) > 0) p.set("min_coins", minCoins);
-      if (region && region !== "all") p.set("region_mode", region);
-      if (only2127) {
-        p.set("min_level", "21");
-        p.set("max_level", "27");
-      }
-      return p.toString();
-    }
-
-    async function loadGifts() {
-      try {
-        const qs = buildGiftFilterParams();
-        const suffix = qs ? "?" + qs : "";
-        const [rTop, rRec] = await Promise.all([
-          fetch("/api/gifts/top" + suffix),
-          fetch("/api/gifts/recent" + suffix),
-        ]);
-        const dTop = await rTop.json();
-        const dRec = await rRec.json();
-
-        document.getElementById("topGifterCount").textContent = dTop.total;
-        document.getElementById("recentGiftCount").textContent = dRec.total;
-
-        const topBody = document.getElementById("topGiftersBody");
-        if (!dTop.gifters.length) {
-          topBody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">Chưa có ai đập quà khớp bộ lọc (thử hạ mức xu xuống "Tất cả mức xu" để xem cả quà nhỏ).</td></tr>`;
-        } else {
-          topBody.innerHTML = dTop.gifters.map((g, i) => `
-            <tr>
-              <td class="sub">${i + 1}</td>
-              <td><span class="lv-badge">Lv.${esc(g.gifter_level ?? "?")}</span></td>
-              <td class="user-cell">
-                <div>
-                  <a href="${esc(g.profile_url)}" target="_blank" rel="noopener">@${esc(g.username)}</a>
-                  <button class="btn-ghost btn-sm" style="margin-left:4px" onclick="copyText('@${esc(g.username)}')">Copy</button>
-                  <button class="btn-accent btn-sm" style="margin-left:3px" onclick="openGifterProfile('${esc(g.user_id)}')">📊 Hồ sơ</button>
-                </div>
-                <div class="sub">${esc(g.nickname)} · ${esc(g.detected_country || g.nationality_status)}</div>
-              </td>
-              <td>
-                <span class="coins-badge">${Number(g.total_coins || 0).toLocaleString()} xu</span>
-                <div class="sub">~$${Number(g.est_usd || 0).toFixed(2)} · ${Number(g.total_gifts || 0).toLocaleString()} quà</div>
-              </td>
-              <td class="sub">${esc(g.biggest_gift)}</td>
-              <td class="sub">@${esc(g.idols)}</td>
-            </tr>
-          `).join("");
-        }
-
-        const recBody = document.getElementById("recentGiftsBody");
-        if (!dRec.gifts.length) {
-          recBody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">Đang chờ tín hiệu đập quà...</td></tr>`;
-        } else {
-          recBody.innerHTML = dRec.gifts.map(g => {
-            const tm = String(g.sent_at || "").slice(11, 19);
-            return `
-              <tr>
-                <td class="sub" style="white-space:nowrap">${esc(tm)}</td>
-                <td class="user-cell">
-                  <a href="${esc(g.profile_url)}" target="_blank" rel="noopener">@${esc(g.username)}</a>
-                  <span class="sub"> Lv.${esc(g.gifter_level ?? "?")}</span>
-                </td>
-                <td>${esc(g.gift_name)} <b>x${esc(g.repeat_count)}</b></td>
-                <td><span class="coins-badge">${Number(g.total_coins || 0).toLocaleString()}</span></td>
-                <td class="sub">@${esc(g.idol_username)}</td>
-              </tr>
-            `;
-          }).join("");
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    }
-
-    function downloadGiftCsv(endpoint) {
-      const qs = buildGiftFilterParams();
-      window.location.href = `/api/export/${endpoint}` + (qs ? "?" + qs : "");
-    }
-
+    // ---- Boot ----
+    connectSSE();
     loadState();
+    loadGifts();
     loadUsers();
     loadLeads();
-    loadGifts();
-    setInterval(loadState, 2500);
+
+    setInterval(loadState, 5000);
     setInterval(() => {
-      if (currentTab === "leads") {
-        loadLeads();
-      } else if (currentTab === "gifts") {
-        loadGifts();
-      } else if (currentTab === "idols") {
-        loadIdolsAndSupporters();
-      } else {
+      if (currentTab === "gifts") loadGifts();
+      else if (currentTab === "leads") loadLeads();
+      else if (currentTab === "idols") loadIdolsAndSupporters();
+      else {
         const active = document.activeElement;
-        if (!active || !active.classList.contains("note-input")) {
-          loadUsers();
-        }
+        if (!active || !active.classList.contains("note-input")) loadUsers();
       }
-    }, 3500);
+    }, 6500);
   </script>
 </body>
 </html>

@@ -615,10 +615,14 @@ def test_gift_recording_and_top_gifters_ranking(tmp_path: Path) -> None:
         assert top[0]["username"] == "whale_jp"
         assert top[0]["total_coins"] == 2000
         assert "Galaxy x2" in top[0]["biggest_gift"]
+        assert "Galaxy x2" in top[0]["gifts_summary"]
+        assert len(top[0]["gifts_breakdown"]) == 1
 
         users = st.fetch_users()
         assert users[0]["total_coins"] == 2000
         assert users[0]["gift_count"] == 2
+        assert "Galaxy x2" in users[0]["gifts_summary"]
+        assert "501" in st.get_all_user_ids()
 
         summary = st.get_gift_summary()
         assert summary["total_drops"] == 2
@@ -632,6 +636,10 @@ def test_gift_recording_and_top_gifters_ranking(tmp_path: Path) -> None:
         assert len(detail["by_idol"]) == 1
         assert detail["by_idol"][0]["idol_username"] == "idol_a"
         assert len(detail["history"]) == 1
+        assert len(detail["by_gift"]) == 1
+        assert detail["by_gift"][0]["gift_name"] == "Galaxy"
+        assert detail["by_gift"][0]["total_qty"] == 2
+        assert detail["by_gift"][0]["share_pct"] == 100.0
 
         # Kiểm tra bảng xếp hạng Idol
         idol_ranks = st.fetch_idol_rankings()

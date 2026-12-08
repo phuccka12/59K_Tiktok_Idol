@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -64,6 +64,7 @@ class CrawlerManager:
         self.crawler: Optional[TikTokLiveLevelCrawler] = None
         self.task: Optional[asyncio.Task] = None
         self.logs: deque[str] = deque(maxlen=150)
+        self.subscribers: set[asyncio.Queue[str]] = set()
         self.current_db_path: Path = DEFAULT_DB
         self.started_at: Optional[str] = None
         self.last_error: str = ""
@@ -74,6 +75,32 @@ class CrawlerManager:
 
     def push_log(self, line: str) -> None:
         self.logs.append(line)
+
+    def publish_event(self, event_type: str, payload: dict) -> None:
+        if not self.subscribers:
+            return
+        frame = f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        dead: list[asyncio.Queue[str]] = []
+        for q in list(self.subscribers):
+            try:
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                q.put_nowait(frame)
+            except Exception:
+                dead.append(q)
+        for q in dead:
+            self.subscribers.discard(q)
+
+    def subscribe(self) -> asyncio.Queue[str]:
+        q: asyncio.Queue[str] = asyncio.Queue(maxsize=250)
+        self.subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[str]) -> None:
+        self.subscribers.discard(q)
 
     def get_db_path(self) -> Path:
         if self.crawler is not None:
@@ -128,7 +155,11 @@ class CrawlerManager:
         self.last_error = ""
         self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        self.crawler = TikTokLiveLevelCrawler(config=config, log_sink=self.push_log)
+        self.crawler = TikTokLiveLevelCrawler(
+            config=config,
+            log_sink=self.push_log,
+            event_sink=self.publish_event,
+        )
         self.push_log(
             f"[{datetime.now().strftime('%H:%M:%S')}] Bắt đầu phiên crawl {len(idols)} idol "
             f"(Lv.{req.min_level}–{req.max_level}, {req.region_mode}, công khai={req.verified_public_only})"
@@ -225,10 +256,16 @@ def _read_idols_file_text() -> str:
     return "\n".join(urls)
 
 
+_refreshed_db_paths: set[str] = set()
+
+
 def _open_storage() -> ProfileStorage:
     db_path = manager.get_db_path()
     st = ProfileStorage(db_path)
-    st.refresh_bio_contacts()
+    key = str(db_path.resolve())
+    if key not in _refreshed_db_paths:
+        st.refresh_bio_contacts()
+        _refreshed_db_paths.add(key)
     return st
 
 
@@ -239,19 +276,60 @@ async def index() -> HTMLResponse:
     return HTMLResponse(HTML_FILE.read_text(encoding="utf-8"))
 
 
+@app.get("/api/stream")
+async def stream_events(request: Request) -> StreamingResponse:
+    """Server-Sent Events (SSE) đẩy sự kiện đập quà, match user và log tức thì xuống giao diện."""
+    q = manager.subscribe()
+
+    async def event_generator():
+        try:
+            yield "event: connected\ndata: {\"ok\": true}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    frame = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield frame
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            manager.unsubscribe(q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.get("/api/state")
 async def get_state() -> dict:
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
     st = _open_storage()
     try:
-        all_rows = st.fetch_users()
+        counts = st._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS db_total,
+                SUM(CASE WHEN COALESCE(contacted, 0) = 1 THEN 1 ELSE 0 END) AS contacted_count,
+                SUM(CASE WHEN first_seen_at LIKE ? THEN 1 ELSE 0 END) AS today_count,
+                SUM(CASE WHEN COALESCE(contact_in_bio, '') != '' THEN 1 ELSE 0 END) AS has_contact_count
+            FROM users
+            """,
+            (f"{today_prefix}%",),
+        ).fetchone()
         gift_summary = st.get_gift_summary()
     finally:
         st.close()
 
-    today_prefix = datetime.now().strftime("%Y-%m-%d")
-    contacted_count = sum(1 for r in all_rows if r["contacted"])
-    today_count = sum(1 for r in all_rows if str(r.get("first_seen_at") or "").startswith(today_prefix))
-    has_contact_count = sum(1 for r in all_rows if r.get("contact_in_bio"))
+    db_total = int(counts["db_total"] or 0)
+    contacted_count = int(counts["contacted_count"] or 0)
+    today_count = int(counts["today_count"] or 0)
+    has_contact_count = int(counts["has_contact_count"] or 0)
 
     live_stats = {
         "total_events": manager.crawler.stats.total_events if manager.crawler else 0,
@@ -259,9 +337,9 @@ async def get_state() -> dict:
         "matched_new": manager.crawler.stats.matched_new_count if manager.crawler else 0,
         "skipped_private": manager.crawler.stats.skipped_private_count if manager.crawler else 0,
         "skipped_vn": manager.crawler.stats.skipped_vietnamese_count if manager.crawler else 0,
-        "db_total": len(all_rows),
+        "db_total": db_total,
         "contacted_count": contacted_count,
-        "uncontacted_count": len(all_rows) - contacted_count,
+        "uncontacted_count": db_total - contacted_count,
         "today_count": today_count,
         "has_contact_count": has_contact_count,
         "gift_drops": gift_summary["total_drops"],
@@ -446,8 +524,8 @@ async def export_top_gifters_csv(
         st.close()
     cols = [
         "user_id", "username", "nickname", "gifter_level", "total_coins", "est_usd",
-        "total_gifts", "active_days", "drop_events", "biggest_gift", "nationality_status",
-        "detected_country", "idols", "profile_url", "last_gift_at",
+        "total_gifts", "active_days", "drop_events", "biggest_gift", "gifts_summary",
+        "nationality_status", "detected_country", "idols", "profile_url", "last_gift_at",
     ]
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
@@ -603,6 +681,9 @@ async def get_potential_leads(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     min_coins: int = Query(default=0),
+    min_idols: int = Query(default=0),
+    min_days: int = Query(default=0),
+    only_public: bool = Query(default=False),
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
@@ -616,6 +697,9 @@ async def get_potential_leads(
             min_level=min_level,
             max_level=max_level,
             min_coins=min_coins,
+            min_idols=min_idols,
+            min_days=min_days,
+            only_public=only_public,
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
@@ -633,6 +717,9 @@ async def export_leads_csv(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     min_coins: int = Query(default=0),
+    min_idols: int = Query(default=0),
+    min_days: int = Query(default=0),
+    only_public: bool = Query(default=False),
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
@@ -645,6 +732,9 @@ async def export_leads_csv(
             min_level=min_level,
             max_level=max_level,
             min_coins=min_coins,
+            min_idols=min_idols,
+            min_days=min_days,
+            only_public=only_public,
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
@@ -654,7 +744,8 @@ async def export_leads_csv(
         st.close()
     cols = [
         "lead_score", "tier_label", "lead_reasons", "user_id", "username", "nickname",
-        "gifter_level", "effective_coins", "est_usd", "period_gifts", "active_days",
+        "gifter_level", "effective_coins", "est_usd", "period_gifts", "idol_count", "active_days",
+        "gifts_summary", "biggest_gift",
         "nationality_status", "detected_country", "privacy_status", "contact_in_bio",
         "bio", "contacted", "note", "idols", "profile_url", "last_active",
     ]

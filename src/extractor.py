@@ -262,6 +262,23 @@ def _extract_avatar_url(user: Any) -> str:
     return ""
 
 
+def extract_gift_icon_url(gift: Any) -> str:
+    """Lấy URL ảnh icon chính thức của món quà từ TikTokLive Gift/GiftStruct."""
+    if gift is None:
+        return ""
+    for attr in ("icon", "image", "preview_image", "diamond_icon"):
+        img = getattr(gift, attr, None)
+        if img is None:
+            continue
+        if isinstance(img, str) and img.startswith(("http://", "https://")):
+            return img
+        urls = getattr(img, "url_list", None) or getattr(img, "m_urls", None) or []
+        for url in urls:
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return url
+    return ""
+
+
 def matches_level_range(
     level: Optional[int],
     min_level: int = 21,

@@ -46,6 +46,7 @@ from src.discoverer import DiscoveredLiveRoom, save_discovered_to_idols_file
 from src.enricher import PublicProfileEnricher
 from src.extractor import (
     extract_cohost_opponents,
+    extract_gift_icon_url,
     extract_pk_opponents,
     extract_user_profile,
     matches_level_range,
@@ -122,12 +123,16 @@ class TikTokLiveLevelCrawler:
         config: CrawlConfig,
         console: Optional[Console] = None,
         log_sink: Optional[Callable[[str], None]] = None,
+        event_sink: Optional[Callable[[str, dict[str, Any]], None]] = None,
     ) -> None:
         self.config = config
         self.console = console or Console()
         self._log_sink = log_sink
+        self._event_sink = event_sink
         self.stats = CrawlStats()
         self.storage = ProfileStorage(config.output_dir / config.db_name)
+        self._saved_user_ids: set[str] = self.storage.get_all_user_ids()
+        self._last_supporter_scores: dict[tuple[str, str], tuple[int, int]] = {}
         self._stop_event = asyncio.Event()
         self._clients: list[TikTokLiveClient] = []
         self._watcher_tasks: set[asyncio.Task] = set()
@@ -145,11 +150,26 @@ class TikTokLiveLevelCrawler:
         if config.sign_api_key:
             WebDefaults.tiktok_sign_api_key = config.sign_api_key.strip()
 
+    def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._event_sink is not None:
+            try:
+                self._event_sink(event_type, payload)
+            except Exception:
+                pass
+
+    def _delete_if_saved(self, user_id: str) -> None:
+        if user_id in self._saved_user_ids:
+            self.storage.delete_user(user_id)
+            self._saved_user_ids.discard(user_id)
+
     def _log(self, msg: str) -> None:
         self.console.print(msg)
-        if self._log_sink is not None:
+        if self._log_sink is not None or self._event_sink is not None:
             plain = re.sub(r"\[/?[a-zA-Z0-9 _#]+\]", "", msg)
-            self._log_sink(f"[{datetime.now().strftime('%H:%M:%S')}] {plain}")
+            line = f"[{datetime.now().strftime('%H:%M:%S')}] {plain}"
+            if self._log_sink is not None:
+                self._log_sink(line)
+            self._emit_event("log", {"line": line})
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -246,45 +266,71 @@ class TikTokLiveLevelCrawler:
         await self._register_discovered_opponents(opponents, idol_username=idol_username, label="CO-HOST")
 
     async def _handle_gift_event(self, event: GiftEvent, idol_username: str) -> None:
-        """Ghi nhận chính xác lượt đập quà (chống đếm trùng combo) + đưa user qua bộ lọc profile."""
-        await self._handle_raw_user(event.user, idol_username, "gift")
+        """Ghi nhận chính xác lượt đập quà (chống đếm trùng combo) + đẩy sự kiện realtime."""
+        profile = await self._handle_raw_user(event.user, idol_username, "gift")
 
         # Bỏ qua các gói tin giữa chừng của 1 combo (chỉ chốt khi kết thúc streak hoặc quà đơn)
         if getattr(event, "streaking", False):
             return
 
         gift = getattr(event, "gift", None)
-        if gift is None:
+        if gift is None or profile is None:
             return
 
-        profile = extract_user_profile(event.user, idol_username=idol_username, event_type="gift")
-        if profile is None:
-            return
-
-        repeat_count = max(1, int(getattr(event, "repeat_count", 1) or 1))
+        repeat_count = max(
+            1,
+            int(getattr(event, "repeat_count", None) or getattr(event, "combo_count", None) or 1),
+        )
         unit_coins = max(0, int(getattr(gift, "diamond_count", 0) or 0))
         total_coins = repeat_count * unit_coins
         gift_name = (getattr(gift, "name", None) or f"Gift#{getattr(gift, 'id', 0)}").strip()
         gift_id = int(getattr(gift, "id", 0) or 0)
+        gift_icon_url = extract_gift_icon_url(gift)
+        sent_at = utc_now_iso()
 
         self.storage.record_gift(
             user_id=profile.user_id,
             username=profile.username or profile.user_id,
             nickname=profile.nickname,
             profile_url=profile.profile_url,
+            avatar_url=profile.avatar_url,
             gifter_level=profile.gifter_level,
             nationality_status=profile.nationality_status,
             detected_country=profile.detected_country,
             idol_username=idol_username,
             gift_id=gift_id,
             gift_name=gift_name,
+            gift_icon_url=gift_icon_url,
             repeat_count=repeat_count,
             unit_coins=unit_coins,
             total_coins=total_coins,
-            sent_at=utc_now_iso(),
+            sent_at=sent_at,
         )
         self.stats.total_gift_drops += 1
         self.stats.total_gift_coins += total_coins
+
+        self._emit_event(
+            "gift",
+            {
+                "user_id": profile.user_id,
+                "username": profile.username or profile.user_id,
+                "nickname": profile.nickname,
+                "profile_url": profile.profile_url,
+                "avatar_url": profile.avatar_url,
+                "gifter_level": profile.gifter_level,
+                "nationality_status": profile.nationality_status,
+                "detected_country": profile.detected_country,
+                "idol_username": idol_username,
+                "gift_id": gift_id,
+                "gift_name": gift_name,
+                "gift_icon_url": gift_icon_url,
+                "repeat_count": repeat_count,
+                "unit_coins": unit_coins,
+                "total_coins": total_coins,
+                "est_usd": round(total_coins * 0.005, 3),
+                "sent_at": sent_at,
+            },
+        )
 
         if total_coins >= 50:
             lvl_txt = f"Lv.{profile.gifter_level}" if profile.gifter_level is not None else "Lv.?"
@@ -302,7 +348,7 @@ class TikTokLiveLevelCrawler:
         event_type: str,
         comment: str = "",
         comment_language: str = "",
-    ) -> None:
+    ) -> Optional[UserProfile]:
         self.stats.total_events += 1
         profile = extract_user_profile(
             raw_user,
@@ -312,7 +358,7 @@ class TikTokLiveLevelCrawler:
             comment_language=comment_language,
         )
         if profile is None:
-            return
+            return None
 
         self.stats.seen_user_ids.add(profile.user_id)
         if profile.gifter_level is not None:
@@ -334,12 +380,12 @@ class TikTokLiveLevelCrawler:
             max_level=self.config.max_level,
         )
         if not is_level_match and not self.config.save_all_levels:
-            return
+            return profile
 
         if self.config.public_only and profile.is_private:
             self.stats.skipped_private_count += 1
-            self.storage.delete_user(profile.user_id)
-            return
+            self._delete_if_saved(profile.user_id)
+            return profile
 
         assessment = NationalityAssessment(
             status=profile.nationality_status,
@@ -352,19 +398,20 @@ class TikTokLiveLevelCrawler:
                 self.stats.skipped_vietnamese_count += 1
                 # Nếu trước đó đã lỡ lưu ở trạng thái unknown (mode exclude_vn) mà nay phát hiện là VN thì xóa khỏi DB
                 if self.config.region_mode in ("exclude_vn", "foreign_strict"):
-                    self.storage.delete_user(profile.user_id)
+                    self._delete_if_saved(profile.user_id)
             else:
                 self.stats.skipped_unknown_region_count += 1
-            return
+            return profile
 
         # Ở chế độ verified_public_only: kiểm tra xác minh secret=False trước rồi mới lưu & báo MATCH
         if self.config.verified_public_only and profile.privacy_status != "public_confirmed":
             if profile.username and profile.user_id not in self._queued_verify_ids:
                 self._queued_verify_ids.add(profile.user_id)
                 await self._enrich_queue.put(profile)
-            return
+            return profile
 
         is_new, merged = self.storage.upsert(profile)
+        self._saved_user_ids.add(merged.user_id)
         self._dirty_for_export = True
 
         # Kiểm tra lại sau khi gộp (ví dụ bình luận mới chứng minh là VN)
@@ -375,8 +422,8 @@ class TikTokLiveLevelCrawler:
             detected_language=merged.detected_language,
         )
         if not matches_foreign_filter(merged_assessment, mode=self.config.region_mode):
-            self.storage.delete_user(merged.user_id)
-            return
+            self._delete_if_saved(merged.user_id)
+            return profile
 
         if is_new:
             self.stats.matched_new_count += 1
@@ -385,17 +432,19 @@ class TikTokLiveLevelCrawler:
                 f"{merged.follower_count:,}" if merged.follower_count is not None else "N/A"
             )
             region_badge = merged.detected_country or merged.detected_language or merged.nationality_status
-            self.console.print(
+            self._log(
                 f"[bold green][MATCH #{self.stats.matched_new_count}][/bold green] "
                 f"[cyan]{lvl_text}[/cyan] [magenta][{region_badge}][/magenta] "
                 f"@{merged.username or merged.user_id} ({merged.nickname}) | "
                 f"Follower: {flw_text} | Idol: @{idol_username} | "
                 f"Lý do: {merged.nationality_reason} | {merged.profile_url}"
             )
+            self._emit_event("match", merged.to_dict())
             if self.config.enrich_profile and merged.username:
                 await self._enrich_queue.put(merged)
         else:
             self.stats.matched_updated_count += 1
+        return profile
 
     def _build_client(self, idol_username: str) -> TikTokLiveClient:
         client = TikTokLiveClient(unique_id=f"@{idol_username}")
@@ -453,18 +502,21 @@ class TikTokLiveLevelCrawler:
                 user = getattr(contributor, "user", None)
                 if user is None:
                     continue
-                await self._handle_raw_user(user, idol_username, "rank")
+                prof = await self._handle_raw_user(user, idol_username, "rank")
                 score = int(getattr(contributor, "score", 0) or 0)
                 rank_pos = int(getattr(contributor, "rank", idx) or idx)
-                if score > 0:
-                    prof = extract_user_profile(user, idol_username=idol_username, event_type="rank")
-                    if prof is not None:
+                if score > 0 and prof is not None:
+                    cache_key = (idol_username.lower(), prof.user_id)
+                    prev = self._last_supporter_scores.get(cache_key)
+                    if prev != (rank_pos, score):
+                        self._last_supporter_scores[cache_key] = (rank_pos, score)
                         self.storage.upsert_room_supporter(
                             idol_username=idol_username,
                             user_id=prof.user_id,
                             username=prof.username or prof.user_id,
                             nickname=prof.nickname,
                             profile_url=prof.profile_url,
+                            avatar_url=prof.avatar_url,
                             gifter_level=prof.gifter_level,
                             nationality_status=prof.nationality_status,
                             detected_country=prof.detected_country,
@@ -738,7 +790,10 @@ class TikTokLiveLevelCrawler:
             pass
 
     async def _enrich_worker(self) -> None:
-        async with PublicProfileEnricher(delay_seconds=self.config.enrich_delay) as enricher:
+        async with PublicProfileEnricher(
+            concurrency=2,
+            delay_seconds=min(self.config.enrich_delay, 1.2),
+        ) as enricher:
             while not self._stop_event.is_set() or not self._enrich_queue.empty():
                 try:
                     profile = await asyncio.wait_for(self._enrich_queue.get(), timeout=1.0)
@@ -754,17 +809,18 @@ class TikTokLiveLevelCrawler:
                     )
                     if self.config.public_only and profile.is_private:
                         self.stats.skipped_private_count += 1
-                        self.storage.delete_user(profile.user_id)
+                        self._delete_if_saved(profile.user_id)
                         self._dirty_for_export = True
                     elif self.config.verified_public_only and profile.privacy_status != "public_confirmed":
                         self.stats.skipped_unverified_privacy_count += 1
-                        self.storage.delete_user(profile.user_id)
+                        self._delete_if_saved(profile.user_id)
                     elif not matches_foreign_filter(assessment, mode=self.config.region_mode):
                         self.stats.skipped_vietnamese_count += 1
-                        self.storage.delete_user(profile.user_id)
+                        self._delete_if_saved(profile.user_id)
                         self._dirty_for_export = True
                     elif updated:
                         is_new, merged = self.storage.upsert(profile)
+                        self._saved_user_ids.add(merged.user_id)
                         self.stats.enriched_count += 1
                         self._dirty_for_export = True
                         if is_new and self.config.verified_public_only:
@@ -779,6 +835,7 @@ class TikTokLiveLevelCrawler:
                                 f"Follower: {flw_text} | Idol: @{merged.idol_username} | "
                                 f"{merged.profile_url}"
                             )
+                            self._emit_event("match", merged.to_dict())
                 finally:
                     self._enrich_queue.task_done()
 
