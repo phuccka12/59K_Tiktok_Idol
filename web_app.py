@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -126,6 +127,14 @@ class AdminUpdateUserRequest(BaseModel):
 
 class AdminSettingsRequest(BaseModel):
     allow_self_register: bool
+
+
+class GoogleSheetSyncRequest(BaseModel):
+    webhook_url: str = ""
+    dataset: str = "leads"  # 'leads' | 'users' | 'top_gifters'
+    sheet_name: str = ""
+    filters: dict = {}
+    copy_only: bool = False
 
 
 class CrawlerManager:
@@ -516,6 +525,7 @@ def _open_storage() -> ProfileStorage:
     key = str(db_path.resolve())
     if key not in _refreshed_db_paths:
         st.refresh_bio_contacts()
+        st.sync_user_gift_totals()
         _refreshed_db_paths.add(key)
     return st
 
@@ -1490,6 +1500,262 @@ async def api_enrich_gifters_status(
     finally:
         st.close()
     return {**manager.enrich_status, "remaining": remaining}
+
+
+_GOOGLE_APPS_SCRIPT_CODE = """function doPost(e) {
+  try {
+    var payload = JSON.parse(e.postData.contents);
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetName = payload.sheet_name || "TikTok_Live";
+    var sheet = ss.getSheetByName(sheetName) || ss.insertSheet(sheetName);
+    var headers = payload.headers || [];
+    var rows = payload.rows || [];
+
+    if (sheet.getLastRow() === 0 && headers.length > 0) {
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight("bold")
+        .setBackground("#0f172a")
+        .setFontColor("#ffffff");
+      sheet.setFrozenRows(1);
+    }
+
+    var existingMap = {};
+    var lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      var ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (var i = 0; i < ids.length; i++) {
+        var k = String(ids[i][0] || "").trim();
+        if (k) existingMap[k] = i + 2;
+      }
+    }
+
+    var added = 0, updated = 0;
+    var toAppend = [];
+    for (var r = 0; r < rows.length; r++) {
+      var row = rows[r];
+      var key = String(row[0] || "").trim();
+      if (key && existingMap[key]) {
+        sheet.getRange(existingMap[key], 1, 1, row.length).setValues([row]);
+        updated++;
+      } else {
+        toAppend.push(row);
+        added++;
+      }
+    }
+    if (toAppend.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, headers.length).setValues(toAppend);
+    }
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true, sheet_name: sheetName, added: added, updated: updated }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}"""
+
+
+def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], list[list[str]]]:
+    ds = (dataset or "leads").strip().lower()
+    st = _open_storage()
+    try:
+        if ds == "users":
+            rows = _query_filtered_users(
+                search=str(filters.get("search") or ""),
+                contacted=str(filters.get("contacted") or "all"),
+                has_contact=bool(filters.get("has_contact")),
+                only_today=bool(filters.get("only_today")),
+                min_level=filters.get("min_level"),
+                max_level=filters.get("max_level"),
+                country=str(filters.get("country") or ""),
+            )
+            headers = [
+                "User ID", "Username", "Nickname", "Link TikTok", "Cấp", "Tổng Xu",
+                "Quà đã tặng", "Quốc gia", "Công khai", "Liên hệ Bio", "Bio",
+                "Phòng Idol", "Đã nhắn", "Ghi chú", "Cập nhật gần nhất",
+            ]
+            data_rows = [
+                [
+                    str(r.get("user_id") or ""),
+                    f"@{r.get('username') or ''}",
+                    str(r.get("nickname") or ""),
+                    str(r.get("profile_url") or ""),
+                    str(r.get("gifter_level") if r.get("gifter_level") is not None else ""),
+                    str(r.get("total_coins") or 0),
+                    str(r.get("gifts_summary") or ""),
+                    str(r.get("detected_country") or r.get("nationality_status") or ""),
+                    str(r.get("privacy_status") or ""),
+                    str(r.get("contact_in_bio") or ""),
+                    str(r.get("bio") or "").replace("\n", " "),
+                    str(r.get("idol_username") or ""),
+                    "Đã nhắn" if r.get("contacted") else "Chưa nhắn",
+                    str(r.get("note") or ""),
+                    str(r.get("last_seen_at") or "")[:19].replace("T", " "),
+                ]
+                for r in rows
+            ]
+            return "User_Loc", headers, data_rows
+
+        if ds == "top_gifters":
+            rows = st.fetch_top_gifters(
+                limit=500,
+                idol_username=str(filters.get("idol") or "") or None,
+                min_coins=int(filters.get("min_coins") or 0),
+                region_mode=str(filters.get("region_mode") or "all"),
+                min_level=filters.get("min_level"),
+                max_level=filters.get("max_level"),
+                period=str(filters.get("period") or "all"),
+            )
+            rows = _filter_by_country(rows, str(filters.get("country") or ""))
+            headers = [
+                "User ID", "Username", "Nickname", "Link TikTok", "Cấp", "Tổng Xu",
+                "Ước tính USD", "Tổng Quà", "Quà đã tặng", "Quốc gia",
+                "Phòng Idol", "Lần đập gần nhất",
+            ]
+            data_rows = [
+                [
+                    str(r.get("user_id") or ""),
+                    f"@{r.get('username') or ''}",
+                    str(r.get("nickname") or ""),
+                    str(r.get("profile_url") or ""),
+                    str(r.get("gifter_level") if r.get("gifter_level") is not None else ""),
+                    str(r.get("total_coins") or 0),
+                    str(r.get("est_usd") or 0),
+                    str(r.get("total_gifts") or 0),
+                    str(r.get("gifts_summary") or r.get("biggest_gift") or ""),
+                    str(r.get("detected_country") or r.get("nationality_status") or ""),
+                    str(r.get("idols") or ""),
+                    str(r.get("last_gift_at") or "")[:19].replace("T", " "),
+                ]
+                for r in rows
+            ]
+            return "Top_Dap_Qua", headers, data_rows
+
+        # Default: leads
+        rows = st.fetch_potential_leads(
+            period=str(filters.get("period") or "month"),
+            region_mode=str(filters.get("region_mode") or "foreign_strict"),
+            min_level=filters.get("min_level"),
+            max_level=filters.get("max_level"),
+            min_coins=int(filters.get("min_coins") or 0),
+            min_idols=int(filters.get("min_idols") or 0),
+            min_days=int(filters.get("min_days") or 0),
+            only_public=bool(filters.get("only_public")),
+            tier=str(filters.get("tier") or "all"),
+            only_uncontacted=bool(filters.get("only_uncontacted")),
+            has_contact=bool(filters.get("has_contact")),
+            limit=500,
+        )
+        rows = _filter_by_country(rows, str(filters.get("country") or ""))
+        headers = [
+            "User ID", "Username", "Nickname", "Link TikTok", "Điểm", "Hạng",
+            "Cấp", "Xu kỳ này", "Ước tính USD", "Quà đã tặng", "Số phòng",
+            "Số ngày", "Quốc gia", "Công khai", "Liên hệ Bio", "Phòng Idol",
+            "Đã nhắn", "Ghi chú", "Hoạt động gần nhất",
+        ]
+        data_rows = [
+            [
+                str(r.get("user_id") or ""),
+                f"@{r.get('username') or ''}",
+                str(r.get("nickname") or ""),
+                str(r.get("profile_url") or ""),
+                str(r.get("lead_score") or 0),
+                str(r.get("tier_label") or ""),
+                str(r.get("gifter_level") if r.get("gifter_level") is not None else ""),
+                str(r.get("effective_coins") or 0),
+                str(r.get("est_usd") or 0),
+                str(r.get("gifts_summary") or r.get("biggest_gift") or ""),
+                str(r.get("idol_count") or 1),
+                str(r.get("active_days") or 1),
+                str(r.get("detected_country") or r.get("nationality_status") or ""),
+                str(r.get("privacy_status") or ""),
+                str(r.get("contact_in_bio") or ""),
+                str(r.get("idols") or ""),
+                "Đã nhắn" if r.get("contacted") else "Chưa nhắn",
+                str(r.get("note") or ""),
+                str(r.get("last_active") or "")[:19].replace("T", " "),
+            ]
+            for r in rows
+        ]
+        return "Khach_Tiem_Nang", headers, data_rows
+    finally:
+        st.close()
+
+
+@app.get("/api/google-sheet/config")
+async def api_google_sheet_config() -> dict:
+    url = os.getenv("GOOGLE_SHEET_WEBHOOK_URL", "").strip()
+    return {
+        "configured": bool(url),
+        "webhook_url": url,
+        "apps_script_code": _GOOGLE_APPS_SCRIPT_CODE,
+    }
+
+
+@app.post("/api/export/google-sheet")
+async def api_export_google_sheet(req: GoogleSheetSyncRequest, request: Request) -> dict:
+    default_tab, headers, data_rows = _build_sheet_payload(req.dataset, req.filters or {})
+    sheet_name = (req.sheet_name or "").strip() or default_tab
+
+    if req.copy_only:
+        lines = ["\t".join(headers)]
+        for r in data_rows:
+            lines.append("\t".join(cell.replace("\t", " ").replace("\r", " ").replace("\n", " ") for cell in r))
+        return {
+            "ok": True,
+            "sent": len(data_rows),
+            "sheet_name": sheet_name,
+            "tsv": "\n".join(lines),
+        }
+
+    webhook_url = req.webhook_url.strip() or os.getenv("GOOGLE_SHEET_WEBHOOK_URL", "").strip()
+    if not webhook_url or not webhook_url.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng dán link Google Apps Script Webhook (https://script.google.com/macros/s/.../exec) trước khi đẩy dữ liệu.",
+        )
+
+    if req.webhook_url.strip() and request.state.user and request.state.user.get("role") in ("admin", "operator"):
+        _save_env_var("GOOGLE_SHEET_WEBHOOK_URL", webhook_url)
+        os.environ["GOOGLE_SHEET_WEBHOOK_URL"] = webhook_url
+
+    if not data_rows:
+        return {"ok": True, "sent": 0, "added": 0, "updated": 0, "sheet_name": sheet_name, "message": "Không có dòng dữ liệu nào khớp bộ lọc hiện tại."}
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+            resp = await client.post(
+                webhook_url,
+                json={"sheet_name": sheet_name, "headers": headers, "rows": data_rows},
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Google Sheet Webhook trả về lỗi HTTP {resp.status_code}. Hãy kiểm tra lại quyền 'Anyone' khi Deploy Apps Script.",
+                )
+            try:
+                body = resp.json()
+            except Exception:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Google Sheet Webhook không trả về JSON hợp lệ (có thể chưa Deploy ở chế độ 'Who has access: Anyone').",
+                )
+            if not body.get("ok"):
+                raise HTTPException(status_code=502, detail=f"Google Apps Script báo lỗi: {body.get('error', 'Unknown')}")
+            return {
+                "ok": True,
+                "sent": len(data_rows),
+                "added": int(body.get("added") or 0),
+                "updated": int(body.get("updated") or 0),
+                "sheet_name": body.get("sheet_name") or sheet_name,
+            }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Không kết nối được tới Google Sheet Webhook: {exc}")
 
 
 if __name__ == "__main__":

@@ -234,8 +234,8 @@ export interface GifterDetail {
     total_coins: number;
     gift_icon_url?: string;
   }>;
-  weekly_stats: Array<{ week: string; total_coins: number; total_gifts: number }>;
-  monthly_stats: Array<{ month: string; total_coins: number; total_gifts: number }>;
+  weekly_stats: Array<{ week?: string; week_label?: string; total_coins: number; total_gifts: number }>;
+  monthly_stats: Array<{ month?: string; month_label?: string; total_coins: number; total_gifts: number }>;
 }
 
 export interface EnrichStatus {

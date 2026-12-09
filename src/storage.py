@@ -423,6 +423,23 @@ class ProfileStorage:
             self._conn.commit()
         return updated
 
+    def sync_user_gift_totals(self) -> int:
+        """Đồng bộ chuẩn gift_count & total_coins trong bảng users từ bảng gifts (tránh lệch khi user đập quà trước lúc verify)."""
+        cur = self._conn.execute(
+            """
+            UPDATE users
+            SET
+                gift_count = COALESCE((SELECT SUM(repeat_count) FROM gifts WHERE gifts.user_id = users.user_id), 0),
+                total_coins = COALESCE((SELECT SUM(total_coins) FROM gifts WHERE gifts.user_id = users.user_id), 0)
+            WHERE
+                COALESCE(gift_count, 0) != COALESCE((SELECT SUM(repeat_count) FROM gifts WHERE gifts.user_id = users.user_id), 0)
+                OR COALESCE(total_coins, 0) != COALESCE((SELECT SUM(total_coins) FROM gifts WHERE gifts.user_id = users.user_id), 0)
+            """
+        )
+        if cur.rowcount:
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
     def backfill_countries(self) -> int:
         """Điền bổ sung mã quốc gia/khu vực (JP, KR, TH, US, EU...) cho các bản ghi đã lưu."""
         updated = 0
@@ -1425,6 +1442,14 @@ class ProfileStorage:
         row = cur.fetchone()
 
         if row is None:
+            gift_agg = self._conn.execute(
+                "SELECT COALESCE(SUM(repeat_count), 0) AS gc, COALESCE(SUM(total_coins), 0) AS tc FROM gifts WHERE user_id = ?",
+                (profile.user_id,),
+            ).fetchone()
+            init_gifts = max(int(profile.gift_count or 0), int(gift_agg["gc"] or 0))
+            init_coins = max(int(profile.total_coins or 0), int(gift_agg["tc"] or 0))
+            profile.gift_count = init_gifts
+            profile.total_coins = init_coins
             self._conn.execute(
                 """
                 INSERT INTO users (
@@ -1432,11 +1457,11 @@ class ProfileStorage:
                     gifter_level, fan_club_level, level_source,
                     nationality_status, nationality_reason, detected_country,
                     detected_language, sample_comment,
-                    bio, contact_in_bio, contacted, note, avatar_url,
+                    bio, contact_in_bio, contacted, note, gift_count, total_coins, avatar_url,
                     follower_count, following_count, heart_count, video_count,
                     verified, is_private, privacy_status, is_moderator, is_top_gifter,
                     idol_username, event_type, first_seen_at, last_seen_at, seen_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     profile.user_id,
@@ -1456,6 +1481,8 @@ class ProfileStorage:
                     profile.contact_in_bio or extract_contacts_from_bio(profile.bio),
                     int(profile.contacted),
                     profile.note,
+                    init_gifts,
+                    init_coins,
                     profile.avatar_url,
                     profile.follower_count,
                     profile.following_count,

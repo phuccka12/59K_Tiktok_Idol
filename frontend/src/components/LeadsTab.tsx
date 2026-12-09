@@ -10,11 +10,13 @@ import {
   ClipboardList,
   Settings2,
   SlidersHorizontal,
+  FileSpreadsheet,
 } from "lucide-react";
 import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
 import { loadDmTemplate, renderDmMessage, saveDmTemplate } from "@/lib/dmTemplate";
 import type { EnrichStatus, PotentialLead } from "@/lib/types";
 import { CountryBadge, CountryQuickChips, IdolPills, LevelBadge, UserAvatar } from "./Badges";
+import { GoogleSheetModal } from "./GoogleSheetModal";
 
 interface LeadsTabProps {
   canOperate: boolean;
@@ -51,6 +53,7 @@ export function LeadsTab({
 
   const [showTplEditor, setShowTplEditor] = useState(false);
   const [dmTemplate, setDmTemplate] = useState("");
+  const [sheetOpen, setSheetOpen] = useState(false);
 
   useEffect(() => {
     setDmTemplate(loadDmTemplate());
@@ -229,6 +232,12 @@ export function LeadsTab({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-xs font-bold text-emerald-800 cursor-pointer"
           >
             <Settings2 className="w-3.5 h-3.5" /> Mẫu tin
+          </button>
+          <button
+            onClick={() => setSheetOpen(true)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" /> Google Sheet
           </button>
           <button
             onClick={() => {
@@ -571,6 +580,26 @@ export function LeadsTab({
           </tbody>
         </table>
       </div>
+      <GoogleSheetModal
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        dataset="leads"
+        filters={{
+          period,
+          tier,
+          region_mode: regionMode,
+          country,
+          min_coins: Number(minCoins) || 0,
+          min_idols: Number(minIdols) || 0,
+          min_days: Number(minDays) || 0,
+          min_level: onlyLv2127 ? 21 : null,
+          max_level: onlyLv2127 ? 27 : null,
+          only_public: onlyPublic,
+          only_uncontacted: onlyUncontacted,
+          has_contact: hasContact,
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

@@ -210,20 +210,23 @@ export function ProfileModal({
                 <div className="rounded-2xl border border-slate-200 p-3.5">
                   <div className="text-xs font-bold text-slate-800 mb-2.5">📈 Xu theo tuần</div>
                   <div className="space-y-2">
-                    {detail.weekly_stats.slice(0, 5).map((w) => (
-                      <div key={w.week} className="flex items-center gap-2.5 text-xs">
-                        <span className="w-16 font-mono text-[11px] text-slate-500 shrink-0">{w.week}</span>
-                        <div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#fe2c55] to-amber-400"
-                            style={{ width: `${Math.max(5, Math.round((w.total_coins / maxWeekly) * 100))}%` }}
-                          />
+                    {detail.weekly_stats.slice(0, 5).map((w, idx) => {
+                      const label = w.week_label || w.week || `Tuần ${idx + 1}`;
+                      return (
+                        <div key={`${label}-${idx}`} className="flex items-center gap-2.5 text-xs">
+                          <span className="w-20 font-mono text-[11px] text-slate-500 shrink-0">{label}</span>
+                          <div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-[#fe2c55] to-amber-400"
+                              style={{ width: `${Math.max(5, Math.round((w.total_coins / maxWeekly) * 100))}%` }}
+                            />
+                          </div>
+                          <span className="w-20 text-right font-mono font-bold text-slate-800 shrink-0">
+                            {formatNumber(w.total_coins)}
+                          </span>
                         </div>
-                        <span className="w-20 text-right font-mono font-bold text-slate-800 shrink-0">
-                          {formatNumber(w.total_coins)}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

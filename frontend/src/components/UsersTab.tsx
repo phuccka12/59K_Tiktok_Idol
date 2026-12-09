@@ -10,11 +10,13 @@ import {
   ClipboardList,
   RotateCcw,
   SlidersHorizontal,
+  FileSpreadsheet,
 } from "lucide-react";
 import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
 import { loadDmTemplate, renderDmMessage } from "@/lib/dmTemplate";
 import type { CrawledUser } from "@/lib/types";
 import { CountryBadge, CountryQuickChips, LevelBadge, UserAvatar } from "./Badges";
+import { GoogleSheetModal } from "./GoogleSheetModal";
 
 interface UsersTabProps {
   isAdmin: boolean;
@@ -39,6 +41,7 @@ export function UsersTab({
   const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [users, setUsers] = useState<CrawledUser[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sheetOpen, setSheetOpen] = useState(false);
 
   const activeExtraCount =
     (contacted !== "all" ? 1 : 0) + (onlyToday ? 1 : 0) + (hasContact ? 1 : 0);
@@ -147,8 +150,14 @@ export function UsersTab({
             </button>
           )}
           <button
+            onClick={() => setSheetOpen(true)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" /> Google Sheet
+          </button>
+          <button
             onClick={() => downloadExport("xlsx")}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> Excel
           </button>
@@ -372,6 +381,19 @@ export function UsersTab({
           </tbody>
         </table>
       </div>
+      <GoogleSheetModal
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        dataset="users"
+        filters={{
+          search,
+          contacted,
+          only_today: onlyToday,
+          has_contact: hasContact,
+          country,
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

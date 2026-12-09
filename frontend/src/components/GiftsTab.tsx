@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal } from "lucide-react";
+import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal, FileSpreadsheet } from "lucide-react";
 import { apiFetch, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
 import type { RecentGift, TopGifter } from "@/lib/types";
 import {
@@ -12,11 +12,13 @@ import {
   LevelBadge,
   UserAvatar,
 } from "./Badges";
+import { GoogleSheetModal } from "./GoogleSheetModal";
 
 interface GiftsTabProps {
   liveGiftSignal: RecentGift | null;
   onSelectGifter: (userId: string) => void;
   onCopy: (txt: string) => void;
+  onNotify?: (msg: string) => void;
   onCountChange?: (count: number) => void;
 }
 
@@ -24,6 +26,7 @@ export function GiftsTab({
   liveGiftSignal,
   onSelectGifter,
   onCopy,
+  onNotify,
   onCountChange,
 }: GiftsTabProps) {
   const [period, setPeriod] = useState("all");
@@ -37,6 +40,7 @@ export function GiftsTab({
   const [topGifters, setTopGifters] = useState<TopGifter[]>([]);
   const [recentGifts, setRecentGifts] = useState<RecentGift[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sheetOpen, setSheetOpen] = useState(false);
 
   const activeExtraCount =
     (period !== "all" ? 1 : 0) +
@@ -141,6 +145,12 @@ export function GiftsTab({
               <ClipboardList className="w-3.5 h-3.5 text-sky-600" /> Copy Top 10
             </button>
           )}
+          <button
+            onClick={() => setSheetOpen(true)}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" /> Google Sheet
+          </button>
           <button
             onClick={() => downloadCsv("top-gifters-csv")}
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
@@ -396,6 +406,21 @@ export function GiftsTab({
           </div>
         </div>
       </div>
+      <GoogleSheetModal
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        dataset="top_gifters"
+        filters={{
+          period,
+          idol,
+          min_coins: Number(minCoins) || 0,
+          region_mode: regionMode,
+          country,
+          min_level: onlyLv2127 ? 21 : null,
+          max_level: onlyLv2127 ? 27 : null,
+        }}
+        onNotify={(msg) => onNotify?.(msg)}
+      />
     </div>
   );
 }

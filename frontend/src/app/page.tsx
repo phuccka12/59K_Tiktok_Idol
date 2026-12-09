@@ -717,6 +717,7 @@ export default function DashboardPage() {
               liveGiftSignal={liveGiftSignal}
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
+              onNotify={notify}
               onCountChange={(c) => setTabCounts((p) => ({ ...p, gifts: c }))}
             />
           )}
