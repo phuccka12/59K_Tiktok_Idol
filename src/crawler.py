@@ -133,17 +133,28 @@ class TikTokLiveLevelCrawler:
         self.storage = ProfileStorage(config.output_dir / config.db_name)
         self._saved_user_ids: set[str] = self.storage.get_all_user_ids()
         self._last_supporter_scores: dict[tuple[str, str], tuple[int, int]] = {}
+        self._seen_gift_order_ids: deque[str] = deque(maxlen=1000)
+        self._seen_gift_order_set: set[str] = set()
         self._stop_event = asyncio.Event()
         self._clients: list[TikTokLiveClient] = []
         self._watcher_tasks: set[asyncio.Task] = set()
         self._known_idols: set[str] = {u.lower() for u in config.idols}
         self._active_idols: set[str] = set()
-        self._idol_pool: deque[str] = deque(config.idols)
+        self._idol_scores: dict[str, int] = self.storage.get_idol_performance_scores()
+        prioritized_idols = sorted(
+            config.idols,
+            key=lambda u: self._idol_scores.get(u.lower(), 0),
+            reverse=True,
+        )
+        self._idol_pool: deque[str] = deque(prioritized_idols)
         self._idol_cooldown_until: dict[str, float] = {}
+        self._idol_offline_strikes: dict[str, int] = {}
         self._room_id_hints: dict[str, int] = {}
         self._connect_lock = asyncio.Lock()
         self._enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue()
         self._queued_verify_ids: set[str] = set()
+        self._gifter_enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue()
+        self._queued_gifter_enrich_ids: set[str] = set()
         self._dirty_for_export = False
         self._discovered_idols_path = config.output_dir / "discovered_idols.txt"
 
@@ -273,6 +284,17 @@ class TikTokLiveLevelCrawler:
         if getattr(event, "streaking", False):
             return
 
+        # Chống ghi trùng gói tin WebSocket phát lại bằng order_id / log_id của TikTok
+        order_id = str(getattr(event, "order_id", "") or "").strip()
+        if order_id:
+            if order_id in self._seen_gift_order_set:
+                return
+            if len(self._seen_gift_order_ids) >= self._seen_gift_order_ids.maxlen:
+                oldest = self._seen_gift_order_ids.popleft()
+                self._seen_gift_order_set.discard(oldest)
+            self._seen_gift_order_ids.append(order_id)
+            self._seen_gift_order_set.add(order_id)
+
         gift = getattr(event, "gift", None)
         if gift is None or profile is None:
             return
@@ -308,6 +330,18 @@ class TikTokLiveLevelCrawler:
         )
         self.stats.total_gift_drops += 1
         self.stats.total_gift_coins += total_coins
+        idol_key = idol_username.lower()
+        self._idol_scores[idol_key] = self._idol_scores.get(idol_key, 0) + total_coins
+
+        # Tự động làm giàu profile (Bio, Contact, Công khai/Riêng tư, Follower) cho đại gia đập >= 100 xu
+        if (
+            total_coins >= 100
+            and profile.username
+            and profile.user_id not in self._saved_user_ids
+            and profile.user_id not in self._queued_gifter_enrich_ids
+        ):
+            self._queued_gifter_enrich_ids.add(profile.user_id)
+            self._gifter_enrich_queue.put_nowait(profile)
 
         self._emit_event(
             "gift",
@@ -628,13 +662,22 @@ class TikTokLiveLevelCrawler:
                 room_id = hint_room_id or await self._check_idol_live_and_room_id(picked)
 
                 if room_id:
+                    self._idol_offline_strikes.pop(key, None)
                     self._spawn_idol_watcher(picked, room_id=room_id)
                     # Giãn nhẹ để tôn trọng giới hạn kết nối/phút nếu chưa có SIGN_API_KEY
                     pace = 2.0 if self.config.sign_api_key else 12.5
                     await asyncio.wait_for(self._stop_event.wait(), timeout=pace)
                 else:
-                    # Đang offline -> đưa xuống cuối bể với cooldown để lát sau kiểm tra lại
-                    self._idol_cooldown_until[key] = time.monotonic() + max(180, self.config.idol_cooldown_minutes * 60)
+                    # Đang offline -> lùi thời gian kiểm tra thích ứng (10p -> 25p -> 60p) để dồn slot cho phòng đang live
+                    strikes = self._idol_offline_strikes.get(key, 0) + 1
+                    self._idol_offline_strikes[key] = strikes
+                    if strikes == 1:
+                        cd_sec = max(300, self.config.idol_cooldown_minutes * 60)
+                    elif strikes == 2:
+                        cd_sec = 1500
+                    else:
+                        cd_sec = 3600
+                    self._idol_cooldown_until[key] = time.monotonic() + cd_sec
                     self._idol_pool.append(picked)
             except asyncio.TimeoutError:
                 continue
@@ -773,9 +816,10 @@ class TikTokLiveLevelCrawler:
             self._active_idols.discard(idol_key)
             # Khi rời phòng ở chế độ xoay vòng 24/7: đưa lại vào cuối bể sau cooldown để lát sau quay lại kiểm tra
             if self.config.continuous_rotate and not self._stop_event.is_set():
-                self._idol_cooldown_until[idol_key] = time.monotonic() + max(
-                    120, self.config.idol_cooldown_minutes * 60
-                )
+                # Phòng từng nổ nhiều xu (>= 1000 điểm) được ưu tiên quay lại sớm hơn (5 phút)
+                idol_score = self._idol_scores.get(idol_key, 0)
+                cd_sec = 300 if idol_score >= 1000 else max(120, self.config.idol_cooldown_minutes * 60)
+                self._idol_cooldown_until[idol_key] = time.monotonic() + cd_sec
                 self._idol_pool.append(idol_username)
 
     async def _safe_disconnect(self, client: TikTokLiveClient) -> None:
@@ -838,6 +882,26 @@ class TikTokLiveLevelCrawler:
                             self._emit_event("match", merged.to_dict())
                 finally:
                     self._enrich_queue.task_done()
+
+    async def _gifter_enrich_worker(self) -> None:
+        """Tự động quét Bio/Contact/Công khai/Follower cho các đại gia đập quà (>= 100 xu) vào bảng gifter_profiles."""
+        async with PublicProfileEnricher(
+            concurrency=2,
+            delay_seconds=min(self.config.enrich_delay, 1.2),
+        ) as enricher:
+            while not self._stop_event.is_set() or not self._gifter_enrich_queue.empty():
+                try:
+                    profile = await asyncio.wait_for(self._gifter_enrich_queue.get(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    updated = await enricher.enrich(profile)
+                    if updated:
+                        self.storage.upsert_gifter_profile(profile, updated_at=utc_now_iso())
+                except Exception:
+                    pass
+                finally:
+                    self._gifter_enrich_queue.task_done()
 
     async def _clipboard_worker(self) -> None:
         """Theo dõi Clipboard Windows mỗi 1s: hễ bạn copy link live TikTok là tự thêm vào idols.txt & kết nối ngay."""
@@ -928,6 +992,7 @@ class TikTokLiveLevelCrawler:
 
         if self.config.enrich_profile or self.config.verified_public_only:
             bg_tasks.append(asyncio.create_task(self._enrich_worker()))
+            bg_tasks.append(asyncio.create_task(self._gifter_enrich_worker()))
         if self.config.watch_clipboard:
             bg_tasks.append(asyncio.create_task(self._clipboard_worker()))
 

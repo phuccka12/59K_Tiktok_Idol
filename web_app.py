@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import secrets
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -13,15 +14,18 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel
 
+from src.auth import AuthError, AuthStorage
 from src.crawler import CrawlConfig, TikTokLiveLevelCrawler
 from src.discoverer import DiscoveredLiveRoom, save_discovered_to_idols_file
+from src.enricher import PublicProfileEnricher
 from src.extractor import normalize_tiktok_username
-from src.models import EXPORT_COLUMNS
+from src.models import EXPORT_COLUMNS, UserProfile, utc_now_iso
 from src.storage import ProfileStorage
 
 load_dotenv()
@@ -31,9 +35,27 @@ OUTPUT_DIR = BASE_DIR / "output"
 IDOLS_FILE = BASE_DIR / "idols.txt"
 ENV_FILE = BASE_DIR / ".env"
 HTML_FILE = BASE_DIR / "web" / "index.html"
+LOGIN_HTML_FILE = BASE_DIR / "web" / "login.html"
 DEFAULT_DB = OUTPUT_DIR / "tiktok_users_lv21_27_foreign_strict.db"
+AUTH_DB = OUTPUT_DIR / "auth.db"
+SESSION_COOKIE = "tt_session"
 
 app = FastAPI(title="TikTok Live Crawler Manager")
+
+_cors_origins_env = os.getenv("FRONTEND_ORIGINS", "").strip()
+_cors_origins = [
+    o.strip()
+    for o in (_cors_origins_env.split(",") if _cors_origins_env else [])
+    if o.strip()
+] or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class CrawlStartRequest(BaseModel):
@@ -59,6 +81,53 @@ class UpdateCrmRequest(BaseModel):
     note: Optional[str] = None
 
 
+class OptimizeIdolsRequest(BaseModel):
+    links: str = ""
+    drop_zero: bool = False
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    display_name: str = ""
+    password: str
+    note: str = ""
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str
+    display_name: str = ""
+    password: str
+    role: str = "viewer"
+    status: str = "active"
+    note: str = ""
+    expires_at: str = ""
+    max_sessions: int = 1
+
+
+class AdminUpdateUserRequest(BaseModel):
+    display_name: Optional[str] = None
+    role: Optional[str] = None
+    status: Optional[str] = None
+    note: Optional[str] = None
+    expires_at: Optional[str] = None
+    max_sessions: Optional[int] = None
+    new_password: Optional[str] = None
+
+
+class AdminSettingsRequest(BaseModel):
+    allow_self_register: bool
+
+
 class CrawlerManager:
     def __init__(self) -> None:
         self.crawler: Optional[TikTokLiveLevelCrawler] = None
@@ -68,6 +137,16 @@ class CrawlerManager:
         self.current_db_path: Path = DEFAULT_DB
         self.started_at: Optional[str] = None
         self.last_error: str = ""
+        self.enrich_task: Optional[asyncio.Task] = None
+        self.enrich_status: dict = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "updated": 0,
+            "found_public": 0,
+            "found_contacts": 0,
+            "last_error": "",
+        }
 
     @property
     def is_running(self) -> bool:
@@ -204,6 +283,82 @@ class CrawlerManager:
                     added_live.append(res)
         return added_live or idols
 
+    def start_gifter_enrichment(self, min_coins: int = 100, limit: int = 80) -> dict:
+        if self.enrich_task is not None and not self.enrich_task.done():
+            return dict(self.enrich_status)
+
+        db_path = self.get_db_path()
+        st = ProfileStorage(db_path)
+        try:
+            candidates = st.fetch_unenriched_top_gifters(min_coins=min_coins, limit=limit)
+        finally:
+            st.close()
+
+        if not candidates:
+            self.enrich_status = {
+                "running": False,
+                "done": 0,
+                "total": 0,
+                "updated": 0,
+                "found_public": 0,
+                "found_contacts": 0,
+                "last_error": "",
+            }
+            return dict(self.enrich_status)
+
+        self.enrich_status = {
+            "running": True,
+            "done": 0,
+            "total": len(candidates),
+            "updated": 0,
+            "found_public": 0,
+            "found_contacts": 0,
+            "last_error": "",
+        }
+        self.push_log(
+            f"[{datetime.now().strftime('%H:%M:%S')}] [QUÉT BIO ĐẠI GIA] Bắt đầu làm giàu hồ sơ cho "
+            f"{len(candidates)} đại gia (≥ {min_coins:,} xu)..."
+        )
+
+        async def _run_batch() -> None:
+            st_bg = ProfileStorage(db_path)
+            try:
+                async with PublicProfileEnricher(concurrency=2, delay_seconds=0.8) as enricher:
+                    for item in candidates:
+                        profile = UserProfile(
+                            user_id=str(item["user_id"]),
+                            username=str(item.get("username") or ""),
+                            nickname=str(item.get("nickname") or ""),
+                            profile_url=str(item.get("profile_url") or f"https://www.tiktok.com/@{item.get('username') or ''}"),
+                            avatar_url=str(item.get("avatar_url") or ""),
+                            gifter_level=item.get("gifter_level"),
+                            idol_username="",
+                        )
+                        try:
+                            ok = await enricher.enrich(profile)
+                            if ok:
+                                st_bg.upsert_gifter_profile(profile, updated_at=utc_now_iso())
+                                self.enrich_status["updated"] += 1
+                                if profile.privacy_status == "public_confirmed":
+                                    self.enrich_status["found_public"] += 1
+                                if profile.contact_in_bio:
+                                    self.enrich_status["found_contacts"] += 1
+                        except Exception as exc:
+                            self.enrich_status["last_error"] = f"{type(exc).__name__}: {exc}"
+                        finally:
+                            self.enrich_status["done"] += 1
+            finally:
+                st_bg.close()
+                self.enrich_status["running"] = False
+                self.push_log(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] [QUÉT BIO ĐẠI GIA] Hoàn tất "
+                    f"{self.enrich_status['updated']}/{self.enrich_status['total']} hồ sơ "
+                    f"(Công khai: {self.enrich_status['found_public']}, Có Bio liên hệ: {self.enrich_status['found_contacts']})."
+                )
+
+        self.enrich_task = asyncio.create_task(_run_batch())
+        return dict(self.enrich_status)
+
 
 manager = CrawlerManager()
 
@@ -230,19 +385,115 @@ def _parse_links_blob(blob: str) -> list[str]:
     return idols
 
 
-def _save_sign_api_key_to_env(key: str) -> None:
+def _save_env_var(var_name: str, value: str) -> None:
     lines: list[str] = []
     replaced = False
     if ENV_FILE.exists():
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("SIGN_API_KEY="):
-                lines.append(f"SIGN_API_KEY={key}")
+            if line.strip().startswith(f"{var_name}="):
+                lines.append(f"{var_name}={value}")
                 replaced = True
             else:
                 lines.append(line)
     if not replaced:
-        lines.append(f"SIGN_API_KEY={key}")
+        lines.append(f"{var_name}={value}")
     ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _save_sign_api_key_to_env(key: str) -> None:
+    _save_env_var("SIGN_API_KEY", key)
+
+
+def _open_auth_storage() -> AuthStorage:
+    return AuthStorage(AUTH_DB)
+
+
+def _bootstrap_admin_account() -> None:
+    """Tạo tài khoản Admin mặc định nếu auth.db chưa có Admin nào."""
+    auth_st = _open_auth_storage()
+    try:
+        if auth_st.has_any_admin():
+            return
+        admin_user = os.getenv("ADMIN_USERNAME", "admin").strip() or "admin"
+        admin_pass = os.getenv("ADMIN_PASSWORD", "").strip()
+        if not admin_pass:
+            admin_pass = "Adm@" + secrets.token_urlsafe(8)
+            _save_env_var("ADMIN_USERNAME", admin_user)
+            _save_env_var("ADMIN_PASSWORD", admin_pass)
+            os.environ["ADMIN_USERNAME"] = admin_user
+            os.environ["ADMIN_PASSWORD"] = admin_pass
+        auth_st.ensure_default_admin(admin_user, admin_pass)
+    finally:
+        auth_st.close()
+
+
+_bootstrap_admin_account()
+
+
+_PUBLIC_PATHS = {
+    "/",
+    "/login",
+    "/api/auth/config",
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/logout",
+    "/api/auth/me",
+}
+
+
+def _get_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "unknown"
+_OPERATOR_PATHS = {
+    "/api/start",
+    "/api/stop",
+    "/api/add-links",
+    "/api/idols/optimize",
+    "/api/enrich-gifters",
+}
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    token = request.cookies.get(SESSION_COOKIE)
+    user = None
+    if token:
+        auth_st = _open_auth_storage()
+        try:
+            user = auth_st.get_session_user(token)
+        finally:
+            auth_st.close()
+    request.state.user = user
+
+    path = request.url.path
+    if path in _PUBLIC_PATHS or not path.startswith("/api/"):
+        return await call_next(request)
+
+    if user is None:
+        return JSONResponse({"detail": "Vui lòng đăng nhập để truy cập hệ thống."}, status_code=401)
+
+    if path.startswith("/api/admin") and user["role"] != "admin":
+        return JSONResponse({"detail": "Chỉ Admin mới có quyền quản lý tài khoản."}, status_code=403)
+
+    if path in _OPERATOR_PATHS and user["role"] not in ("admin", "operator"):
+        return JSONResponse(
+            {"detail": "Tài khoản của bạn ở quyền Xem (Viewer) nên không thể bật/tắt Crawler hoặc chỉnh danh sách phòng."},
+            status_code=403,
+        )
+
+    if request.method == "DELETE" and path.startswith("/api/users/") and user["role"] != "admin":
+        return JSONResponse({"detail": "Chỉ Admin mới có quyền xóa dữ liệu user."}, status_code=403)
+
+    return await call_next(request)
 
 
 def _read_idols_file_text() -> str:
@@ -270,10 +521,258 @@ def _open_storage() -> ProfileStorage:
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
+async def index(request: Request) -> HTMLResponse:
+    if request.state.user is None:
+        if not LOGIN_HTML_FILE.exists():
+            raise HTTPException(status_code=500, detail="Không tìm thấy file web/login.html")
+        return HTMLResponse(LOGIN_HTML_FILE.read_text(encoding="utf-8"))
     if not HTML_FILE.exists():
         raise HTTPException(status_code=500, detail="Không tìm thấy file web/index.html")
     return HTMLResponse(HTML_FILE.read_text(encoding="utf-8"))
+
+
+@app.get("/login")
+async def login_page(request: Request):
+    if request.state.user is not None:
+        return RedirectResponse(url="/", status_code=302)
+    if not LOGIN_HTML_FILE.exists():
+        raise HTTPException(status_code=500, detail="Không tìm thấy file web/login.html")
+    return HTMLResponse(LOGIN_HTML_FILE.read_text(encoding="utf-8"))
+
+
+@app.get("/api/auth/config")
+async def api_auth_config() -> dict:
+    auth_st = _open_auth_storage()
+    try:
+        allow_reg = auth_st.is_self_register_allowed()
+    finally:
+        auth_st.close()
+    return {"allow_self_register": allow_reg}
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request) -> dict:
+    user = request.state.user
+    if not user:
+        return {"authenticated": False, "user": None}
+    pending = 0
+    if user["role"] == "admin":
+        auth_st = _open_auth_storage()
+        try:
+            pending = auth_st.count_pending()
+        finally:
+            auth_st.close()
+    return {"authenticated": True, "user": user, "pending_accounts": pending}
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(req: LoginRequest, request: Request) -> JSONResponse:
+    auth_st = _open_auth_storage()
+    try:
+        token, user = auth_st.authenticate(
+            req.username,
+            req.password,
+            ip_address=_get_client_ip(request),
+            user_agent=request.headers.get("user-agent", ""),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+
+    resp = JSONResponse({"ok": True, "user": user})
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    resp.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=7 * 24 * 3600,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/register")
+async def api_auth_register(req: RegisterRequest, request: Request) -> dict:
+    auth_st = _open_auth_storage()
+    try:
+        account = auth_st.register_user(
+            username=req.username,
+            display_name=req.display_name,
+            password=req.password,
+            note=req.note,
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {
+        "ok": True,
+        "account": account,
+        "message": "Đã gửi yêu cầu đăng ký! Vui lòng chờ Admin phê duyệt để đăng nhập.",
+    }
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request) -> JSONResponse:
+    token = request.cookies.get(SESSION_COOKIE)
+    actor = request.state.user["username"] if request.state.user else ""
+    if token:
+        auth_st = _open_auth_storage()
+        try:
+            auth_st.logout(token, actor=actor, ip_address=_get_client_ip(request))
+        finally:
+            auth_st.close()
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.post("/api/auth/change-password")
+async def api_change_password(req: ChangePasswordRequest, request: Request) -> dict:
+    user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        auth_st.change_own_password(
+            user["id"],
+            req.old_password,
+            req.new_password,
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {"ok": True, "message": "Đã đổi mật khẩu thành công!"}
+
+
+@app.get("/api/admin/users")
+async def api_admin_list_users() -> dict:
+    auth_st = _open_auth_storage()
+    try:
+        accounts = auth_st.list_accounts()
+        pending = auth_st.count_pending()
+        allow_reg = auth_st.is_self_register_allowed()
+    finally:
+        auth_st.close()
+    return {
+        "total": len(accounts),
+        "pending": pending,
+        "allow_self_register": allow_reg,
+        "accounts": accounts,
+    }
+
+
+@app.post("/api/admin/users")
+async def api_admin_create_user(req: AdminCreateUserRequest, request: Request) -> dict:
+    admin_user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        acc = auth_st.admin_create_user(
+            username=req.username,
+            display_name=req.display_name,
+            password=req.password,
+            role=req.role,
+            status=req.status,
+            note=req.note,
+            expires_at=req.expires_at,
+            max_sessions=req.max_sessions,
+            actor=admin_user["username"],
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {"ok": True, "account": acc}
+
+
+@app.patch("/api/admin/users/{account_id}")
+async def api_admin_update_user(account_id: int, req: AdminUpdateUserRequest, request: Request) -> dict:
+    admin_user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        acc = auth_st.admin_update_user(
+            account_id=account_id,
+            acting_admin_id=admin_user["id"],
+            acting_admin_username=admin_user["username"],
+            role=req.role,
+            status=req.status,
+            display_name=req.display_name,
+            note=req.note,
+            expires_at=req.expires_at,
+            max_sessions=req.max_sessions,
+            new_password=req.new_password,
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {"ok": True, "account": acc}
+
+
+@app.post("/api/admin/users/{account_id}/revoke-sessions")
+async def api_admin_revoke_sessions(account_id: int, request: Request) -> dict:
+    admin_user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        kicked = auth_st.revoke_user_sessions(
+            account_id=account_id,
+            actor=admin_user["username"],
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {"ok": True, "kicked_sessions": kicked}
+
+
+@app.delete("/api/admin/users/{account_id}")
+async def api_admin_delete_user(account_id: int, request: Request) -> dict:
+    admin_user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        auth_st.admin_delete_user(
+            account_id=account_id,
+            acting_admin_id=admin_user["id"],
+            acting_admin_username=admin_user["username"],
+            ip_address=_get_client_ip(request),
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    finally:
+        auth_st.close()
+    return {"ok": True}
+
+
+@app.patch("/api/admin/settings")
+async def api_admin_update_settings(req: AdminSettingsRequest, request: Request) -> dict:
+    admin_user = request.state.user
+    auth_st = _open_auth_storage()
+    try:
+        allowed = auth_st.set_self_register_allowed(
+            req.allow_self_register,
+            actor=admin_user["username"],
+            ip_address=_get_client_ip(request),
+        )
+    finally:
+        auth_st.close()
+    return {"ok": True, "allow_self_register": allowed}
+
+
+@app.get("/api/admin/auth-logs")
+async def api_admin_auth_logs(limit: int = Query(default=100, ge=1, le=300)) -> dict:
+    auth_st = _open_auth_storage()
+    try:
+        logs = auth_st.fetch_auth_logs(limit=limit)
+    finally:
+        auth_st.close()
+    return {"total": len(logs), "logs": logs}
 
 
 @app.get("/api/stream")
@@ -307,7 +806,7 @@ async def stream_events(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/state")
-async def get_state() -> dict:
+async def get_state(request: Request) -> dict:
     today_prefix = datetime.now().strftime("%Y-%m-%d")
     st = _open_storage()
     try:
@@ -325,6 +824,15 @@ async def get_state() -> dict:
         gift_summary = st.get_gift_summary()
     finally:
         st.close()
+
+    current_user = request.state.user
+    pending_accounts = 0
+    if current_user and current_user.get("role") == "admin":
+        auth_st = _open_auth_storage()
+        try:
+            pending_accounts = auth_st.count_pending()
+        finally:
+            auth_st.close()
 
     db_total = int(counts["db_total"] or 0)
     contacted_count = int(counts["contacted_count"] or 0)
@@ -358,11 +866,16 @@ async def get_state() -> dict:
         "has_sign_key": bool(os.getenv("SIGN_API_KEY", "").strip()),
         "db_file": str(manager.get_db_path().name),
         "last_error": manager.last_error,
+        "current_user": current_user,
+        "pending_accounts": pending_accounts,
     }
 
 
 @app.post("/api/start")
-async def start_crawl(req: CrawlStartRequest) -> dict:
+async def start_crawl(req: CrawlStartRequest, request: Request) -> dict:
+    # Chỉ Admin mới được thay đổi SIGN_API_KEY lưu trong .env
+    if request.state.user and request.state.user.get("role") != "admin":
+        req.sign_api_key = ""
     idols = await manager.start(req)
     return {"ok": True, "idols": idols, "count": len(idols)}
 
@@ -379,6 +892,39 @@ async def stop_crawl() -> dict:
     return {"ok": True}
 
 
+_COUNTRY_GROUPS: dict[str, set[str]] = {
+    "WESTERN": {"US", "EU", "EU/US", "US/EU", "GB", "UK", "FR", "DE", "CA", "AU", "IT", "NO", "NL", "ES", "SE", "PL", "LT", "CH", "BE", "AT", "IE", "NZ", "EN/GLOBAL"},
+    "EAST_ASIA": {"JP", "KR", "CN", "TW", "CN/TW", "HK"},
+    "SEA": {"TH", "ID", "MY", "PH", "SG", "KH", "LA", "MM"},
+    "MIDDLE_EAST": {"ME/AR", "SA", "AE", "QA", "KW", "OM", "EG", "TR", "MA", "YE", "IL", "IQ", "JO", "LB", "BH"},
+    "LATAM": {"ES/LATAM", "BR", "BR/PT", "MX", "CL", "CO", "AR", "PE", "HN", "SV", "GT", "PR", "VE", "EC", "DO"},
+    "RU_CIS": {"RU/UA", "RU", "UA", "KZ", "BY", "UZ"},
+}
+
+
+def _matches_country_filter(detected: str, country_filter: str) -> bool:
+    cf = (country_filter or "").strip().upper()
+    if not cf or cf == "ALL":
+        return True
+    val = (detected or "").strip().upper()
+    if not val:
+        return False
+    if cf in _COUNTRY_GROUPS:
+        group = _COUNTRY_GROUPS[cf]
+        if val in group:
+            return True
+        return any(part in group for part in val.split("/"))
+    if val == cf:
+        return True
+    return cf in val.split("/")
+
+
+def _filter_by_country(rows: list[dict], country: str) -> list[dict]:
+    if not country or country.strip().lower() == "all":
+        return rows
+    return [r for r in rows if _matches_country_filter(str(r.get("detected_country") or ""), country)]
+
+
 def _query_filtered_users(
     search: str = "",
     contacted: str = "all",
@@ -386,6 +932,7 @@ def _query_filtered_users(
     only_today: bool = False,
     min_level: Optional[int] = None,
     max_level: Optional[int] = None,
+    country: str = "",
 ) -> list[dict]:
     contacted_bool: Optional[bool] = None
     if contacted == "yes":
@@ -396,7 +943,7 @@ def _query_filtered_users(
     date_prefix = datetime.now().strftime("%Y-%m-%d") if only_today else None
     st = _open_storage()
     try:
-        return st.fetch_users(
+        rows = st.fetch_users(
             min_level=min_level,
             max_level=max_level,
             contacted=contacted_bool,
@@ -406,6 +953,25 @@ def _query_filtered_users(
         )
     finally:
         st.close()
+    return _filter_by_country(rows, country)
+
+
+@app.get("/api/countries")
+async def list_detected_countries() -> dict:
+    st = _open_storage()
+    counts: dict[str, int] = {}
+    try:
+        for table in ("users", "gifts", "gifter_profiles"):
+            for r in st._conn.execute(
+                f"SELECT detected_country, COUNT(*) AS c FROM {table} WHERE COALESCE(detected_country, '') != '' GROUP BY detected_country"
+            ).fetchall():
+                code = str(r["detected_country"]).strip()
+                if code:
+                    counts[code] = counts.get(code, 0) + int(r["c"])
+    finally:
+        st.close()
+    items = [{"code": k, "count": v} for k, v in sorted(counts.items(), key=lambda x: -x[1])]
+    return {"countries": items}
 
 
 @app.get("/api/users")
@@ -416,6 +982,7 @@ async def list_users(
     only_today: bool = Query(default=False),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    country: str = Query(default=""),
 ) -> dict:
     rows = _query_filtered_users(
         search=search,
@@ -424,6 +991,7 @@ async def list_users(
         only_today=only_today,
         min_level=min_level,
         max_level=max_level,
+        country=country,
     )
     return {"total": len(rows), "users": rows}
 
@@ -459,11 +1027,12 @@ async def get_top_gifters(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     period: str = Query(default="all"),
+    country: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
     try:
         rows = st.fetch_top_gifters(
-            limit=limit,
+            limit=max(limit, 300) if country else limit,
             idol_username=idol or None,
             min_coins=min_coins,
             region_mode=region_mode,
@@ -473,6 +1042,7 @@ async def get_top_gifters(
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "gifters": rows}
 
 
@@ -484,11 +1054,12 @@ async def get_recent_gifts(
     region_mode: str = Query(default="all"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    country: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
     try:
         rows = st.fetch_recent_gifts(
-            limit=limit,
+            limit=max(limit, 300) if country else limit,
             idol_username=idol or None,
             min_coins=min_coins,
             region_mode=region_mode,
@@ -497,6 +1068,7 @@ async def get_recent_gifts(
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "gifts": rows}
 
 
@@ -508,6 +1080,7 @@ async def export_top_gifters_csv(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     period: str = Query(default="all"),
+    country: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
     try:
@@ -522,6 +1095,7 @@ async def export_top_gifters_csv(
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)
     cols = [
         "user_id", "username", "nickname", "gifter_level", "total_coins", "est_usd",
         "total_gifts", "active_days", "drop_events", "biggest_gift", "gifts_summary",
@@ -546,6 +1120,7 @@ async def export_recent_gifts_csv(
     region_mode: str = Query(default="all"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    country: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
     try:
@@ -559,6 +1134,7 @@ async def export_recent_gifts_csv(
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)
     cols = [
         "sent_at", "idol_username", "user_id", "username", "nickname", "gifter_level",
         "gift_name", "repeat_count", "unit_coins", "total_coins", "est_usd",
@@ -687,6 +1263,7 @@ async def get_potential_leads(
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
+    country: str = Query(default=""),
     limit: int = Query(default=200),
 ) -> dict:
     st = _open_storage()
@@ -703,10 +1280,11 @@ async def get_potential_leads(
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
-            limit=limit,
+            limit=max(limit, 500) if country else limit,
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "leads": rows}
 
 
@@ -723,6 +1301,7 @@ async def export_leads_csv(
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
+    country: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
     try:
@@ -742,6 +1321,7 @@ async def export_leads_csv(
         )
     finally:
         st.close()
+    rows = _filter_by_country(rows, country)
     cols = [
         "lead_score", "tier_label", "lead_reasons", "user_id", "username", "nickname",
         "gifter_level", "effective_coins", "est_usd", "period_gifts", "idol_count", "active_days",
@@ -770,6 +1350,7 @@ async def export_download(
     only_today: bool = Query(default=False),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    country: str = Query(default=""),
 ) -> Response:
     rows = _query_filtered_users(
         search=search,
@@ -778,6 +1359,7 @@ async def export_download(
         only_today=only_today,
         min_level=min_level,
         max_level=max_level,
+        country=country,
     )
     ts = datetime.now().strftime("%Y-%m-%d_%Hh%M")
     fmt_low = fmt.lower()
@@ -840,6 +1422,74 @@ async def export_download(
         )
 
     raise HTTPException(status_code=400, detail="Định dạng không hỗ trợ (chỉ nhận csv, xlsx, json).")
+
+
+@app.post("/api/idols/optimize")
+async def api_optimize_idols(req: OptimizeIdolsRequest) -> dict:
+    raw_blob = req.links.strip() or _read_idols_file_text()
+    idols = _parse_links_blob(raw_blob)
+    if not idols:
+        raise HTTPException(status_code=400, detail="Chưa có link idol nào để sắp xếp.")
+
+    st = ProfileStorage(manager.get_db_path())
+    try:
+        scores = st.get_idol_performance_scores()
+    finally:
+        st.close()
+
+    ranked = sorted(idols, key=lambda u: scores.get(u.lower(), 0), reverse=True)
+    if req.drop_zero:
+        non_zero = [u for u in ranked if scores.get(u.lower(), 0) > 0]
+        if non_zero:
+            ranked = non_zero
+
+    save_discovered_to_idols_file(
+        [DiscoveredLiveRoom(username=u) for u in ranked],
+        idols_file=IDOLS_FILE,
+        replace=True,
+    )
+
+    # Nếu crawler đang chạy ở chế độ xoay vòng -> cập nhật thứ tự ưu tiên nóng trong bể ngay!
+    if manager.is_running and manager.crawler is not None:
+        manager.crawler._idol_scores.update(scores)
+        current_pool = list(manager.crawler._idol_pool)
+        current_pool.sort(key=lambda u: scores.get(u.lower(), 0), reverse=True)
+        manager.crawler._idol_pool.clear()
+        manager.crawler._idol_pool.extend(current_pool)
+
+    hot_count = sum(1 for u in ranked if scores.get(u.lower(), 0) > 0)
+    links_text = "\n".join(f"https://www.tiktok.com/@{u}/live" for u in ranked)
+    return {
+        "ok": True,
+        "total": len(ranked),
+        "hot_count": hot_count,
+        "links_text": links_text,
+        "top_preview": [
+            {"username": u, "score": scores.get(u.lower(), 0)}
+            for u in ranked[:10]
+        ],
+    }
+
+
+@app.post("/api/enrich-gifters")
+async def api_enrich_gifters(
+    min_coins: int = Query(default=100, ge=0),
+    limit: int = Query(default=80, ge=1, le=300),
+) -> dict:
+    status = manager.start_gifter_enrichment(min_coins=min_coins, limit=limit)
+    return {"ok": True, **status}
+
+
+@app.get("/api/enrich-gifters/status")
+async def api_enrich_gifters_status(
+    min_coins: int = Query(default=100, ge=0),
+) -> dict:
+    st = ProfileStorage(manager.get_db_path())
+    try:
+        remaining = len(st.fetch_unenriched_top_gifters(min_coins=min_coins, limit=500))
+    finally:
+        st.close()
+    return {**manager.enrich_status, "remaining": remaining}
 
 
 if __name__ == "__main__":

@@ -665,6 +665,10 @@
         <div id="ssePill" class="status-pill"><span class="dot"></span><span id="sseText">Realtime: Đang kết nối...</span></div>
         <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">Đang dừng</span></div>
         <button id="btnTogglePanel" class="btn-ghost btn-sm" onclick="toggleControlPanel()">▲ Ẩn cấu hình</button>
+        <span id="userPill" class="status-pill" style="display:none;gap:6px;padding:5px 10px"></span>
+        <button id="btnAdminPanel" class="btn-accent btn-sm" style="display:none" onclick="openAdminModal()">👥 Quản lý TK</button>
+        <button class="btn-ghost btn-sm" onclick="openChangePwModal()" title="Đổi mật khẩu tài khoản của bạn">🔑 Đổi MK</button>
+        <button class="btn-ghost btn-sm" onclick="logoutUser()" title="Đăng xuất">🚪 Thoát</button>
       </div>
     </header>
 
@@ -758,6 +762,7 @@
         <div class="actions">
           <button id="btnStart" class="btn-primary" onclick="startCrawl()">▶ Bắt đầu Crawl</button>
           <button id="btnAddHot" class="btn-accent" onclick="addHotLinks()" style="display:none">＋ Thêm link nóng</button>
+          <button id="btnOptimizeIdols" class="btn-ghost" onclick="optimizeIdols()" title="Đưa các phòng nổ nhiều xu &amp; ra nhiều user ngon lên đầu danh sách">🧠 Xếp ưu tiên Idol</button>
           <button id="btnStop" class="btn-danger" onclick="stopCrawl()" disabled>■ Dừng &amp; Lưu</button>
         </div>
       </div>
@@ -965,6 +970,7 @@
           </label>
         </div>
         <div class="toolbar-right">
+          <button id="btnEnrichGifters" class="btn-accent btn-sm" onclick="startEnrichGifters()" title="Tự động quét Bio, IG/TG/Line, Follower &amp; Công khai cho các đại gia đập ≥ 100 xu">🔍 Quét Bio Top Đại Gia</button>
           <button class="btn-primary btn-sm" onclick="downloadLeadsCsv()">⬇ Tải CSV Khách Tiềm Năng</button>
         </div>
       </div>
@@ -1073,6 +1079,106 @@
         <button class="btn-ghost btn-sm" onclick="closeProfileModal()">✕ Đóng</button>
       </div>
       <div id="modalBody">Đang tải...</div>
+    </div>
+  </div>
+
+  <!-- Modal Admin Quản Lý & Cấp Tài Khoản -->
+  <div id="adminModal" class="modal-backdrop" onclick="if(event.target===this) closeAdminModal()">
+    <div class="modal" style="max-width:960px">
+      <div class="modal-head">
+        <h2 style="margin:0;font-size:16.5px">👥 Quản lý &amp; Cấp tài khoản (Admin)</h2>
+        <button class="btn-ghost btn-sm" onclick="closeAdminModal()">✕ Đóng</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px">
+          <div style="font-weight:700;font-size:13.5px;margin-bottom:10px;color:#25f4ee">➕ Cấp tài khoản mới (kích hoạt ngay)</div>
+          <div class="form-row" style="margin-top:0">
+            <div class="field">
+              <label>Username</label>
+              <input id="admNewUser" type="text" placeholder="vd: sale_01" />
+            </div>
+            <div class="field">
+              <label>Tên hiển thị</label>
+              <input id="admNewName" type="text" placeholder="vd: Nguyễn A" />
+            </div>
+            <div class="field">
+              <label>Mật khẩu</label>
+              <div style="display:flex;gap:4px">
+                <input id="admNewPass" type="text" placeholder="Tối thiểu 6 ký tự" />
+                <button type="button" class="btn-ghost btn-sm" onclick="genRandomPass()" title="Tạo mật khẩu ngẫu nhiên">🎲</button>
+              </div>
+            </div>
+            <div class="field" style="max-width:170px">
+              <label>Phân quyền</label>
+              <select id="admNewRole">
+                <option value="viewer" selected>Viewer (Xem &amp; CRM)</option>
+                <option value="operator">Operator (Chạy Tool)</option>
+                <option value="admin">Admin (Toàn quyền)</option>
+              </select>
+            </div>
+            <div class="field" style="max-width:145px">
+              <label>Hết hạn (tùy chọn)</label>
+              <input id="admNewExp" type="date" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;align-items:flex-end">
+            <div class="field">
+              <label>Ghi chú</label>
+              <input id="admNewNote" type="text" placeholder="vd: Team Sale ca sáng / gói 30 ngày..." />
+            </div>
+            <div>
+              <button class="btn-primary btn-sm" onclick="adminCreateUser()" style="height:36px">＋ Tạo &amp; Cấp tài khoản</button>
+            </div>
+          </div>
+          <div id="admCreatedBanner" style="display:none;margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);font-size:12.5px;color:#a7f3d0"></div>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <span style="font-weight:700;font-size:13.5px">📋 Danh sách tài khoản (<span id="admAccCount">0</span>)</span>
+            <button class="btn-ghost btn-sm" onclick="loadAdminAccounts()">↻ Làm mới</button>
+          </div>
+          <div class="table-wrap" style="max-height:380px;overflow:auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tài khoản</th>
+                  <th>Trạng thái</th>
+                  <th>Quyền</th>
+                  <th>Hết hạn</th>
+                  <th>Đăng nhập cuối</th>
+                  <th>Ghi chú</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="admAccBody">
+                <tr><td colspan="7"><div class="empty-state">Đang tải danh sách tài khoản...</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Đổi Mật Khẩu -->
+  <div id="changePwModal" class="modal-backdrop" onclick="if(event.target===this) closeChangePwModal()">
+    <div class="modal" style="max-width:420px">
+      <div class="modal-head">
+        <h2 style="margin:0;font-size:16px">🔑 Đổi mật khẩu của bạn</h2>
+        <button class="btn-ghost btn-sm" onclick="closeChangePwModal()">✕ Đóng</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div class="field">
+          <label>Mật khẩu hiện tại</label>
+          <input id="cpOld" type="password" placeholder="Nhập mật khẩu cũ..." />
+        </div>
+        <div class="field">
+          <label>Mật khẩu mới (tối thiểu 6 ký tự)</label>
+          <input id="cpNew" type="password" placeholder="Nhập mật khẩu mới..." />
+        </div>
+        <button class="btn-primary" onclick="submitChangePassword()">Lưu mật khẩu mới</button>
+      </div>
     </div>
   </div>
 
@@ -1476,11 +1582,56 @@
       cntEl.textContent = String(Math.min(100, (Number(cntEl.textContent) || 0) + 1));
     }
 
+    let currentUser = null;
+    let roleLayoutApplied = false;
+
+    function applyUserRoleUI(user, pendingCount) {
+      if (!user) return;
+      currentUser = user;
+      const roleMap = { admin: "ADMIN", operator: "OPERATOR", viewer: "VIEWER" };
+      const pill = document.getElementById("userPill");
+      pill.style.display = "inline-flex";
+      pill.innerHTML = `👤 <b>@${esc(user.username)}</b> <span style="font-size:10.5px;padding:1px 6px;border-radius:999px;background:rgba(37,244,238,0.16);color:#25f4ee;font-weight:700">${roleMap[user.role] || user.role}</span>`;
+
+      const admBtn = document.getElementById("btnAdminPanel");
+      if (user.role === "admin") {
+        admBtn.style.display = "inline-flex";
+        admBtn.innerHTML = pendingCount > 0
+          ? `👥 Quản lý TK <span style="margin-left:5px;padding:1px 6px;border-radius:999px;background:#fe2c55;color:#fff;font-size:11px;font-weight:800">${pendingCount}</span>`
+          : "👥 Quản lý TK";
+      } else {
+        admBtn.style.display = "none";
+      }
+
+      if (!roleLayoutApplied) {
+        roleLayoutApplied = true;
+        if (user.role === "viewer") {
+          // Viewer chỉ xem dữ liệu & CRM -> thu gọn bảng cấu hình crawler và ẩn nút điều khiển
+          panelCollapsed = true;
+          document.getElementById("controlGrid").style.display = "none";
+          document.getElementById("btnTogglePanel").style.display = "none";
+          const enrBtn = document.getElementById("btnEnrichGifters");
+          if (enrBtn) enrBtn.style.display = "none";
+        }
+        if (user.role !== "admin") {
+          const keyEl = document.getElementById("signApiKey");
+          if (keyEl && keyEl.parentElement) keyEl.parentElement.style.display = "none";
+        }
+      }
+    }
+
     // ---- API Loaders ----
     async function loadState() {
       try {
         const res = await fetch("/api/state");
+        if (res.status === 401) {
+          window.location.href = "/login";
+          return;
+        }
         const data = await res.json();
+        if (data.current_user) {
+          applyUserRoleUI(data.current_user, Number(data.pending_accounts || 0));
+        }
 
         if (!initialLinksLoaded && data.idols_text) {
           document.getElementById("linksInput").value = data.idols_text;
@@ -2113,6 +2264,89 @@
       loadGifts();
     }
 
+    async function optimizeIdols() {
+      const btn = document.getElementById("btnOptimizeIdols");
+      btn.disabled = true;
+      try {
+        const links = document.getElementById("linksInput").value;
+        const res = await fetch("/api/idols/optimize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ links, drop_zero: false }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast("Lỗi: " + (data.detail || "Không sắp xếp được link"));
+          return;
+        }
+        document.getElementById("linksInput").value = data.links_text;
+        const top3 = (data.top_preview || []).slice(0, 3).map(x => `@${x.username}`).join(", ");
+        showToast(`Đã đưa ${data.hot_count}/${data.total} phòng nổ xu cao lên đầu (${top3 || "đã lưu idols.txt"})!`);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    let enrichPollTimer = null;
+    async function pollEnrichGiftersStatus() {
+      try {
+        const res = await fetch("/api/enrich-gifters/status?min_coins=100");
+        const st = await res.json();
+        const btn = document.getElementById("btnEnrichGifters");
+        if (!btn) return;
+        if (st.running) {
+          btn.disabled = true;
+          btn.textContent = `⏳ Đang quét Bio ${st.done}/${st.total}...`;
+        } else {
+          btn.disabled = false;
+          btn.textContent = st.remaining > 0
+            ? `🔍 Quét Bio Top Đại Gia (${st.remaining})`
+            : "🔍 Quét Bio Top Đại Gia";
+          if (enrichPollTimer) {
+            clearInterval(enrichPollTimer);
+            enrichPollTimer = null;
+            if (st.total > 0) {
+              showToast(`Quét xong ${st.updated}/${st.total} đại gia (Công khai: ${st.found_public}, Có Bio liên hệ: ${st.found_contacts})!`);
+              loadLeads();
+              loadGifts();
+            }
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function startEnrichGifters() {
+      const btn = document.getElementById("btnEnrichGifters");
+      btn.disabled = true;
+      btn.textContent = "⏳ Đang khởi chạy...";
+      try {
+        const res = await fetch("/api/enrich-gifters?min_coins=100&limit=80", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast("Lỗi: " + (data.detail || "Không quét được Bio"));
+          btn.disabled = false;
+          btn.textContent = "🔍 Quét Bio Top Đại Gia";
+          return;
+        }
+        if (!data.total) {
+          showToast("Tất cả đại gia (≥ 100 xu) đã có sẵn Bio & trạng thái công khai rồi!");
+          btn.disabled = false;
+          btn.textContent = "🔍 Quét Bio Top Đại Gia";
+          return;
+        }
+        showToast(`Đang quét Bio & Công khai cho ${data.total} đại gia (≥ 100 xu)...`);
+        if (enrichPollTimer) clearInterval(enrichPollTimer);
+        enrichPollTimer = setInterval(pollEnrichGiftersStatus, 2500);
+        pollEnrichGiftersStatus();
+      } catch (err) {
+        showToast("Lỗi kết nối: " + err);
+        btn.disabled = false;
+        btn.textContent = "🔍 Quét Bio Top Đại Gia";
+      }
+    }
+
     async function updateCrm(userId, contacted, note) {
       const body = {};
       if (contacted !== null) body.contacted = contacted;
@@ -2149,6 +2383,180 @@
       window.location.href = "/api/export/supporters-csv" + (qs ? "?" + qs : "");
     }
 
+    async function logoutUser() {
+      await fetch("/api/auth/logout", { method: "POST" });
+      window.location.href = "/login";
+    }
+
+    function openChangePwModal() {
+      document.getElementById("cpOld").value = "";
+      document.getElementById("cpNew").value = "";
+      document.getElementById("changePwModal").classList.add("open");
+    }
+    function closeChangePwModal() {
+      document.getElementById("changePwModal").classList.remove("open");
+    }
+    async function submitChangePassword() {
+      const old_password = document.getElementById("cpOld").value;
+      const new_password = document.getElementById("cpNew").value;
+      const res = await fetch("/api/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_password, new_password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("Lỗi: " + (data.detail || "Không đổi được mật khẩu"));
+        return;
+      }
+      showToast("✅ Đã đổi mật khẩu thành công!");
+      closeChangePwModal();
+    }
+
+    // ---- Admin Account Management ----
+    function openAdminModal() {
+      document.getElementById("admCreatedBanner").style.display = "none";
+      document.getElementById("adminModal").classList.add("open");
+      loadAdminAccounts();
+    }
+    function closeAdminModal() {
+      document.getElementById("adminModal").classList.remove("open");
+    }
+    function genRandomPass() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@#";
+      let out = "TT";
+      for (let i = 0; i < 8; i++) out += chars[Math.floor(Math.random() * chars.length)];
+      document.getElementById("admNewPass").value = out;
+    }
+
+    async function loadAdminAccounts() {
+      const body = document.getElementById("admAccBody");
+      try {
+        const res = await fetch("/api/admin/users");
+        const data = await res.json();
+        if (!res.ok) {
+          body.innerHTML = `<tr><td colspan="7"><div class="empty-state">${esc(data.detail || "Không có quyền")}</div></td></tr>`;
+          return;
+        }
+        document.getElementById("admAccCount").textContent = data.total;
+        if (!data.accounts.length) {
+          body.innerHTML = `<tr><td colspan="7"><div class="empty-state">Chưa có tài khoản nào.</div></td></tr>`;
+          return;
+        }
+        body.innerHTML = data.accounts.map(a => {
+          const stBadge = a.status === "pending"
+            ? `<span style="padding:3px 8px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fcd34d;font-size:11.5px;font-weight:700">⏳ Chờ duyệt</span>`
+            : a.status === "active"
+              ? (a.is_expired
+                ? `<span style="padding:3px 8px;border-radius:999px;background:rgba(244,63,94,0.2);color:#fda4af;font-size:11.5px;font-weight:700">⌛ Hết hạn</span>`
+                : `<span style="padding:3px 8px;border-radius:999px;background:rgba(16,185,129,0.2);color:#6ee7b7;font-size:11.5px;font-weight:700">✅ Hoạt động</span>`)
+              : `<span style="padding:3px 8px;border-radius:999px;background:rgba(244,63,94,0.2);color:#fda4af;font-size:11.5px;font-weight:700">🔒 Đã khóa</span>`;
+
+          const lastLogin = a.last_login_at ? a.last_login_at.replace("T", " ").slice(0, 16) : "Chưa vào";
+          const approveBtn = a.status === "pending"
+            ? `<button class="btn-primary btn-sm" onclick="adminPatchUser(${a.id}, {status:'active'})">✅ Duyệt</button>`
+            : a.status === "active"
+              ? `<button class="btn-ghost btn-sm" onclick="adminPatchUser(${a.id}, {status:'disabled'})" title="Khóa tài khoản">🔒 Khóa</button>`
+              : `<button class="btn-accent btn-sm" onclick="adminPatchUser(${a.id}, {status:'active'})" title="Mở lại tài khoản">🔓 Mở</button>`;
+          const isSelf = currentUser && currentUser.id === a.id;
+          return `
+            <tr>
+              <td>
+                <div style="font-weight:700">@${esc(a.username)}</div>
+                <div class="sub">${esc(a.display_name)}</div>
+              </td>
+              <td>${stBadge}</td>
+              <td>
+                <select style="width:auto;padding:4px 6px;font-size:12px" onchange="adminPatchUser(${a.id}, {role: this.value})" ${isSelf ? "disabled" : ""}>
+                  <option value="viewer" ${a.role === "viewer" ? "selected" : ""}>Viewer</option>
+                  <option value="operator" ${a.role === "operator" ? "selected" : ""}>Operator</option>
+                  <option value="admin" ${a.role === "admin" ? "selected" : ""}>Admin</option>
+                </select>
+              </td>
+              <td class="sub num">${esc(a.expires_at || "Không giới hạn")}</td>
+              <td class="sub num">${esc(lastLogin)}</td>
+              <td class="sub" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(a.note || "-")}</td>
+              <td style="white-space:nowrap;display:flex;gap:4px">
+                ${isSelf ? `<span class="sub">(Bạn)</span>` : approveBtn}
+                <button class="btn-ghost btn-sm" onclick="adminResetPassword(${a.id}, '${esc(a.username)}')" title="Đặt lại mật khẩu">🔑</button>
+                ${isSelf ? "" : `<button class="btn-ghost btn-sm" onclick="adminDeleteUser(${a.id}, '${esc(a.username)}')" title="Xóa tài khoản">🗑️</button>`}
+              </td>
+            </tr>
+          `;
+        }).join("");
+      } catch (err) {
+        body.innerHTML = `<tr><td colspan="7"><div class="empty-state">Lỗi tải danh sách: ${esc(err)}</div></td></tr>`;
+      }
+    }
+
+    async function adminCreateUser() {
+      const username = document.getElementById("admNewUser").value.trim();
+      const display_name = document.getElementById("admNewName").value.trim();
+      const password = document.getElementById("admNewPass").value;
+      const role = document.getElementById("admNewRole").value;
+      const expires_at = document.getElementById("admNewExp").value;
+      const note = document.getElementById("admNewNote").value.trim();
+
+      const res = await fetch("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, display_name, password, role, status: "active", note, expires_at }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("Lỗi: " + (data.detail || "Không tạo được tài khoản"));
+        return;
+      }
+      window.lastCreatedShareText = `Link: ${window.location.origin}\nTài khoản: ${data.account.username}\nMật khẩu: ${password}`;
+      const banner = document.getElementById("admCreatedBanner");
+      banner.style.display = "block";
+      banner.innerHTML = `✅ Đã cấp tài khoản <b>@${esc(data.account.username)}</b> (${esc(role)}) — Mật khẩu: <b>${esc(password)}</b> `
+        + `<button class="btn-ghost btn-sm" style="margin-left:8px" onclick="copyText(window.lastCreatedShareText)">📋 Copy gửi khách</button>`;
+
+      document.getElementById("admNewUser").value = "";
+      document.getElementById("admNewName").value = "";
+      document.getElementById("admNewPass").value = "";
+      document.getElementById("admNewExp").value = "";
+      document.getElementById("admNewNote").value = "";
+      loadAdminAccounts();
+      loadState();
+    }
+
+    async function adminPatchUser(id, payload) {
+      const res = await fetch(`/api/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("Lỗi: " + (data.detail || "Không cập nhật được"));
+      } else {
+        showToast("Đã cập nhật tài khoản @" + data.account.username);
+      }
+      loadAdminAccounts();
+      loadState();
+    }
+
+    async function adminResetPassword(id, username) {
+      const newPass = prompt(`Nhập mật khẩu mới cho @${username} (tối thiểu 6 ký tự):`);
+      if (!newPass) return;
+      await adminPatchUser(id, { new_password: newPass });
+    }
+
+    async function adminDeleteUser(id, username) {
+      if (!confirm(`Xóa vĩnh viễn tài khoản @${username}?`)) return;
+      const res = await fetch(`/api/admin/users/${id}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("Lỗi: " + (data.detail || "Không xóa được"));
+      } else {
+        showToast("Đã xóa tài khoản @" + username);
+      }
+      loadAdminAccounts();
+      loadState();
+    }
+
     function copyText(txt) {
       navigator.clipboard.writeText(txt);
       showToast("Đã copy " + txt);
@@ -2176,6 +2584,7 @@
     loadGifts();
     loadUsers();
     loadLeads();
+    pollEnrichGiftersStatus();
 
     setInterval(loadState, 5000);
     setInterval(() => {

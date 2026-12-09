@@ -525,18 +525,36 @@ def test_extract_contacts_from_bio_and_crm_update(tmp_path: Path) -> None:
         st.close()
 
 
-def test_web_app_routes_smoke() -> None:
+def _login_as_test_admin(tmp_path: Path, monkeypatch):
     from fastapi.testclient import TestClient
     import web_app
+    from src.auth import AuthStorage
+
+    auth_db = tmp_path / "auth_test.db"
+    monkeypatch.setattr(web_app, "AUTH_DB", auth_db)
+    ast = AuthStorage(auth_db)
+    try:
+        ast.ensure_default_admin("admin", "AdminPass123!")
+    finally:
+        ast.close()
 
     client = TestClient(web_app.app)
+    r = client.post("/api/auth/login", json={"username": "admin", "password": "AdminPass123!"})
+    assert r.status_code == 200
+    return client, web_app
+
+
+def test_web_app_routes_smoke(tmp_path: Path, monkeypatch) -> None:
+    client, _ = _login_as_test_admin(tmp_path, monkeypatch)
+
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "TikTok Live User Manager" in r_home.text
+    assert "TikTok Live" in r_home.text
 
     r_state = client.get("/api/state")
     assert r_state.status_code == 200
     assert "stats" in r_state.json()
+    assert r_state.json()["current_user"]["username"] == "admin"
 
     r_csv = client.get("/api/export/csv")
     assert r_csv.status_code == 200
@@ -674,3 +692,217 @@ def test_gift_recording_and_top_gifters_ranking(tmp_path: Path) -> None:
         assert any(l["username"] == "whale_jp" and l["lead_score"] >= 65 for l in leads)
     finally:
         st.close()
+
+
+def test_gifter_profiles_cache_and_idol_performance_scores(tmp_path: Path) -> None:
+    st = ProfileStorage(tmp_path / "gifter_cache.db")
+    try:
+        # Đại gia cấp 35 (ngoài Lv.21-27 nên KHÔNG nằm trong bảng users) đập 1500 xu vào idol_gold
+        st.record_gift(
+            user_id="901",
+            username="big_whale_us",
+            nickname="Whale 🇺🇸",
+            profile_url="https://www.tiktok.com/@big_whale_us",
+            gifter_level=35,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            idol_username="idol_gold",
+            gift_id=10,
+            gift_name="Galaxy",
+            repeat_count=1,
+            unit_coins=1500,
+            total_coins=1500,
+            sent_at="2026-12-09T09:00:00+07:00",
+        )
+        # Đại gia nhỏ (50 xu) - dưới ngưỡng min_coins=100
+        st.record_gift(
+            user_id="902",
+            username="tiny_gifter",
+            nickname="Tiny",
+            profile_url="https://www.tiktok.com/@tiny_gifter",
+            gifter_level=12,
+            nationality_status="unknown",
+            detected_country="",
+            idol_username="idol_low",
+            gift_id=2,
+            gift_name="Rose",
+            repeat_count=50,
+            unit_coins=1,
+            total_coins=50,
+            sent_at="2026-12-09T09:01:00+07:00",
+        )
+
+        # Trước khi quét Bio: 901 nằm trong danh sách chưa enrich
+        pending = st.fetch_unenriched_top_gifters(min_coins=100, limit=50)
+        assert [p["user_id"] for p in pending] == ["901"]
+
+        # Sau khi quét Bio -> lưu vào bảng gifter_profiles (KHÔNG làm bẩn bảng users Lv.21-27)
+        enriched_profile = UserProfile(
+            user_id="901",
+            username="big_whale_us",
+            nickname="Whale 🇺🇸",
+            bio="DM me on IG: @whale_vip_us",
+            contact_in_bio="IG: @whale_vip_us",
+            follower_count=4200,
+            following_count=180,
+            is_private=False,
+            privacy_status="public_confirmed",
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            avatar_url="https://example.com/whale.jpg",
+        )
+        st.upsert_gifter_profile(enriched_profile, updated_at="2026-12-09T09:05:00+07:00")
+
+        # Kiểm tra bảng users vẫn sạch (0 user) và pending giờ đã rỗng
+        assert st.fetch_users() == []
+        assert st.fetch_unenriched_top_gifters(min_coins=100, limit=50) == []
+
+        # Kiểm tra Leads tự động kế thừa Bio, Contact, Công khai từ gifter_profiles
+        leads_ready = st.fetch_potential_leads(
+            period="all",
+            region_mode="foreign_strict",
+            only_public=True,
+            has_contact=True,
+        )
+        assert len(leads_ready) == 1
+        assert leads_ready[0]["username"] == "big_whale_us"
+        assert leads_ready[0]["privacy_status"] == "public_confirmed"
+        assert "IG: @whale_vip_us" in leads_ready[0]["contact_in_bio"]
+        assert "DM me on IG" in leads_ready[0]["bio"]
+
+        # Kiểm tra Whale Profile modal cũng nhận Bio + Follower từ gifter_profiles
+        detail = st.fetch_gifter_detail("901")
+        assert detail is not None
+        assert detail["follower_count"] == 4200
+        assert detail["privacy_status"] == "public_confirmed"
+        assert "IG: @whale_vip_us" in detail["contact_in_bio"]
+
+        # Kiểm tra xếp hạng điểm hiệu suất Idol để tự ưu tiên phòng nổ xu
+        scores = st.get_idol_performance_scores()
+        assert scores["idol_gold"] >= 1500
+        assert scores["idol_low"] >= 50
+        assert scores["idol_gold"] > scores["idol_low"]
+    finally:
+        st.close()
+
+
+def test_web_app_optimize_and_enrich_status_smoke(tmp_path: Path, monkeypatch) -> None:
+    client, web_app = _login_as_test_admin(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(web_app, "IDOLS_FILE", tmp_path / "idols_test.txt")
+    r_status = client.get("/api/enrich-gifters/status?min_coins=100")
+    assert r_status.status_code == 200
+    data_st = r_status.json()
+    assert "running" in data_st and "remaining" in data_st
+
+    r_opt = client.post("/api/idols/optimize", json={"links": "@alpha\n@beta", "drop_zero": False})
+    assert r_opt.status_code == 200
+    data_opt = r_opt.json()
+    assert data_opt["ok"] is True
+    assert data_opt["total"] == 2
+    assert (tmp_path / "idols_test.txt").exists()
+
+
+def test_auth_login_register_admin_approval_and_rbac(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    import web_app
+    from src.auth import AuthStorage, clear_login_rate_limits
+
+    clear_login_rate_limits()
+    auth_db = tmp_path / "auth_rbac.db"
+    monkeypatch.setattr(web_app, "AUTH_DB", auth_db)
+    ast = AuthStorage(auth_db)
+    try:
+        ast.ensure_default_admin("admin", "SecretAdmin99!")
+    finally:
+        ast.close()
+
+    # 1. Khách chưa đăng nhập -> GET / hiện trang Login, API trả 401
+    anon = TestClient(web_app.app)
+    r_root = anon.get("/")
+    assert r_root.status_code == 200
+    assert "Đăng nhập" in r_root.text
+    assert anon.get("/api/state").status_code == 401
+    assert anon.get("/api/export/csv").status_code == 401
+    assert anon.get("/api/admin/users").status_code == 401
+
+    # 2. MẶC ĐỊNH TẮT tự đăng ký (chỉ Admin cấp tài khoản) -> /api/auth/register bị chặn 403!
+    assert anon.get("/api/auth/config").json()["allow_self_register"] is False
+    r_blocked_reg = anon.post(
+        "/api/auth/register",
+        json={"username": "sale_member", "display_name": "Sale A", "password": "UserPass123", "note": "Team 1"},
+    )
+    assert r_blocked_reg.status_code == 403
+
+    # 3. Admin đăng nhập -> bật tạm cho phép gửi yêu cầu đăng ký -> khách đăng ký vào trạng thái pending
+    admin_client = TestClient(web_app.app)
+    assert admin_client.post("/api/auth/login", json={"username": "admin", "password": "SecretAdmin99!"}).status_code == 200
+    assert admin_client.patch("/api/admin/settings", json={"allow_self_register": True}).status_code == 200
+
+    r_reg = anon.post(
+        "/api/auth/register",
+        json={"username": "sale_member", "display_name": "Sale A", "password": "UserPass123", "note": "Team 1"},
+    )
+    assert r_reg.status_code == 200
+    pending_id = r_reg.json()["account"]["id"]
+    assert r_reg.json()["account"]["status"] == "pending"
+
+    r_pending_login = anon.post("/api/auth/login", json={"username": "sale_member", "password": "UserPass123"})
+    assert r_pending_login.status_code == 403
+
+    # Admin thấy 1 tài khoản chờ duyệt -> bấm Duyệt, rồi TẮT lại tự đăng ký
+    r_list = admin_client.get("/api/admin/users")
+    assert r_list.status_code == 200
+    assert r_list.json()["pending"] == 1
+
+    r_approve = admin_client.patch(f"/api/admin/users/{pending_id}", json={"status": "active"})
+    assert r_approve.status_code == 200
+    assert r_approve.json()["account"]["status"] == "active"
+    assert admin_client.patch("/api/admin/settings", json={"allow_self_register": False}).status_code == 200
+
+    # 4. Admin cấp thẳng tài khoản Operator (giới hạn 1 máy)
+    r_create = admin_client.post(
+        "/api/admin/users",
+        json={"username": "op_user", "display_name": "Operator", "password": "OpPass123", "role": "operator", "max_sessions": 1},
+    )
+    assert r_create.status_code == 200
+    op_id = r_create.json()["account"]["id"]
+
+    # 5. Chống share nick (max_sessions=1): thiết bị 2 đăng nhập sẽ tự đá thiết bị 1
+    dev1 = TestClient(web_app.app)
+    dev2 = TestClient(web_app.app)
+    assert dev1.post("/api/auth/login", json={"username": "op_user", "password": "OpPass123"}).status_code == 200
+    assert dev1.get("/api/state").status_code == 200
+    assert dev2.post("/api/auth/login", json={"username": "op_user", "password": "OpPass123"}).status_code == 200
+    assert dev2.get("/api/state").status_code == 200
+    assert dev1.get("/api/state").status_code == 401
+
+    # Admin bấm Đá phiên (Kick) -> thiết bị 2 bị văng ra ngay lập tức
+    r_kick = admin_client.post(f"/api/admin/users/{op_id}/revoke-sessions")
+    assert r_kick.status_code == 200
+    assert dev2.get("/api/state").status_code == 401
+
+    # 6. Viewer xem được data nhưng KHÔNG vào được Admin hoặc Start Crawl (403)
+    viewer = TestClient(web_app.app)
+    assert viewer.post("/api/auth/login", json={"username": "sale_member", "password": "UserPass123"}).status_code == 200
+    assert viewer.get("/api/state").status_code == 200
+    assert viewer.get("/api/leads").status_code == 200
+    assert viewer.get("/api/admin/users").status_code == 403
+    assert viewer.post("/api/start", json={"links": "@abc"}).status_code == 403
+    assert viewer.delete("/api/users/999999").status_code == 403
+
+    # Admin khóa tài khoản Viewer -> session đang mở bị thu hồi NGAY LẬP TỨC (401)
+    assert admin_client.patch(f"/api/admin/users/{pending_id}", json={"status": "disabled"}).status_code == 200
+    assert viewer.get("/api/state").status_code == 401
+
+    # 7. Chống dò mật khẩu (Brute-force): sai 5 lần -> lần 6 bị khóa tạm 429
+    attacker = TestClient(web_app.app)
+    for _ in range(5):
+        assert attacker.post("/api/auth/login", json={"username": "op_user", "password": "wrong_password"}).status_code == 401
+    assert attacker.post("/api/auth/login", json={"username": "op_user", "password": "wrong_password"}).status_code == 429
+
+    # 8. Nhật ký bảo mật ghi nhận đầy đủ
+    logs_res = admin_client.get("/api/admin/auth-logs")
+    assert logs_res.status_code == 200
+    assert logs_res.json()["total"] >= 5
+    clear_login_rate_limits()

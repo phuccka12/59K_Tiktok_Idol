@@ -17,19 +17,29 @@ SCENE_FANS = 10
 _INT_RE = re.compile(r"\d+")
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_CONTACT_STOPWORDS = {
+    "me", "my", "is", "on", "in", "at", "to", "for", "of", "the", "and", "or",
+    "dm", "pm", "link", "bio", "page", "account", "official", "follow", "add",
+    "here", "below", "above", "only", "no", "not", "none", "id", "gram",
+}
+_SEP = r"(?:\s*[:：\-=｜|]\s*|\s+)@?"
 _CONTACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("IG", re.compile(r"(?:ig|insta|instagram)\s*[:：\-]?\s*@?([A-Za-z0-9._]{2,30})", re.IGNORECASE)),
-    ("TG", re.compile(r"(?:tg|tele|telegram|纸飞机)\s*[:：\-]?\s*@?([A-Za-z0-9_]{3,32})", re.IGNORECASE)),
+    ("IG", re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]{2,30})", re.IGNORECASE)),
+    ("IG", re.compile(rf"(?<![A-Za-z0-9_])(?:ig|insta|instagram){_SEP}([A-Za-z0-9._]{{2,30}})", re.IGNORECASE)),
     ("TG", re.compile(r"(?:https?://)?t\.me/([A-Za-z0-9_]{3,32})", re.IGNORECASE)),
-    ("Line", re.compile(r"(?:line(?:\s*id)?)\s*[:：\-]?\s*@?([A-Za-z0-9._-]{2,32})", re.IGNORECASE)),
-    ("WeChat", re.compile(r"(?:vx|wechat|wx|微信)\s*[:：\-]?\s*@?([A-Za-z0-9._-]{3,32})", re.IGNORECASE)),
-    ("WhatsApp", re.compile(r"(?:wa|whatsapp)\s*[:：\-]?\s*([+\d][\d\s\-]{6,18})", re.IGNORECASE)),
-    ("Snap", re.compile(r"(?:sc|snap|snapchat)\s*[:：\-]?\s*@?([A-Za-z0-9._-]{2,30})", re.IGNORECASE)),
+    ("TG", re.compile(rf"(?<![A-Za-z0-9_])(?:tg|tele|telegram|纸飞机){_SEP}([A-Za-z0-9_]{{3,32}})", re.IGNORECASE)),
+    ("Line", re.compile(r"(?:https?://)?line\.me/(?:ti/p|R/ti/p)/([~A-Za-z0-9._-]{2,40})", re.IGNORECASE)),
+    ("Line", re.compile(rf"(?<![A-Za-z0-9_])line(?:\s*id)?{_SEP}([A-Za-z0-9._-]{{2,32}})", re.IGNORECASE)),
+    ("WeChat", re.compile(rf"(?<![A-Za-z0-9_])(?:vx|wechat|wx|微信){_SEP}([A-Za-z0-9._-]{{3,32}})", re.IGNORECASE)),
+    ("WhatsApp", re.compile(r"(?:https?://)?wa\.me/(\+?\d{7,16})", re.IGNORECASE)),
+    ("WhatsApp", re.compile(rf"(?<![A-Za-z0-9_])(?:wa|whatsapp){_SEP}(\+?\d[\d\s\-]{{6,18}})", re.IGNORECASE)),
+    ("Snap", re.compile(rf"(?<![A-Za-z0-9_])(?:sc|snap|snapchat){_SEP}([A-Za-z0-9._-]{{3,30}})", re.IGNORECASE)),
+    ("Discord", re.compile(r"(?:https?://)?(?:discord\.gg|discord\.com/invite)/([A-Za-z0-9_-]{3,32})", re.IGNORECASE)),
 ]
 
 
 def extract_contacts_from_bio(bio: str) -> str:
-    """Tách thông tin liên hệ công khai mà user tự ghi trong Bio (IG, Telegram, Line, WeChat, Email...)."""
+    """Tách thông tin liên hệ công khai mà user tự ghi trong Bio (IG, Telegram, Line, WeChat, WhatsApp, Email...)."""
     text = (bio or "").strip()
     if not text:
         return ""
@@ -44,8 +54,8 @@ def extract_contacts_from_bio(bio: str) -> str:
 
     for label, pattern in _CONTACT_PATTERNS:
         for m in pattern.finditer(text):
-            val = m.group(1).strip().rstrip(".,;)")
-            if not val:
+            val = m.group(1).strip().rstrip(".,;)/")
+            if not val or val.lower() in _CONTACT_STOPWORDS:
                 continue
             token = f"{label}: {val}"
             if token.lower() not in seen:

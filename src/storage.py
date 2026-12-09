@@ -197,6 +197,25 @@ class ProfileStorage:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_supporters_score ON room_supporters(room_score DESC)"
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gifter_profiles (
+                user_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                nickname TEXT DEFAULT '',
+                bio TEXT DEFAULT '',
+                contact_in_bio TEXT DEFAULT '',
+                follower_count INTEGER,
+                following_count INTEGER,
+                is_private INTEGER DEFAULT 0,
+                privacy_status TEXT DEFAULT 'unverified',
+                nationality_status TEXT DEFAULT 'unknown',
+                detected_country TEXT DEFAULT '',
+                avatar_url TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -205,6 +224,96 @@ class ProfileStorage:
     def get_all_user_ids(self) -> set[str]:
         rows = self._conn.execute("SELECT user_id FROM users").fetchall()
         return {str(r["user_id"]) for r in rows}
+
+    def upsert_gifter_profile(self, profile: UserProfile, updated_at: str) -> None:
+        """Lưu cache kết quả enrich (bio, contact_in_bio, follower, công khai/riêng tư) cho mọi đại gia."""
+        contact = profile.contact_in_bio or extract_contacts_from_bio(profile.bio)
+        self._conn.execute(
+            """
+            INSERT INTO gifter_profiles (
+                user_id, username, nickname, bio, contact_in_bio,
+                follower_count, following_count, is_private, privacy_status,
+                nationality_status, detected_country, avatar_url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE gifter_profiles.username END,
+                nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE gifter_profiles.nickname END,
+                bio = CASE WHEN excluded.bio != '' THEN excluded.bio ELSE gifter_profiles.bio END,
+                contact_in_bio = CASE WHEN excluded.contact_in_bio != '' THEN excluded.contact_in_bio ELSE gifter_profiles.contact_in_bio END,
+                follower_count = COALESCE(excluded.follower_count, gifter_profiles.follower_count),
+                following_count = COALESCE(excluded.following_count, gifter_profiles.following_count),
+                is_private = excluded.is_private,
+                privacy_status = CASE
+                    WHEN excluded.privacy_status != 'unverified' THEN excluded.privacy_status
+                    ELSE gifter_profiles.privacy_status
+                END,
+                nationality_status = CASE
+                    WHEN excluded.nationality_status != 'unknown' THEN excluded.nationality_status
+                    ELSE gifter_profiles.nationality_status
+                END,
+                detected_country = CASE
+                    WHEN excluded.detected_country != '' THEN excluded.detected_country
+                    ELSE gifter_profiles.detected_country
+                END,
+                avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE gifter_profiles.avatar_url END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                profile.user_id,
+                profile.username,
+                profile.nickname,
+                profile.bio,
+                contact,
+                profile.follower_count,
+                profile.following_count,
+                int(profile.is_private),
+                profile.privacy_status,
+                profile.nationality_status,
+                profile.detected_country,
+                profile.avatar_url,
+                updated_at,
+            ),
+        )
+        self._conn.commit()
+
+    def fetch_unenriched_top_gifters(self, min_coins: int = 100, limit: int = 100) -> list[dict]:
+        """Lấy các đại gia đã đập >= min_coins nhưng chưa được quét Bio / Công khai."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                g.user_id,
+                MAX(g.username) AS username,
+                MAX(g.nickname) AS nickname,
+                MAX(g.gifter_level) AS gifter_level,
+                MAX(g.avatar_url) AS avatar_url,
+                SUM(g.total_coins) AS total_coins
+            FROM gifts g
+            LEFT JOIN users u ON u.user_id = g.user_id AND u.privacy_status != 'unverified'
+            LEFT JOIN gifter_profiles gp ON gp.user_id = g.user_id
+            WHERE u.user_id IS NULL AND gp.user_id IS NULL AND g.username != ''
+            GROUP BY g.user_id
+            HAVING SUM(g.total_coins) >= ?
+            ORDER BY total_coins DESC
+            LIMIT ?
+            """,
+            (int(min_coins), max(1, min(limit, 300))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_idol_performance_scores(self) -> dict[str, int]:
+        """Điểm hiệu suất lịch sử của từng idol (xu đập quà + số user đạt chuẩn) để xếp ưu tiên bể 24/7."""
+        scores: dict[str, int] = {}
+        for r in self._conn.execute(
+            "SELECT LOWER(idol_username) AS idol, COALESCE(SUM(total_coins), 0) AS coins, COUNT(DISTINCT user_id) AS gifters FROM gifts GROUP BY LOWER(idol_username)"
+        ).fetchall():
+            if r["idol"]:
+                scores[r["idol"]] = int(r["coins"] or 0) + int(r["gifters"] or 0) * 50
+        for r in self._conn.execute("SELECT idol_username FROM users").fetchall():
+            for tok in (r["idol_username"] or "").split(","):
+                k = tok.strip().lower()
+                if k:
+                    scores[k] = scores.get(k, 0) + 150
+        return scores
 
     def _fetch_gift_breakdowns(
         self,
@@ -296,17 +405,20 @@ class ProfileStorage:
         return cur.rowcount > 0
 
     def refresh_bio_contacts(self) -> int:
-        """Cập nhật lại cột contact_in_bio cho các bản ghi đã có bio trong DB."""
-        rows = self._conn.execute("SELECT user_id, bio, contact_in_bio FROM users WHERE bio != ''").fetchall()
+        """Cập nhật lại cột contact_in_bio cho toàn bộ bảng users & gifter_profiles (xóa cả kết quả bắt nhầm cũ)."""
         updated = 0
-        for r in rows:
-            extracted = extract_contacts_from_bio(r["bio"] or "")
-            if extracted and extracted != (r["contact_in_bio"] or ""):
-                self._conn.execute(
-                    "UPDATE users SET contact_in_bio = ? WHERE user_id = ?",
-                    (extracted, r["user_id"]),
-                )
-                updated += 1
+        for table in ("users", "gifter_profiles"):
+            rows = self._conn.execute(
+                f"SELECT user_id, bio, contact_in_bio FROM {table} WHERE COALESCE(bio, '') != '' OR COALESCE(contact_in_bio, '') != ''"
+            ).fetchall()
+            for r in rows:
+                extracted = extract_contacts_from_bio(r["bio"] or "")
+                if extracted != (r["contact_in_bio"] or ""):
+                    self._conn.execute(
+                        f"UPDATE {table} SET contact_in_bio = ? WHERE user_id = ?",
+                        (extracted, r["user_id"]),
+                    )
+                    updated += 1
         if updated:
             self._conn.commit()
         return updated
@@ -754,6 +866,10 @@ class ProfileStorage:
             "SELECT * FROM users WHERE user_id = ?",
             (user_id,),
         ).fetchone()
+        gp_row = self._conn.execute(
+            "SELECT * FROM gifter_profiles WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
 
         if summary_row is None and user_row is None:
             return None
@@ -825,17 +941,31 @@ class ProfileStorage:
         if user_row is not None:
             if not base.get("avatar_url") and user_row["avatar_url"]:
                 base["avatar_url"] = user_row["avatar_url"]
-            base["bio"] = user_row["bio"] or ""
-            base["contact_in_bio"] = user_row["contact_in_bio"] or ""
-            base["follower_count"] = user_row["follower_count"]
-            base["following_count"] = user_row["following_count"]
+            elif not base.get("avatar_url") and gp_row and gp_row["avatar_url"]:
+                base["avatar_url"] = gp_row["avatar_url"]
+            base["bio"] = user_row["bio"] or (gp_row["bio"] if gp_row else "") or ""
+            base["contact_in_bio"] = user_row["contact_in_bio"] or (gp_row["contact_in_bio"] if gp_row else "") or ""
+            base["follower_count"] = user_row["follower_count"] if user_row["follower_count"] is not None else (gp_row["follower_count"] if gp_row else None)
+            base["following_count"] = user_row["following_count"] if user_row["following_count"] is not None else (gp_row["following_count"] if gp_row else None)
+            base["privacy_status"] = user_row["privacy_status"] or (gp_row["privacy_status"] if gp_row else "unverified")
             base["contacted"] = bool(user_row["contacted"])
             base["note"] = user_row["note"] or ""
+        elif gp_row is not None:
+            if not base.get("avatar_url") and gp_row["avatar_url"]:
+                base["avatar_url"] = gp_row["avatar_url"]
+            base["bio"] = gp_row["bio"] or ""
+            base["contact_in_bio"] = gp_row["contact_in_bio"] or ""
+            base["follower_count"] = gp_row["follower_count"]
+            base["following_count"] = gp_row["following_count"]
+            base["privacy_status"] = gp_row["privacy_status"] or "unverified"
+            base["contacted"] = False
+            base["note"] = ""
         else:
             base["bio"] = ""
             base["contact_in_bio"] = ""
             base["follower_count"] = None
             base["following_count"] = None
+            base["privacy_status"] = "unverified"
             base["contacted"] = False
             base["note"] = ""
 
@@ -1032,25 +1162,49 @@ class ProfileStorage:
         ).fetchall():
             sup_map[r["user_id"]] = dict(r)
 
-        # 3. Gom profile từ bảng users
+        # 3. Gom profile từ bảng users + gifter_profiles (cache enrich cho đại gia ngoài nhóm Lv.21-27)
         user_map: dict[str, dict] = {}
         for u in self.fetch_users():
             user_map[u["user_id"]] = u
+
+        gp_map: dict[str, dict] = {}
+        for r in self._conn.execute("SELECT * FROM gifter_profiles").fetchall():
+            gp_map[r["user_id"]] = dict(r)
 
         all_ids = set(user_map.keys()) | set(gift_map.keys()) | set(sup_map.keys())
         leads: list[dict] = []
 
         for uid in all_ids:
             u = user_map.get(uid)
+            gp = gp_map.get(uid)
             g = gift_map.get(uid)
             s = sup_map.get(uid)
 
-            username = (u["username"] if u else "") or (g["username"] if g else "") or (s["username"] if s else "")
+            username = (
+                (u["username"] if u else "")
+                or (gp["username"] if gp else "")
+                or (g["username"] if g else "")
+                or (s["username"] if s else "")
+            )
             if not username:
                 continue
-            nickname = (u["nickname"] if u else "") or (g["nickname"] if g else "") or (s["nickname"] if s else "")
-            profile_url = (u["profile_url"] if u else "") or (g["profile_url"] if g else "") or (s["profile_url"] if s else f"https://www.tiktok.com/@{username}")
-            avatar_url = (u["avatar_url"] if u else "") or (g["avatar_url"] if g else "") or (s["avatar_url"] if s else "")
+            nickname = (
+                (u["nickname"] if u else "")
+                or (gp["nickname"] if gp else "")
+                or (g["nickname"] if g else "")
+                or (s["nickname"] if s else "")
+            )
+            profile_url = (
+                (u["profile_url"] if u else "")
+                or (g["profile_url"] if g else "")
+                or (s["profile_url"] if s else f"https://www.tiktok.com/@{username}")
+            )
+            avatar_url = (
+                (u["avatar_url"] if u else "")
+                or (gp["avatar_url"] if gp else "")
+                or (g["avatar_url"] if g else "")
+                or (s["avatar_url"] if s else "")
+            )
 
             levels = [x for x in (
                 u["gifter_level"] if u else None,
@@ -1061,12 +1215,14 @@ class ProfileStorage:
 
             nat = (
                 (u["nationality_status"] if u and u["nationality_status"] != "unknown" else "")
+                or (gp["nationality_status"] if gp and gp["nationality_status"] != "unknown" else "")
                 or (g["nationality_status"] if g and g["nationality_status"] != "unknown" else "")
                 or (s["nationality_status"] if s and s["nationality_status"] != "unknown" else "")
                 or "unknown"
             )
             country = (
                 (u["detected_country"] if u else "")
+                or (gp["detected_country"] if gp else "")
                 or (g["detected_country"] if g else "")
                 or (s["detected_country"] if s else "")
             )
@@ -1091,16 +1247,27 @@ class ProfileStorage:
             if only_uncontacted and contacted:
                 continue
 
-            contact_in_bio = (u["contact_in_bio"] if u else "") or ""
+            contact_in_bio = (
+                (u["contact_in_bio"] if u else "")
+                or (gp["contact_in_bio"] if gp else "")
+                or ""
+            )
             if has_contact and not contact_in_bio:
                 continue
 
-            privacy_status = (u["privacy_status"] if u else "unverified") or "unverified"
+            privacy_status = (
+                (u["privacy_status"] if u and u["privacy_status"] != "unverified" else "")
+                or (gp["privacy_status"] if gp and gp["privacy_status"] != "unverified" else "")
+                or "unverified"
+            )
             if only_public and privacy_status != "public_confirmed":
                 continue
-            bio = (u["bio"] if u else "") or ""
+            bio = (u["bio"] if u else "") or (gp["bio"] if gp else "") or ""
             note = (u["note"] if u else "") or ""
-            follower_count = u["follower_count"] if u else None
+            follower_count = (
+                u["follower_count"] if u and u["follower_count"] is not None
+                else (gp["follower_count"] if gp else None)
+            )
             seen_count = int(u["seen_count"] or 1) if u else (int(g["drop_events"] or 1) if g else 1)
             active_days = int(g["active_days"] or 0) if g else 0
             if active_days == 0 and u:
