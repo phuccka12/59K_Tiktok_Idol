@@ -45,6 +45,7 @@ export function LeadsTab({
   const [onlyPublic, setOnlyPublic] = useState(false);
   const [onlyUncontacted, setOnlyUncontacted] = useState(true);
   const [hasContact, setHasContact] = useState(false);
+  const [sortBy, setSortBy] = useState("score");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
   const [leads, setLeads] = useState<PotentialLead[]>([]);
@@ -84,6 +85,7 @@ export function LeadsTab({
     if (onlyPublic) p.set("only_public", "true");
     if (onlyUncontacted) p.set("only_uncontacted", "true");
     if (hasContact) p.set("has_contact", "true");
+    if (sortBy) p.set("sort_by", sortBy);
     return p.toString();
   }, [
     period,
@@ -97,6 +99,7 @@ export function LeadsTab({
     onlyPublic,
     onlyUncontacted,
     hasContact,
+    sortBy,
   ]);
 
   const loadLeads = useCallback(async () => {
@@ -177,15 +180,25 @@ export function LeadsTab({
     }
   }
 
-  async function toggleContacted(userId: string, checked: boolean) {
+  async function toggleContacted(lead: PotentialLead, checked: boolean) {
     try {
-      await apiFetch(`/api/users/${encodeURIComponent(userId)}`, {
+      await apiFetch(`/api/users/${encodeURIComponent(lead.user_id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ contacted: checked }),
+        body: JSON.stringify({
+          contacted: checked,
+          username: lead.username,
+          nickname: lead.nickname,
+          profile_url: lead.profile_url,
+        }),
       });
+      onNotify(
+        checked
+          ? `✅ Đã đánh dấu Đã nhắn @${lead.username} (xem lại ở tab Đã nhắn tin)`
+          : `↩️ Đã bỏ đánh dấu @${lead.username}`
+      );
       loadLeads();
-    } catch {
-      // ignore
+    } catch (err) {
+      onNotify("Lỗi: " + (err instanceof ApiError ? err.message : "Không cập nhật được"));
     }
   }
 
@@ -250,9 +263,20 @@ export function LeadsTab({
         </div>
       </div>
 
-      {/* Row 2: Country Quick Chips + Collapsible Filters */}
+      {/* Row 2: Country Quick Chips + Sort + Collapsible Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-        <CountryQuickChips value={country} onChange={setCountry} />
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="rounded-xl border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-800 font-bold"
+          >
+            <option value="score">💎 Điểm cao nhất</option>
+            <option value="newest">🆕 Mới hoạt động nhất</option>
+            <option value="coins">🪙 Đập xu cao nhất</option>
+          </select>
+          <CountryQuickChips value={country} onChange={setCountry} />
+        </div>
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
@@ -570,9 +594,14 @@ export function LeadsTab({
                     <input
                       type="checkbox"
                       checked={Boolean(l.contacted)}
-                      onChange={(e) => toggleContacted(l.user_id, e.target.checked)}
+                      onChange={(e) => toggleContacted(l, e.target.checked)}
                       className="accent-emerald-600 w-4 h-4 cursor-pointer"
                     />
+                    {l.contacted && l.contacted_by && (
+                      <div className="text-[10px] font-bold text-emerald-700 mt-0.5">
+                        @{l.contacted_by}
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))

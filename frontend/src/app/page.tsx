@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   Bell,
   BellOff,
+  CheckCircle2,
   Flame,
   Gift,
   KeyRound,
@@ -30,13 +31,14 @@ import { GiftsTab } from "@/components/GiftsTab";
 import { UsersTab } from "@/components/UsersTab";
 import { LeadsTab } from "@/components/LeadsTab";
 import { IdolsTab } from "@/components/IdolsTab";
+import { ContactedTab } from "@/components/ContactedTab";
 import { ProfileModal } from "@/components/ProfileModal";
 import { AdminModal } from "@/components/AdminModal";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { UserAvatar } from "@/components/Badges";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
-type NavId = "gifts" | "leads" | "users" | "idols" | "crawl";
+type NavId = "gifts" | "leads" | "users" | "contacted" | "idols" | "crawl";
 
 interface WhaleToast {
   id: number;
@@ -55,7 +57,11 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
   },
   users: {
     title: "Danh sách User lọc & CRM",
-    subtitle: "User công khai Lv.21–27 đã xác minh, đánh dấu trạng thái & ghi chú",
+    subtitle: "User công khai Lv.21–27 (mặc định mới bắt nhất lên đầu)",
+  },
+  contacted: {
+    title: "Lịch sử Khách Đã Nhắn",
+    subtitle: "Theo dõi toàn bộ user/đại gia team đã nhắn để tránh nhắn trùng",
   },
   idols: {
     title: "Xếp hạng Idol & Top Phòng",
@@ -301,6 +307,7 @@ export default function DashboardPage() {
     { id: "gifts", label: "Đập quà Realtime", icon: Gift, badge: tabCounts.gifts },
     { id: "leads", label: "Khách tiềm năng", icon: Gem, badge: tabCounts.leads || null },
     { id: "users", label: "User lọc & CRM", icon: Users, badge: tabCounts.users },
+    { id: "contacted", label: "Đã nhắn tin", icon: CheckCircle2, badge: s.crm_contacted_total ?? s.contacted_count },
     { id: "idols", label: "Xếp hạng Idol", icon: Trophy, badge: null },
     {
       id: "crawl",
@@ -737,6 +744,14 @@ export default function DashboardPage() {
               onCopy={copyText}
               onNotify={notify}
               onCountChange={(c) => setTabCounts((p) => ({ ...p, users: c }))}
+            />
+          )}
+          {activeNav === "contacted" && (
+            <ContactedTab
+              onSelectGifter={setSelectedUserId}
+              onCopy={copyText}
+              onNotify={notify}
+              onChanged={loadState}
             />
           )}
           {activeNav === "idols" && <IdolsTab onSelectGifter={setSelectedUserId} />}

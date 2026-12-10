@@ -34,6 +34,7 @@ export interface LiveStats {
   skipped_vn: number;
   db_total: number;
   contacted_count: number;
+  crm_contacted_total?: number;
   uncontacted_count: number;
   today_count: number;
   has_contact_count: number;
@@ -83,6 +84,10 @@ export interface TopGifter {
   gifts_breakdown?: GiftBreakdownItem[];
   idols: string;
   last_gift_at: string;
+  contacted?: boolean | number;
+  contacted_by?: string;
+  contacted_at?: string;
+  note?: string;
 }
 
 export interface RecentGift {
@@ -128,6 +133,8 @@ export interface CrawledUser {
   first_seen_at: string;
   last_seen_at: string;
   contacted: boolean | number;
+  contacted_by?: string;
+  contacted_at?: string;
   note: string;
 }
 
@@ -155,9 +162,30 @@ export interface PotentialLead {
   contact_in_bio: string;
   bio: string;
   contacted: boolean | number;
+  contacted_by?: string;
+  contacted_at?: string;
   note: string;
   idols: string;
   last_active: string;
+}
+
+export interface ContactedItem {
+  user_id: string;
+  username: string;
+  nickname: string;
+  profile_url: string;
+  avatar_url?: string;
+  gifter_level: number | null;
+  detected_country: string;
+  contact_in_bio: string;
+  bio: string;
+  total_coins: number;
+  est_usd: number;
+  idols: string;
+  contacted: boolean | number;
+  contacted_by: string;
+  contacted_at: string;
+  note: string;
 }
 
 export interface IdolRanking {
@@ -203,6 +231,8 @@ export interface GifterDetail {
   following_count: number | null;
   privacy_status: string;
   contacted: boolean | number;
+  contacted_by?: string;
+  contacted_at?: string;
   note: string;
   total_drops: number;
   total_gifts: number;

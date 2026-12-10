@@ -216,6 +216,40 @@ class ProfileStorage:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS crm_contacts (
+                user_id TEXT PRIMARY KEY,
+                username TEXT DEFAULT '',
+                nickname TEXT DEFAULT '',
+                profile_url TEXT DEFAULT '',
+                contacted INTEGER NOT NULL DEFAULT 0,
+                contacted_by TEXT DEFAULT '',
+                contacted_at TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_crm_contacted ON crm_contacts(contacted, contacted_at DESC)"
+        )
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO crm_contacts (
+                user_id, username, nickname, profile_url, contacted, contacted_by, contacted_at, note, updated_at
+            )
+            SELECT
+                user_id, username, nickname, profile_url,
+                COALESCE(contacted, 0),
+                CASE WHEN COALESCE(contacted, 0) = 1 THEN 'admin' ELSE '' END,
+                CASE WHEN COALESCE(contacted, 0) = 1 THEN COALESCE(last_seen_at, '') ELSE '' END,
+                COALESCE(note, ''),
+                COALESCE(last_seen_at, '')
+            FROM users
+            WHERE COALESCE(contacted, 0) = 1 OR COALESCE(note, '') != ''
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -387,22 +421,152 @@ class ProfileStorage:
         user_id: str,
         contacted: Optional[bool] = None,
         note: Optional[str] = None,
+        actor: str = "",
+        username: str = "",
+        nickname: str = "",
+        profile_url: str = "",
     ) -> bool:
-        """Cập nhật trạng thái đã nhắn tin & ghi chú cho 1 user."""
-        sets: list[str] = []
-        params: list = []
-        if contacted is not None:
-            sets.append("contacted = ?")
-            params.append(int(bool(contacted)))
-        if note is not None:
-            sets.append("note = ?")
-            params.append(note.strip())
-        if not sets:
+        """
+        Cập nhật trạng thái đã nhắn tin, người nhắn, thời gian nhắn & ghi chú cho BẤT KỲ user_id nào
+        (dù user ở bảng users, gifts, gifter_profiles hay room_supporters).
+        """
+        if contacted is None and note is None:
             return False
-        params.append(user_id)
-        cur = self._conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE user_id = ?", params)
+
+        now_iso = datetime.now().astimezone().replace(microsecond=0).isoformat()
+        existing = self._conn.execute(
+            "SELECT * FROM crm_contacts WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+        u_name = username.lstrip("@").strip() if username else (existing["username"] if existing else "")
+        n_name = nickname.strip() if nickname else (existing["nickname"] if existing else "")
+        p_url = profile_url.strip() if profile_url else (existing["profile_url"] if existing else "")
+
+        if not u_name:
+            for tbl in ("users", "gifter_profiles", "gifts", "room_supporters"):
+                row = self._conn.execute(
+                    f"SELECT username, nickname FROM {tbl} WHERE user_id = ? LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+                if row and row["username"]:
+                    u_name = str(row["username"]).lstrip("@").strip()
+                    n_name = n_name or str(row["nickname"] or "")
+                    break
+        if not p_url and u_name:
+            p_url = f"https://www.tiktok.com/@{u_name}"
+
+        cur_contacted = int(existing["contacted"]) if existing else 0
+        cur_by = (existing["contacted_by"] or "") if existing else ""
+        cur_at = (existing["contacted_at"] or "") if existing else ""
+        cur_note = (existing["note"] or "") if existing else ""
+
+        new_contacted = cur_contacted if contacted is None else int(bool(contacted))
+        if contacted is True:
+            new_by = (actor or cur_by or "admin").strip()
+            new_at = now_iso
+        elif contacted is False:
+            new_by = ""
+            new_at = ""
+        else:
+            new_by = cur_by
+            new_at = cur_at
+
+        new_note = cur_note if note is None else note.strip()
+
+        self._conn.execute(
+            """
+            INSERT INTO crm_contacts (
+                user_id, username, nickname, profile_url,
+                contacted, contacted_by, contacted_at, note, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(NULLIF(excluded.username, ''), crm_contacts.username),
+                nickname = COALESCE(NULLIF(excluded.nickname, ''), crm_contacts.nickname),
+                profile_url = COALESCE(NULLIF(excluded.profile_url, ''), crm_contacts.profile_url),
+                contacted = excluded.contacted,
+                contacted_by = excluded.contacted_by,
+                contacted_at = excluded.contacted_at,
+                note = excluded.note,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, u_name, n_name, p_url, new_contacted, new_by, new_at, new_note, now_iso),
+        )
+        self._conn.execute(
+            "UPDATE users SET contacted = ?, note = ? WHERE user_id = ?",
+            (new_contacted, new_note, user_id),
+        )
         self._conn.commit()
-        return cur.rowcount > 0
+        return True
+
+    def count_contacted_total(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM crm_contacts WHERE contacted = 1"
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def fetch_contacted_history(
+        self,
+        search: str = "",
+        contacted_by: str = "",
+        limit: int = 300,
+    ) -> list[dict]:
+        """Danh sách toàn bộ user/đại gia đã được đánh dấu Đã nhắn tin (ai nhắn, nhắn lúc nào, ghi chú)."""
+        clauses = ["c.contacted = 1"]
+        params: list = []
+        if contacted_by and contacted_by.lower() != "all":
+            clauses.append("LOWER(c.contacted_by) = ?")
+            params.append(contacted_by.strip().lower())
+        if search:
+            q = f"%{search.strip().lower()}%"
+            clauses.append(
+                "(LOWER(c.username) LIKE ? OR LOWER(c.nickname) LIKE ? OR LOWER(c.note) LIKE ? "
+                "OR LOWER(c.contacted_by) LIKE ? OR LOWER(COALESCE(u.contact_in_bio, gp.contact_in_bio, '')) LIKE ?)"
+            )
+            params.extend([q, q, q, q, q])
+        params.append(max(1, min(limit, 500)))
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                c.user_id,
+                COALESCE(NULLIF(c.username, ''), NULLIF(u.username, ''), NULLIF(gp.username, ''), NULLIF(g.username, ''), c.user_id) AS username,
+                COALESCE(NULLIF(c.nickname, ''), NULLIF(u.nickname, ''), NULLIF(gp.nickname, ''), NULLIF(g.nickname, ''), '') AS nickname,
+                COALESCE(NULLIF(c.profile_url, ''), NULLIF(u.profile_url, ''), 'https://www.tiktok.com/@' || COALESCE(NULLIF(c.username, ''), c.user_id)) AS profile_url,
+                COALESCE(NULLIF(u.avatar_url, ''), NULLIF(gp.avatar_url, ''), NULLIF(g.avatar_url, ''), '') AS avatar_url,
+                COALESCE(u.gifter_level, g.max_lv) AS gifter_level,
+                COALESCE(NULLIF(u.detected_country, ''), NULLIF(gp.detected_country, ''), NULLIF(g.country, ''), '') AS detected_country,
+                COALESCE(NULLIF(u.contact_in_bio, ''), NULLIF(gp.contact_in_bio, ''), '') AS contact_in_bio,
+                COALESCE(NULLIF(u.bio, ''), NULLIF(gp.bio, ''), '') AS bio,
+                COALESCE(g.total_coins, u.total_coins, 0) AS total_coins,
+                ROUND(COALESCE(g.total_coins, u.total_coins, 0) * 0.005, 2) AS est_usd,
+                COALESCE(g.idols, u.idol_username, '') AS idols,
+                c.contacted,
+                c.contacted_by,
+                c.contacted_at,
+                c.note
+            FROM crm_contacts c
+            LEFT JOIN users u ON u.user_id = c.user_id
+            LEFT JOIN gifter_profiles gp ON gp.user_id = c.user_id
+            LEFT JOIN (
+                SELECT
+                    user_id,
+                    MAX(username) AS username,
+                    MAX(nickname) AS nickname,
+                    MAX(COALESCE(avatar_url, '')) AS avatar_url,
+                    MAX(gifter_level) AS max_lv,
+                    MAX(detected_country) AS country,
+                    SUM(total_coins) AS total_coins,
+                    GROUP_CONCAT(DISTINCT idol_username) AS idols
+                FROM gifts
+                GROUP BY user_id
+            ) g ON g.user_id = c.user_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY c.contacted_at DESC, c.updated_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def refresh_bio_contacts(self) -> int:
         """Cập nhật lại cột contact_in_bio cho toàn bộ bảng users & gifter_profiles (xóa cả kết quả bắt nhầm cũ)."""
@@ -644,9 +808,14 @@ class ProfileStorage:
                 SUM(g.total_coins) AS total_coins,
                 ROUND(SUM(g.total_coins) * 0.005, 2) AS est_usd,
                 MAX(g.total_coins) AS biggest_drop_coins,
-                MAX(g.sent_at) AS last_gift_at
+                MAX(g.sent_at) AS last_gift_at,
+                MAX(COALESCE(c.contacted, u.contacted, 0)) AS contacted,
+                MAX(COALESCE(c.contacted_by, '')) AS contacted_by,
+                MAX(COALESCE(c.contacted_at, '')) AS contacted_at,
+                MAX(COALESCE(c.note, u.note, '')) AS note
             FROM gifts g
             LEFT JOIN users u ON u.user_id = g.user_id
+            LEFT JOIN crm_contacts c ON c.user_id = g.user_id
             {where_sql}
             GROUP BY g.user_id
             {having_sql}
@@ -887,6 +1056,10 @@ class ProfileStorage:
             "SELECT * FROM gifter_profiles WHERE user_id = ?",
             (user_id,),
         ).fetchone()
+        crm_row = self._conn.execute(
+            "SELECT * FROM crm_contacts WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
 
         if summary_row is None and user_row is None:
             return None
@@ -985,6 +1158,16 @@ class ProfileStorage:
             base["privacy_status"] = "unverified"
             base["contacted"] = False
             base["note"] = ""
+
+        if crm_row is not None:
+            base["contacted"] = bool(crm_row["contacted"])
+            base["contacted_by"] = crm_row["contacted_by"] or ""
+            base["contacted_at"] = crm_row["contacted_at"] or ""
+            if crm_row["note"]:
+                base["note"] = crm_row["note"]
+        else:
+            base["contacted_by"] = ""
+            base["contacted_at"] = ""
 
         base["by_idol"] = by_idol
         base["history"] = history
@@ -1119,6 +1302,7 @@ class ProfileStorage:
         tier: str = "all",
         only_uncontacted: bool = False,
         has_contact: bool = False,
+        sort_by: str = "score",
         limit: int = 200,
     ) -> list[dict]:
         """
@@ -1187,6 +1371,10 @@ class ProfileStorage:
         gp_map: dict[str, dict] = {}
         for r in self._conn.execute("SELECT * FROM gifter_profiles").fetchall():
             gp_map[r["user_id"]] = dict(r)
+
+        crm_map: dict[str, dict] = {}
+        for r in self._conn.execute("SELECT * FROM crm_contacts").fetchall():
+            crm_map[r["user_id"]] = dict(r)
 
         all_ids = set(user_map.keys()) | set(gift_map.keys()) | set(sup_map.keys())
         leads: list[dict] = []
@@ -1260,7 +1448,10 @@ class ProfileStorage:
             if min_coins > 0 and effective_coins < min_coins:
                 continue
 
-            contacted = bool(u["contacted"]) if u else False
+            crm = crm_map.get(uid)
+            contacted = bool(crm["contacted"]) if crm is not None else (bool(u["contacted"]) if u else False)
+            contacted_by = (crm["contacted_by"] or "") if crm is not None else ""
+            contacted_at = (crm["contacted_at"] or "") if crm is not None else ""
             if only_uncontacted and contacted:
                 continue
 
@@ -1280,7 +1471,7 @@ class ProfileStorage:
             if only_public and privacy_status != "public_confirmed":
                 continue
             bio = (u["bio"] if u else "") or (gp["bio"] if gp else "") or ""
-            note = (u["note"] if u else "") or ""
+            note = ((crm["note"] or "") if crm is not None else "") or ((u["note"] if u else "") or "")
             follower_count = (
                 u["follower_count"] if u and u["follower_count"] is not None
                 else (gp["follower_count"] if gp else None)
@@ -1406,6 +1597,8 @@ class ProfileStorage:
                     "contact_in_bio": contact_in_bio,
                     "bio": bio,
                     "contacted": contacted,
+                    "contacted_by": contacted_by,
+                    "contacted_at": contacted_at,
                     "note": note,
                     "idols": idols_merged,
                     "idol_count": idol_count,
@@ -1414,10 +1607,22 @@ class ProfileStorage:
                 }
             )
 
-        leads.sort(
-            key=lambda x: (x["lead_score"], x["effective_coins"], x["gifter_level"] or 0, x["last_active"]),
-            reverse=True,
-        )
+        sb = (sort_by or "score").strip().lower()
+        if sb == "newest":
+            leads.sort(
+                key=lambda x: (x["last_active"], x["lead_score"], x["effective_coins"]),
+                reverse=True,
+            )
+        elif sb == "coins":
+            leads.sort(
+                key=lambda x: (x["effective_coins"], x["lead_score"], x["last_active"]),
+                reverse=True,
+            )
+        else:
+            leads.sort(
+                key=lambda x: (x["lead_score"], x["effective_coins"], x["gifter_level"] or 0, x["last_active"]),
+                reverse=True,
+            )
         top_leads = leads[: max(1, min(limit, 500))]
         breakdowns = self._fetch_gift_breakdowns(
             [item["user_id"] for item in top_leads if item["period_coins"] > 0 or item["period_gifts"] > 0],
@@ -1650,52 +1855,71 @@ class ProfileStorage:
         has_contact: bool = False,
         date_prefix: Optional[str] = None,
         search: Optional[str] = None,
+        sort_by: str = "level",
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
 
         if min_level is not None:
-            clauses.append("gifter_level >= ?")
+            clauses.append("u.gifter_level >= ?")
             params.append(min_level)
         if max_level is not None:
-            clauses.append("gifter_level <= ?")
+            clauses.append("u.gifter_level <= ?")
             params.append(max_level)
         if idol_username:
             cleaned = idol_username.lstrip("@").strip().lower()
-            clauses.append("LOWER(idol_username) LIKE ?")
+            clauses.append("LOWER(u.idol_username) LIKE ?")
             params.append(f"%{cleaned}%")
         if verified_public_only:
-            clauses.append("privacy_status = 'public_confirmed'")
-            clauses.append("COALESCE(is_private, 0) = 0")
+            clauses.append("u.privacy_status = 'public_confirmed'")
+            clauses.append("COALESCE(u.is_private, 0) = 0")
         elif public_only:
-            clauses.append("COALESCE(is_private, 0) = 0")
+            clauses.append("COALESCE(u.is_private, 0) = 0")
         if contacted is not None:
-            clauses.append("COALESCE(contacted, 0) = ?")
+            clauses.append("COALESCE(c.contacted, u.contacted, 0) = ?")
             params.append(int(bool(contacted)))
         if has_contact:
-            clauses.append("COALESCE(contact_in_bio, '') != ''")
+            clauses.append("COALESCE(u.contact_in_bio, '') != ''")
         if date_prefix:
-            clauses.append("first_seen_at LIKE ?")
+            clauses.append("u.first_seen_at LIKE ?")
             params.append(f"{date_prefix.strip()}%")
         if search:
             q = f"%{search.strip().lower()}%"
             clauses.append(
-                "(LOWER(username) LIKE ? OR LOWER(nickname) LIKE ? OR LOWER(bio) LIKE ? "
-                "OR LOWER(contact_in_bio) LIKE ? OR LOWER(idol_username) LIKE ? OR LOWER(note) LIKE ?)"
+                "(LOWER(u.username) LIKE ? OR LOWER(u.nickname) LIKE ? OR LOWER(u.bio) LIKE ? "
+                "OR LOWER(u.contact_in_bio) LIKE ? OR LOWER(u.idol_username) LIKE ? "
+                "OR LOWER(COALESCE(c.note, u.note, '')) LIKE ?)"
             )
             params.extend([q, q, q, q, q, q])
 
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("nationality_status != 'vietnamese'")
+            clauses.append("u.nationality_status != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("nationality_status = 'foreign_confirmed'")
+            clauses.append("u.nationality_status = 'foreign_confirmed'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sb = (sort_by or "level").strip().lower()
+        if sb == "newest":
+            order_sql = "u.first_seen_at DESC, u.last_seen_at DESC, u.gifter_level DESC"
+        elif sb == "coins":
+            order_sql = "COALESCE(u.total_coins, 0) DESC, u.gifter_level DESC, u.first_seen_at DESC"
+        elif sb == "followers":
+            order_sql = "COALESCE(u.follower_count, 0) DESC, u.gifter_level DESC"
+        else:
+            order_sql = "u.gifter_level DESC, u.last_seen_at DESC, u.follower_count DESC"
+
         query = f"""
-            SELECT * FROM users
+            SELECT
+                u.*,
+                COALESCE(c.contacted, u.contacted, 0) AS crm_contacted,
+                COALESCE(c.contacted_by, '') AS contacted_by,
+                COALESCE(c.contacted_at, '') AS contacted_at,
+                COALESCE(NULLIF(c.note, ''), u.note, '') AS crm_note
+            FROM users u
+            LEFT JOIN crm_contacts c ON c.user_id = u.user_id
             {where_sql}
-            ORDER BY gifter_level DESC, last_seen_at DESC, follower_count DESC
+            ORDER BY {order_sql}
         """
         rows = self._conn.execute(query, params).fetchall()
         result: list[dict] = []
@@ -1705,8 +1929,10 @@ class ProfileStorage:
             item["is_private"] = bool(item.get("is_private", 0))
             item["privacy_status"] = item.get("privacy_status") or "unverified"
             item["contact_in_bio"] = item.get("contact_in_bio") or ""
-            item["contacted"] = bool(item.get("contacted", 0))
-            item["note"] = item.get("note") or ""
+            item["contacted"] = bool(item.pop("crm_contacted", item.get("contacted", 0)))
+            item["contacted_by"] = item.get("contacted_by") or ""
+            item["contacted_at"] = item.get("contacted_at") or ""
+            item["note"] = item.pop("crm_note", item.get("note") or "") or ""
             item["gift_count"] = int(item.get("gift_count") or 0)
             item["total_coins"] = int(item.get("total_coins") or 0)
             item["is_moderator"] = bool(item["is_moderator"])

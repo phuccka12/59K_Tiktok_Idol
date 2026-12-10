@@ -80,6 +80,9 @@ class AddLinksRequest(BaseModel):
 class UpdateCrmRequest(BaseModel):
     contacted: Optional[bool] = None
     note: Optional[str] = None
+    username: str = ""
+    nickname: str = ""
+    profile_url: str = ""
 
 
 class OptimizeIdolsRequest(BaseModel):
@@ -832,6 +835,7 @@ async def get_state(request: Request) -> dict:
             (f"{today_prefix}%",),
         ).fetchone()
         gift_summary = st.get_gift_summary()
+        crm_contacted_total = st.count_contacted_total()
     finally:
         st.close()
 
@@ -856,8 +860,9 @@ async def get_state(request: Request) -> dict:
         "skipped_private": manager.crawler.stats.skipped_private_count if manager.crawler else 0,
         "skipped_vn": manager.crawler.stats.skipped_vietnamese_count if manager.crawler else 0,
         "db_total": db_total,
-        "contacted_count": contacted_count,
-        "uncontacted_count": db_total - contacted_count,
+        "contacted_count": max(contacted_count, crm_contacted_total),
+        "crm_contacted_total": crm_contacted_total,
+        "uncontacted_count": max(0, db_total - contacted_count),
         "today_count": today_count,
         "has_contact_count": has_contact_count,
         "gift_drops": gift_summary["total_drops"],
@@ -943,6 +948,7 @@ def _query_filtered_users(
     min_level: Optional[int] = None,
     max_level: Optional[int] = None,
     country: str = "",
+    sort_by: str = "newest",
 ) -> list[dict]:
     contacted_bool: Optional[bool] = None
     if contacted == "yes":
@@ -960,6 +966,7 @@ def _query_filtered_users(
             has_contact=has_contact,
             date_prefix=date_prefix,
             search=search or None,
+            sort_by=sort_by,
         )
     finally:
         st.close()
@@ -993,6 +1000,7 @@ async def list_users(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     country: str = Query(default=""),
+    sort_by: str = Query(default="newest"),
 ) -> dict:
     rows = _query_filtered_users(
         search=search,
@@ -1002,20 +1010,77 @@ async def list_users(
         min_level=min_level,
         max_level=max_level,
         country=country,
+        sort_by=sort_by,
     )
     return {"total": len(rows), "users": rows}
 
 
 @app.patch("/api/users/{user_id}")
-async def update_user_crm(user_id: str, req: UpdateCrmRequest) -> dict:
+async def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request) -> dict:
+    actor = request.state.user["username"] if request.state.user else "admin"
     st = _open_storage()
     try:
-        ok = st.update_crm(user_id=user_id, contacted=req.contacted, note=req.note)
+        ok = st.update_crm(
+            user_id=user_id,
+            contacted=req.contacted,
+            note=req.note,
+            actor=actor,
+            username=req.username,
+            nickname=req.nickname,
+            profile_url=req.profile_url,
+        )
     finally:
         st.close()
     if not ok:
-        raise HTTPException(status_code=404, detail="Không tìm thấy user.")
-    return {"ok": True}
+        raise HTTPException(status_code=400, detail="Không có thông tin cần cập nhật.")
+    return {"ok": True, "actor": actor}
+
+
+@app.get("/api/crm/contacted")
+async def list_contacted_users(
+    search: str = Query(default=""),
+    contacted_by: str = Query(default="all"),
+    limit: int = Query(default=300),
+) -> dict:
+    st = _open_storage()
+    try:
+        rows = st.fetch_contacted_history(search=search, contacted_by=contacted_by, limit=limit)
+        senders = [
+            str(r["contacted_by"])
+            for r in st._conn.execute(
+                "SELECT DISTINCT contacted_by FROM crm_contacts WHERE contacted = 1 AND COALESCE(contacted_by, '') != '' ORDER BY contacted_by"
+            ).fetchall()
+        ]
+    finally:
+        st.close()
+    return {"total": len(rows), "senders": senders, "items": rows}
+
+
+@app.get("/api/export/contacted-csv")
+async def export_contacted_csv(
+    search: str = Query(default=""),
+    contacted_by: str = Query(default="all"),
+) -> Response:
+    st = _open_storage()
+    try:
+        rows = st.fetch_contacted_history(search=search, contacted_by=contacted_by, limit=500)
+    finally:
+        st.close()
+    cols = [
+        "contacted_at", "contacted_by", "user_id", "username", "nickname",
+        "gifter_level", "detected_country", "total_coins", "est_usd",
+        "contact_in_bio", "note", "idols", "profile_url",
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    ts = datetime.now().strftime("%Y-%m-%d_%Hh%M")
+    return Response(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="contacted_users_{ts}.csv"'},
+    )
 
 
 @app.delete("/api/users/{user_id}")
@@ -1274,6 +1339,7 @@ async def get_potential_leads(
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
     country: str = Query(default=""),
+    sort_by: str = Query(default="score"),
     limit: int = Query(default=200),
 ) -> dict:
     st = _open_storage()
@@ -1290,6 +1356,7 @@ async def get_potential_leads(
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
+            sort_by=sort_by,
             limit=max(limit, 500) if country else limit,
         )
     finally:

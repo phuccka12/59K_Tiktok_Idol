@@ -38,6 +38,7 @@ export function UsersTab({
   const [onlyToday, setOnlyToday] = useState(false);
   const [hasContact, setHasContact] = useState(false);
   const [country, setCountry] = useState("");
+  const [sortBy, setSortBy] = useState("newest");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [users, setUsers] = useState<CrawledUser[]>([]);
   const [loading, setLoading] = useState(true);
@@ -53,8 +54,9 @@ export function UsersTab({
     if (onlyToday) p.set("only_today", "true");
     if (hasContact) p.set("has_contact", "true");
     if (country) p.set("country", country);
+    if (sortBy) p.set("sort_by", sortBy);
     return p.toString();
-  }, [search, contacted, onlyToday, hasContact, country]);
+  }, [search, contacted, onlyToday, hasContact, country, sortBy]);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -124,8 +126,19 @@ export function UsersTab({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="🔍 Tìm user, bio, idol..."
-            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-52"
+            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-48"
           />
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="rounded-xl border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-800 font-bold"
+            title="Sắp xếp danh sách user"
+          >
+            <option value="newest">🆕 Mới bắt nhất</option>
+            <option value="level">⭐ Cấp cao nhất</option>
+            <option value="coins">🪙 Đập xu nhiều nhất</option>
+            <option value="followers">👥 Follower cao nhất</option>
+          </select>
           <CountryQuickChips value={country} onChange={setCountry} />
         </div>
 
@@ -351,6 +364,11 @@ export function UsersTab({
                       onChange={(e) => updateCrm(u.user_id, e.target.checked, null)}
                       className="accent-emerald-600 w-4 h-4 cursor-pointer"
                     />
+                    {u.contacted && u.contacted_by && (
+                      <div className="text-[10px] font-bold text-emerald-700 mt-0.5">
+                        @{u.contacted_by}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                     <input

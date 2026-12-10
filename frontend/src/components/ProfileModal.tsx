@@ -20,6 +20,9 @@ export function ProfileModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [markedContacted, setMarkedContacted] = useState(false);
+  const [contactedBy, setContactedBy] = useState("");
+  const [contactedAt, setContactedAt] = useState("");
+  const [noteInput, setNoteInput] = useState("");
 
   useEffect(() => {
     if (!userId) return;
@@ -28,11 +31,17 @@ export function ProfileModal({
     setError("");
     setDetail(null);
     setMarkedContacted(false);
+    setContactedBy("");
+    setContactedAt("");
+    setNoteInput("");
     apiFetch<GifterDetail>(`/api/gifters/${encodeURIComponent(userId)}`)
       .then((d) => {
         if (alive) {
           setDetail(d);
           setMarkedContacted(Boolean(d.contacted));
+          setContactedBy(d.contacted_by || "");
+          setContactedAt(d.contacted_at || "");
+          setNoteInput(d.note || "");
         }
       })
       .catch((e) => {
@@ -52,15 +61,42 @@ export function ProfileModal({
 
   async function markContacted() {
     if (!detail) return;
+    const nextVal = !markedContacted;
     try {
-      await apiFetch(`/api/users/${encodeURIComponent(detail.user_id)}`, {
+      const res = await apiFetch<{ actor?: string }>(`/api/users/${encodeURIComponent(detail.user_id)}`, {
         method: "PATCH",
-        body: JSON.stringify({ contacted: !markedContacted }),
+        body: JSON.stringify({
+          contacted: nextVal,
+          note: noteInput,
+          username: detail.username,
+          nickname: detail.nickname,
+          profile_url: detail.profile_url,
+        }),
       });
-      setMarkedContacted((v) => !v);
+      setMarkedContacted(nextVal);
+      if (nextVal) {
+        setContactedBy(res.actor || "admin");
+        setContactedAt(new Date().toISOString().slice(0, 16));
+      } else {
+        setContactedBy("");
+        setContactedAt("");
+      }
     } catch {
-      // ignore if user not in users table
+      // ignore
     }
+  }
+
+  async function saveDrawerNote() {
+    if (!detail) return;
+    await apiFetch(`/api/users/${encodeURIComponent(detail.user_id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        note: noteInput,
+        username: detail.username,
+        nickname: detail.nickname,
+        profile_url: detail.profile_url,
+      }),
+    }).catch(() => {});
   }
 
   return (
@@ -177,6 +213,23 @@ export function ProfileModal({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     {markedContacted ? "Đã nhắn" : "Đánh dấu"}
                   </button>
+                </div>
+
+                {markedContacted && (
+                  <div className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-1.5">
+                    ✅ Đã nhắn bởi <b>@{contactedBy || "team"}</b>
+                    {contactedAt ? ` lúc ${contactedAt.replace("T", " ").slice(0, 16)}` : ""}
+                  </div>
+                )}
+
+                <div className="flex gap-1.5">
+                  <input
+                    value={noteInput}
+                    onChange={(e) => setNoteInput(e.target.value)}
+                    onBlur={saveDrawerNote}
+                    placeholder="📝 Ghi chú chăm sóc khách (VD: Đã nhắn IG, chờ rep)..."
+                    className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-500"
+                  />
                 </div>
               </div>
 
