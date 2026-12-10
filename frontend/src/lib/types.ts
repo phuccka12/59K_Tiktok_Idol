@@ -149,6 +149,9 @@ export interface PotentialLead {
   tier: string;
   tier_label: string;
   lead_reasons: string;
+  reply_score?: number;
+  reply_reasons?: string;
+  follower_count?: number | null;
   effective_coins: number;
   est_usd: number;
   period_gifts: number;

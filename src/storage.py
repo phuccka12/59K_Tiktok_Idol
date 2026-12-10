@@ -1298,6 +1298,10 @@ class ProfileStorage:
         min_coins: int = 0,
         min_idols: int = 0,
         min_days: int = 0,
+        max_followers: Optional[int] = None,
+        active_within_hours: int = 0,
+        has_bio: bool = False,
+        min_reply_score: int = 0,
         only_public: bool = False,
         tier: str = "all",
         only_uncontacted: bool = False,
@@ -1471,11 +1475,21 @@ class ProfileStorage:
             if only_public and privacy_status != "public_confirmed":
                 continue
             bio = (u["bio"] if u else "") or (gp["bio"] if gp else "") or ""
+            if has_bio and not bio.strip():
+                continue
+            sample_comment = (u["sample_comment"] if u else "") or ""
             note = ((crm["note"] or "") if crm is not None else "") or ((u["note"] if u else "") or "")
             follower_count = (
                 u["follower_count"] if u and u["follower_count"] is not None
                 else (gp["follower_count"] if gp else None)
             )
+            following_count = (
+                u["following_count"] if u and u["following_count"] is not None
+                else (gp["following_count"] if gp else None)
+            )
+            if max_followers is not None and max_followers > 0:
+                if follower_count is not None and follower_count > max_followers:
+                    continue
             seen_count = int(u["seen_count"] or 1) if u else (int(g["drop_events"] or 1) if g else 1)
             active_days = int(g["active_days"] or 0) if g else 0
             if active_days == 0 and u:
@@ -1505,6 +1519,66 @@ class ProfileStorage:
                 ) if x],
                 default="",
             )
+
+            hours_since_active: Optional[float] = None
+            if last_active:
+                try:
+                    dt_last = datetime.fromisoformat(last_active)
+                    now_dt = datetime.now(dt_last.tzinfo) if dt_last.tzinfo else datetime.now()
+                    hours_since_active = max(0.0, (now_dt - dt_last).total_seconds() / 3600.0)
+                except Exception:
+                    hours_since_active = None
+
+            if active_within_hours > 0:
+                if hours_since_active is None or hours_since_active > active_within_hours:
+                    continue
+
+            # Chấm điểm Khả năng Nhắn Lại / Dễ Rep (0 - 100%)
+            reply_score = 0
+            reply_reasons: list[str] = []
+            if contact_in_bio:
+                reply_score += 30
+                reply_reasons.append("Có IG/TG/Email")
+            if privacy_status == "public_confirmed":
+                reply_score += 15
+                reply_reasons.append("TK công khai")
+            if follower_count is not None:
+                if follower_count <= 2000:
+                    reply_score += 22
+                    reply_reasons.append("Inbox vắng (<2K flw)")
+                elif follower_count <= 5000:
+                    reply_score += 18
+                    reply_reasons.append("Khách thật (<5K flw)")
+                elif follower_count <= 15000:
+                    reply_score += 10
+                elif follower_count > 50000:
+                    reply_score -= 12
+            if hours_since_active is not None:
+                if hours_since_active <= 1.0:
+                    reply_score += 20
+                    reply_reasons.append("Vừa online (<1h)")
+                elif hours_since_active <= 6.0:
+                    reply_score += 15
+                    reply_reasons.append("Online gần đây")
+                elif hours_since_active <= 24.0:
+                    reply_score += 10
+                    reply_reasons.append("Online hôm nay")
+                elif hours_since_active <= 72.0:
+                    reply_score += 5
+            if sample_comment or len(bio.strip()) >= 10:
+                reply_score += 10
+                reply_reasons.append("Có Bio/Chat")
+            if (
+                following_count is not None
+                and following_count >= 50
+                and (follower_count is None or following_count >= follower_count * 0.6)
+            ):
+                reply_score += 8
+                reply_reasons.append("Hay follow lại")
+            reply_score = max(0, min(100, reply_score))
+
+            if min_reply_score > 0 and reply_score < min_reply_score:
+                continue
 
             # Chấm điểm Khách hàng tiềm năng (0 - 100 điểm) — ưu tiên khách xuất hiện & chi tiền qua nhiều phiên live
             score = 0
@@ -1584,6 +1658,8 @@ class ProfileStorage:
                     "lead_tier": lead_tier,
                     "tier_label": tier_label,
                     "lead_reasons": " · ".join(reasons),
+                    "reply_score": reply_score,
+                    "reply_reasons": " · ".join(reply_reasons),
                     "period_coins": period_coins,
                     "room_score": room_score,
                     "effective_coins": effective_coins,
@@ -1608,7 +1684,12 @@ class ProfileStorage:
             )
 
         sb = (sort_by or "score").strip().lower()
-        if sb == "newest":
+        if sb == "reply":
+            leads.sort(
+                key=lambda x: (x["reply_score"], x["lead_score"], x["last_active"]),
+                reverse=True,
+            )
+        elif sb == "newest":
             leads.sort(
                 key=lambda x: (x["last_active"], x["lead_score"], x["effective_coins"]),
                 reverse=True,

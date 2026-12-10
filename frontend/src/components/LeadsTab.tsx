@@ -41,11 +41,15 @@ export function LeadsTab({
   const [regionMode, setRegionMode] = useState("foreign_strict");
   const [country, setCountry] = useState("");
   const [minCoins, setMinCoins] = useState("0");
+  const [maxFollowers, setMaxFollowers] = useState("0");
+  const [activeWithinHours, setActiveWithinHours] = useState("0");
+  const [minReplyScore, setMinReplyScore] = useState("0");
+  const [hasBio, setHasBio] = useState(false);
+  const [sortBy, setSortBy] = useState("score");
   const [onlyLv2127, setOnlyLv2127] = useState(false);
   const [onlyPublic, setOnlyPublic] = useState(false);
   const [onlyUncontacted, setOnlyUncontacted] = useState(true);
   const [hasContact, setHasContact] = useState(false);
-  const [sortBy, setSortBy] = useState("score");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
   const [leads, setLeads] = useState<PotentialLead[]>([]);
@@ -65,6 +69,10 @@ export function LeadsTab({
     (Number(minIdols) > 0 ? 1 : 0) +
     (Number(minDays) > 0 ? 1 : 0) +
     (Number(minCoins) > 0 ? 1 : 0) +
+    (Number(maxFollowers) > 0 ? 1 : 0) +
+    (Number(activeWithinHours) > 0 ? 1 : 0) +
+    (Number(minReplyScore) > 0 ? 1 : 0) +
+    (hasBio ? 1 : 0) +
     (onlyLv2127 ? 1 : 0) +
     (onlyPublic ? 1 : 0) +
     (hasContact ? 1 : 0);
@@ -74,10 +82,15 @@ export function LeadsTab({
     p.set("period", period);
     p.set("tier", tier);
     p.set("region_mode", regionMode);
+    p.set("sort_by", sortBy);
     if (country) p.set("country", country);
     if (Number(minCoins) > 0) p.set("min_coins", minCoins);
     if (Number(minIdols) > 0) p.set("min_idols", minIdols);
     if (Number(minDays) > 0) p.set("min_days", minDays);
+    if (Number(maxFollowers) > 0) p.set("max_followers", maxFollowers);
+    if (Number(activeWithinHours) > 0) p.set("active_within_hours", activeWithinHours);
+    if (Number(minReplyScore) > 0) p.set("min_reply_score", minReplyScore);
+    if (hasBio) p.set("has_bio", "true");
     if (onlyLv2127) {
       p.set("min_level", "21");
       p.set("max_level", "27");
@@ -85,21 +98,24 @@ export function LeadsTab({
     if (onlyPublic) p.set("only_public", "true");
     if (onlyUncontacted) p.set("only_uncontacted", "true");
     if (hasContact) p.set("has_contact", "true");
-    if (sortBy) p.set("sort_by", sortBy);
     return p.toString();
   }, [
     period,
     tier,
     regionMode,
+    sortBy,
     country,
     minCoins,
     minIdols,
     minDays,
+    maxFollowers,
+    activeWithinHours,
+    minReplyScore,
+    hasBio,
     onlyLv2127,
     onlyPublic,
     onlyUncontacted,
     hasContact,
-    sortBy,
   ]);
 
   const loadLeads = useCallback(async () => {
@@ -146,18 +162,30 @@ export function LeadsTab({
     setMinDays("0");
     setRegionMode("foreign_strict");
     setMinCoins("0");
+    setMaxFollowers("0");
+    setActiveWithinHours("0");
+    setMinReplyScore("0");
+    setHasBio(false);
+    setSortBy("score");
     setOnlyLv2127(false);
     setOnlyPublic(false);
     setOnlyUncontacted(true);
     setHasContact(false);
 
-    if (name === "multi_quality") {
+    if (name === "high_reply") {
+      setSortBy("reply");
+      setOnlyPublic(true);
+      setMaxFollowers("5000");
+      setMinReplyScore("45");
+      setOnlyUncontacted(true);
+    } else if (name === "multi_quality") {
       setMinIdols("2");
       setMinCoins("100");
     } else if (name === "vip_whale") {
       setTier("hot");
       setMinCoins("500");
     } else if (name === "ready_dm") {
+      setSortBy("reply");
       setOnlyPublic(true);
       setHasContact(true);
       setOnlyUncontacted(true);
@@ -180,25 +208,15 @@ export function LeadsTab({
     }
   }
 
-  async function toggleContacted(lead: PotentialLead, checked: boolean) {
+  async function toggleContacted(userId: string, checked: boolean) {
     try {
-      await apiFetch(`/api/users/${encodeURIComponent(lead.user_id)}`, {
+      await apiFetch(`/api/users/${encodeURIComponent(userId)}`, {
         method: "PATCH",
-        body: JSON.stringify({
-          contacted: checked,
-          username: lead.username,
-          nickname: lead.nickname,
-          profile_url: lead.profile_url,
-        }),
+        body: JSON.stringify({ contacted: checked }),
       });
-      onNotify(
-        checked
-          ? `✅ Đã đánh dấu Đã nhắn @${lead.username} (xem lại ở tab Đã nhắn tin)`
-          : `↩️ Đã bỏ đánh dấu @${lead.username}`
-      );
       loadLeads();
-    } catch (err) {
-      onNotify("Lỗi: " + (err instanceof ApiError ? err.message : "Không cập nhật được"));
+    } catch {
+      // ignore
     }
   }
 
@@ -209,6 +227,7 @@ export function LeadsTab({
         <div className="flex flex-wrap gap-1.5">
           {[
             { id: "all", label: "⭐ Tất cả" },
+            { id: "high_reply", label: "💬 Dễ rep nhất" },
             { id: "multi_quality", label: "🔥 Nhiều phiên" },
             { id: "vip_whale", label: "👑 VIP ≥500 xu" },
             { id: "ready_dm", label: "📩 Sẵn sàng nhắn" },
@@ -216,11 +235,10 @@ export function LeadsTab({
             <button
               key={p.id}
               onClick={() => applyPreset(p.id)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
-                preset === p.id
-                  ? "bg-slate-900 text-white border-slate-900 shadow-sm"
-                  : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-              }`}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${preset === p.id
+                ? "bg-slate-900 text-white border-slate-900 shadow-sm"
+                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                }`}
             >
               {p.label}
             </button>
@@ -263,28 +281,16 @@ export function LeadsTab({
         </div>
       </div>
 
-      {/* Row 2: Country Quick Chips + Sort + Collapsible Filters */}
+      {/* Row 2: Country Quick Chips + Collapsible Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="rounded-xl border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-800 font-bold"
-          >
-            <option value="score">💎 Điểm cao nhất</option>
-            <option value="newest">🆕 Mới hoạt động nhất</option>
-            <option value="coins">🪙 Đập xu cao nhất</option>
-          </select>
-          <CountryQuickChips value={country} onChange={setCountry} />
-        </div>
+        <CountryQuickChips value={country} onChange={setCountry} />
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
-              showMoreFilters || activeExtraCount > 0
-                ? "bg-sky-50 border-sky-300 text-sky-800"
-                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
+              ? "bg-sky-50 border-sky-300 text-sky-800"
+              : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+              }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             Bộ lọc nâng cao{activeExtraCount > 0 ? ` (${activeExtraCount})` : ""}
@@ -425,6 +431,73 @@ export function LeadsTab({
             <option value="5000">≥ 5,000 xu</option>
           </select>
 
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="rounded-xl border border-emerald-300 bg-emerald-50/80 px-2.5 py-1.5 text-xs text-emerald-900 font-bold"
+            title="Sắp xếp khách hàng"
+          >
+            <option value="score">⭐ Xếp: Điểm tiềm năng</option>
+            <option value="reply">💬 Xếp: Dễ nhắn lại nhất</option>
+            <option value="newest">⚡ Xếp: Mới online nhất</option>
+            <option value="coins">🪙 Xếp: Đập xu nhiều nhất</option>
+          </select>
+
+          <select
+            value={maxFollowers}
+            onChange={(e) => {
+              setPreset("");
+              setMaxFollowers(e.target.value);
+            }}
+            className="rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs text-emerald-900 font-semibold"
+            title="Loại KOL/Celeb quá đông follower ít khi đọc tin nhắn"
+          >
+            <option value="0">👥 Follower: Mọi mức</option>
+            <option value="1000">≤ 1K flw (inbox vắng)</option>
+            <option value="5000">≤ 5K flw (khách thật)</option>
+            <option value="10000">≤ 10K flw (loại KOL)</option>
+            <option value="50000">≤ 50K flw</option>
+          </select>
+
+          <select
+            value={activeWithinHours}
+            onChange={(e) => {
+              setPreset("");
+              setActiveWithinHours(e.target.value);
+            }}
+            className="rounded-xl border border-sky-200 bg-white px-2.5 py-1.5 text-xs text-sky-900 font-semibold"
+            title="Nhắn ngay lúc khách vừa online tỷ lệ rep cực cao"
+          >
+            <option value="0">🕒 Online: Mọi lúc</option>
+            <option value="1">⚡ Online trong 1h qua</option>
+            <option value="6">🔥 Online trong 6h qua</option>
+            <option value="24">📅 Online 24h qua</option>
+            <option value="72">Online 3 ngày qua</option>
+          </select>
+
+          <select
+            value={minReplyScore}
+            onChange={(e) => {
+              setPreset("");
+              setMinReplyScore(e.target.value);
+            }}
+            className="rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs text-emerald-900 font-semibold"
+          >
+            <option value="0">💬 Độ dễ rep: Mọi mức</option>
+            <option value="45">💬 Dễ rep ≥ 45%</option>
+            <option value="65">💬 Rất dễ rep ≥ 65%</option>
+          </select>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hasBio}
+              onChange={(e) => setHasBio(e.target.checked)}
+              className="accent-emerald-600"
+            />
+            Có viết Bio
+          </label>
+
           <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
             <input
               type="checkbox"
@@ -501,18 +574,32 @@ export function LeadsTab({
                   className="hover:bg-sky-50/60 cursor-pointer transition"
                 >
                   <td className="px-3 py-2.5 font-mono text-slate-400">{idx + 1}</td>
-                  <td className="px-3 py-2.5 whitespace-nowrap">
-                    <span
-                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-extrabold font-mono ${
-                        l.lead_score >= 65
+                  <td className="px-3 py-2.5 whitespace-nowrap space-y-1">
+                    <div>
+                      <span
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-extrabold font-mono ${l.lead_score >= 65
                           ? "bg-rose-100 text-rose-700 border border-rose-200"
                           : l.lead_score >= 42
                             ? "bg-amber-100 text-amber-800 border border-amber-200"
                             : "bg-emerald-100 text-emerald-700 border border-emerald-200"
-                      }`}
-                    >
-                      {l.lead_score}đ · {l.tier_label}
-                    </span>
+                          }`}
+                      >
+                        {l.lead_score}đ · {l.tier_label}
+                      </span>
+                    </div>
+                    {typeof l.reply_score === "number" && (
+                      <div
+                        title={l.reply_reasons || "Điểm ước tính khả năng nhắn lại"}
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-bold font-mono ${l.reply_score >= 65
+                          ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                          : l.reply_score >= 45
+                            ? "bg-sky-100 text-sky-800 border border-sky-200"
+                            : "bg-slate-100 text-slate-600"
+                          }`}
+                      >
+                        💬 {l.reply_score}% dễ rep
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2.5">
                     <LevelBadge level={l.gifter_level} />
@@ -594,14 +681,9 @@ export function LeadsTab({
                     <input
                       type="checkbox"
                       checked={Boolean(l.contacted)}
-                      onChange={(e) => toggleContacted(l, e.target.checked)}
+                      onChange={(e) => toggleContacted(l.user_id, e.target.checked)}
                       className="accent-emerald-600 w-4 h-4 cursor-pointer"
                     />
-                    {l.contacted && l.contacted_by && (
-                      <div className="text-[10px] font-bold text-emerald-700 mt-0.5">
-                        @{l.contacted_by}
-                      </div>
-                    )}
                   </td>
                 </tr>
               ))
@@ -621,6 +703,11 @@ export function LeadsTab({
           min_coins: Number(minCoins) || 0,
           min_idols: Number(minIdols) || 0,
           min_days: Number(minDays) || 0,
+          max_followers: Number(maxFollowers) > 0 ? Number(maxFollowers) : null,
+          active_within_hours: Number(activeWithinHours) || 0,
+          min_reply_score: Number(minReplyScore) || 0,
+          has_bio: hasBio,
+          sort_by: sortBy,
           min_level: onlyLv2127 ? 21 : null,
           max_level: onlyLv2127 ? 27 : null,
           only_public: onlyPublic,

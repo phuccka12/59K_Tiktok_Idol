@@ -38,7 +38,6 @@ export function UsersTab({
   const [onlyToday, setOnlyToday] = useState(false);
   const [hasContact, setHasContact] = useState(false);
   const [country, setCountry] = useState("");
-  const [sortBy, setSortBy] = useState("newest");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [users, setUsers] = useState<CrawledUser[]>([]);
   const [loading, setLoading] = useState(true);
@@ -54,9 +53,8 @@ export function UsersTab({
     if (onlyToday) p.set("only_today", "true");
     if (hasContact) p.set("has_contact", "true");
     if (country) p.set("country", country);
-    if (sortBy) p.set("sort_by", sortBy);
     return p.toString();
-  }, [search, contacted, onlyToday, hasContact, country, sortBy]);
+  }, [search, contacted, onlyToday, hasContact, country]);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -126,30 +124,18 @@ export function UsersTab({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="🔍 Tìm user, bio, idol..."
-            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-48"
+            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-52"
           />
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="rounded-xl border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-xs text-sky-800 font-bold"
-            title="Sắp xếp danh sách user"
-          >
-            <option value="newest">🆕 Mới bắt nhất</option>
-            <option value="level">⭐ Cấp cao nhất</option>
-            <option value="coins">🪙 Đập xu nhiều nhất</option>
-            <option value="followers">👥 Follower cao nhất</option>
-          </select>
           <CountryQuickChips value={country} onChange={setCountry} />
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
-              showMoreFilters || activeExtraCount > 0
-                ? "bg-sky-50 border-sky-300 text-sky-800"
-                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
+              ? "bg-sky-50 border-sky-300 text-sky-800"
+              : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+              }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             Bộ lọc{activeExtraCount > 0 ? ` (${activeExtraCount})` : ""}
@@ -275,9 +261,8 @@ export function UsersTab({
                 <tr
                   key={u.user_id}
                   onClick={() => onSelectGifter(u.user_id)}
-                  className={`hover:bg-sky-50/60 cursor-pointer transition ${
-                    u.contacted ? "bg-slate-50/70 opacity-70" : ""
-                  }`}
+                  className={`hover:bg-sky-50/60 cursor-pointer transition ${u.contacted ? "bg-slate-50/70 opacity-70" : ""
+                    }`}
                 >
                   <td className="px-3 py-2.5 font-mono text-slate-400">{idx + 1}</td>
                   <td className="px-3 py-2.5">
@@ -364,11 +349,6 @@ export function UsersTab({
                       onChange={(e) => updateCrm(u.user_id, e.target.checked, null)}
                       className="accent-emerald-600 w-4 h-4 cursor-pointer"
                     />
-                    {u.contacted && u.contacted_by && (
-                      <div className="text-[10px] font-bold text-emerald-700 mt-0.5">
-                        @{u.contacted_by}
-                      </div>
-                    )}
                   </td>
                   <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                     <input

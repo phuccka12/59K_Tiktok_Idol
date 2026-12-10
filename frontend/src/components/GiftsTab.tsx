@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal, FileSpreadsheet, CheckCircle2 } from "lucide-react";
+import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal, FileSpreadsheet } from "lucide-react";
 import { apiFetch, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
 import type { RecentGift, TopGifter } from "@/lib/types";
 import {
@@ -111,28 +111,6 @@ export function GiftsTab({
     window.location.href = `/api/export/${endpoint}${qs ? `?${qs}` : ""}`;
   }
 
-  async function toggleGifterContacted(g: TopGifter) {
-    const next = !Boolean(g.contacted);
-    try {
-      await apiFetch(`/api/users/${encodeURIComponent(g.user_id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          contacted: next,
-          username: g.username,
-          nickname: g.nickname,
-          profile_url: g.profile_url,
-        }),
-      });
-      setTopGifters((prev) =>
-        prev.map((item) =>
-          item.user_id === g.user_id ? { ...item, contacted: next } : item
-        )
-      );
-    } catch {
-      // ignore
-    }
-  }
-
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm space-y-3.5">
       {/* Clean Primary Bar */}
@@ -150,11 +128,10 @@ export function GiftsTab({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
-              showMoreFilters || activeExtraCount > 0
-                ? "bg-sky-50 border-sky-300 text-sky-800"
-                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
+              ? "bg-sky-50 border-sky-300 text-sky-800"
+              : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+              }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             Bộ lọc{activeExtraCount > 0 ? ` (${activeExtraCount})` : ""}
@@ -309,29 +286,10 @@ export function GiftsTab({
                               </span>
                               <LevelBadge level={g.gifter_level} />
                               <CountryBadge country={g.detected_country} />
-                              {Boolean(g.contacted) && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700"
-                                  title={g.contacted_by ? `Đã nhắn bởi @${g.contacted_by}` : "Đã nhắn"}
-                                >
-                                  ✓ Đã nhắn{g.contacted_by ? ` (${g.contacted_by})` : ""}
-                                </span>
-                              )}
                               <span
                                 className="inline-flex items-center gap-0.5"
                                 onClick={(e) => e.stopPropagation()}
                               >
-                                <button
-                                  onClick={() => toggleGifterContacted(g)}
-                                  title={Boolean(g.contacted) ? "Bỏ đánh dấu Đã nhắn" : "Đánh dấu Đã nhắn"}
-                                  className={`p-1 rounded cursor-pointer ${
-                                    Boolean(g.contacted)
-                                      ? "text-emerald-600 hover:bg-emerald-100"
-                                      : "text-slate-400 hover:bg-slate-200 hover:text-emerald-600"
-                                  }`}
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                </button>
                                 <button
                                   onClick={() => onCopy(`@${g.username}`)}
                                   title="Copy @username"
@@ -397,9 +355,8 @@ export function GiftsTab({
                   <div
                     key={`${g.user_id}-${g.sent_at}-${i}`}
                     onClick={() => onSelectGifter(g.user_id)}
-                    className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-sky-50/60 cursor-pointer transition ${
-                      isBig ? "bg-amber-50/60" : ""
-                    }`}
+                    className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-sky-50/60 cursor-pointer transition ${isBig ? "bg-amber-50/60" : ""
+                      }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <UserAvatar username={g.username} avatarUrl={g.avatar_url} />
@@ -413,11 +370,10 @@ export function GiftsTab({
                         </div>
                         <div className="flex items-center gap-1.5 mt-1 text-[11px] flex-wrap">
                           <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${
-                              isBig
-                                ? "bg-amber-100 border-amber-300 text-amber-800 font-semibold"
-                                : "bg-slate-100 border-slate-200 text-slate-700"
-                            }`}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${isBig
+                              ? "bg-amber-100 border-amber-300 text-amber-800 font-semibold"
+                              : "bg-slate-100 border-slate-200 text-slate-700"
+                              }`}
                           >
                             {g.gift_icon_url ? (
                               // eslint-disable-next-line @next/next/no-img-element

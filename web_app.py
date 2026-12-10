@@ -1334,6 +1334,10 @@ async def get_potential_leads(
     min_coins: int = Query(default=0),
     min_idols: int = Query(default=0),
     min_days: int = Query(default=0),
+    max_followers: Optional[int] = Query(default=None),
+    active_within_hours: int = Query(default=0),
+    has_bio: bool = Query(default=False),
+    min_reply_score: int = Query(default=0),
     only_public: bool = Query(default=False),
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
@@ -1352,6 +1356,10 @@ async def get_potential_leads(
             min_coins=min_coins,
             min_idols=min_idols,
             min_days=min_days,
+            max_followers=max_followers,
+            active_within_hours=active_within_hours,
+            has_bio=has_bio,
+            min_reply_score=min_reply_score,
             only_public=only_public,
             tier=tier,
             only_uncontacted=only_uncontacted,
@@ -1374,11 +1382,16 @@ async def export_leads_csv(
     min_coins: int = Query(default=0),
     min_idols: int = Query(default=0),
     min_days: int = Query(default=0),
+    max_followers: Optional[int] = Query(default=None),
+    active_within_hours: int = Query(default=0),
+    has_bio: bool = Query(default=False),
+    min_reply_score: int = Query(default=0),
     only_public: bool = Query(default=False),
     tier: str = Query(default="all"),
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
     country: str = Query(default=""),
+    sort_by: str = Query(default="score"),
 ) -> Response:
     st = _open_storage()
     try:
@@ -1390,20 +1403,25 @@ async def export_leads_csv(
             min_coins=min_coins,
             min_idols=min_idols,
             min_days=min_days,
+            max_followers=max_followers,
+            active_within_hours=active_within_hours,
+            has_bio=has_bio,
+            min_reply_score=min_reply_score,
             only_public=only_public,
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
+            sort_by=sort_by,
             limit=500,
         )
     finally:
         st.close()
     rows = _filter_by_country(rows, country)
     cols = [
-        "lead_score", "tier_label", "lead_reasons", "user_id", "username", "nickname",
+        "reply_score", "reply_reasons", "lead_score", "tier_label", "lead_reasons", "user_id", "username", "nickname",
         "gifter_level", "effective_coins", "est_usd", "period_gifts", "idol_count", "active_days",
         "gifts_summary", "biggest_gift",
-        "nationality_status", "detected_country", "privacy_status", "contact_in_bio",
+        "nationality_status", "detected_country", "privacy_status", "follower_count", "contact_in_bio",
         "bio", "contacted", "note", "idols", "profile_url", "last_active",
     ]
     buf = io.StringIO()
@@ -1710,10 +1728,15 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
             min_coins=int(filters.get("min_coins") or 0),
             min_idols=int(filters.get("min_idols") or 0),
             min_days=int(filters.get("min_days") or 0),
+            max_followers=filters.get("max_followers"),
+            active_within_hours=int(filters.get("active_within_hours") or 0),
+            has_bio=bool(filters.get("has_bio")),
+            min_reply_score=int(filters.get("min_reply_score") or 0),
             only_public=bool(filters.get("only_public")),
             tier=str(filters.get("tier") or "all"),
             only_uncontacted=bool(filters.get("only_uncontacted")),
             has_contact=bool(filters.get("has_contact")),
+            sort_by=str(filters.get("sort_by") or "score"),
             limit=500,
         )
         rows = _filter_by_country(rows, str(filters.get("country") or ""))
