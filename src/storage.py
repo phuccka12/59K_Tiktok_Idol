@@ -24,16 +24,69 @@ def _merge_csv_tokens(existing: str, new_val: str) -> str:
     return ", ".join(tokens)
 
 
-def _period_to_since_iso(period: str) -> Optional[str]:
+def _normalize_bound(raw: Optional[str], *, is_end: bool) -> Optional[str]:
+    val = (raw or "").strip()
+    if not val:
+        return None
+    val = val.replace(" ", "T")
+    if len(val) == 10:
+        return f"{val}T23:59:59~" if is_end else f"{val}T00:00:00"
+    if len(val) == 16:
+        return f"{val}:59~" if is_end else f"{val}:00"
+    if len(val) == 19:
+        return f"{val}~" if is_end else val
+    return val
+
+
+def _resolve_time_bounds(
+    period: str = "all",
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    since = _normalize_bound(date_from, is_end=False)
+    until = _normalize_bound(date_to, is_end=True)
+    if since or until:
+        return since, until
+
     p = (period or "all").strip().lower()
     now = datetime.now()
+    if p == "1h":
+        return (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S"), None
+    if p == "6h":
+        return (now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S"), None
+    if p == "24h":
+        return (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S"), None
     if p == "today":
-        return now.strftime("%Y-%m-%dT00:00:00")
+        day = now.strftime("%Y-%m-%d")
+        return f"{day}T00:00:00", f"{day}T23:59:59~"
+    if p == "yesterday":
+        day = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        return f"{day}T00:00:00", f"{day}T23:59:59~"
+    if p == "3d":
+        return (now - timedelta(days=3)).strftime("%Y-%m-%dT00:00:00"), None
     if p == "week":
-        return (now - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00")
+        return (now - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00"), None
     if p == "month":
-        return (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00")
-    return None
+        return (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00"), None
+    return None, None
+
+
+def _in_time_bounds(ts: str, since_iso: Optional[str], until_iso: Optional[str]) -> bool:
+    if not since_iso and not until_iso:
+        return True
+    val = (ts or "").strip()
+    if not val:
+        return False
+    if since_iso and val < since_iso:
+        return False
+    if until_iso and val > until_iso:
+        return False
+    return True
+
+
+def _period_to_since_iso(period: str) -> Optional[str]:
+    since, _ = _resolve_time_bounds(period=period)
+    return since
 
 
 _MIGRATION_COLUMNS: list[tuple[str, str]] = [
@@ -353,6 +406,7 @@ class ProfileStorage:
         self,
         user_ids: list[str],
         since_iso: Optional[str] = None,
+        until_iso: Optional[str] = None,
     ) -> dict[str, dict]:
         """Gom nhóm các món quà từng user đã tặng trong 1 truy vấn batch (tránh N+1 query)."""
         clean_ids = list(dict.fromkeys(uid for uid in user_ids if uid))
@@ -365,10 +419,14 @@ class ProfileStorage:
             chunk = clean_ids[i : i + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             params: list = list(chunk)
-            time_clause = ""
+            time_clauses: list[str] = []
             if since_iso:
-                time_clause = " AND sent_at >= ?"
+                time_clauses.append("sent_at >= ?")
                 params.append(since_iso)
+            if until_iso:
+                time_clauses.append("sent_at <= ?")
+                params.append(until_iso)
+            time_clause = (" AND " + " AND ".join(time_clauses)) if time_clauses else ""
 
             rows = self._conn.execute(
                 f"""
@@ -509,11 +567,21 @@ class ProfileStorage:
         self,
         search: str = "",
         contacted_by: str = "",
+        period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         limit: int = 300,
     ) -> list[dict]:
         """Danh sách toàn bộ user/đại gia đã được đánh dấu Đã nhắn tin (ai nhắn, nhắn lúc nào, ghi chú)."""
         clauses = ["c.contacted = 1"]
         params: list = []
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        if since_iso:
+            clauses.append("c.contacted_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("c.contacted_at <= ?")
+            params.append(until_iso)
         if contacted_by and contacted_by.lower() != "all":
             clauses.append("LOWER(c.contacted_by) = ?")
             params.append(contacted_by.strip().lower())
@@ -710,10 +778,20 @@ class ProfileStorage:
         region_mode: str = "all",
         min_level: Optional[int] = None,
         max_level: Optional[int] = None,
+        period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
 
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        if since_iso:
+            clauses.append("g.sent_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("g.sent_at <= ?")
+            params.append(until_iso)
         if idol_username:
             clauses.append("LOWER(g.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
@@ -757,18 +835,24 @@ class ProfileStorage:
         min_level: Optional[int] = None,
         max_level: Optional[int] = None,
         period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> list[dict]:
         """
         Xếp hạng tổng xu & số quà của từng người đập trực tiếp.
-        period: 'all' | 'today' | 'week' (7 ngày) | 'month' (30 ngày)
+        period: 'all' | '1h' | '6h' | '24h' | 'today' | 'yesterday' | '3d' | 'week' | 'month'
+        date_from / date_to: mốc thời gian tùy chỉnh (YYYY-MM-DD hoặc YYYY-MM-DDTHH:MM)
         """
         clauses: list[str] = []
         params: list = []
 
-        since_iso = _period_to_since_iso(period)
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         if since_iso:
             clauses.append("g.sent_at >= ?")
             params.append(since_iso)
+        if until_iso:
+            clauses.append("g.sent_at <= ?")
+            params.append(until_iso)
         if idol_username:
             clauses.append("LOWER(g.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
@@ -827,6 +911,7 @@ class ProfileStorage:
         breakdowns = self._fetch_gift_breakdowns(
             [item["user_id"] for item in result],
             since_iso=since_iso,
+            until_iso=until_iso,
         )
         for item in result:
             bd = breakdowns.get(item["user_id"])
@@ -914,9 +999,19 @@ class ProfileStorage:
         idol_username: Optional[str] = None,
         min_score: int = 0,
         region_mode: str = "all",
+        period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        if since_iso:
+            clauses.append("rs.updated_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("rs.updated_at <= ?")
+            params.append(until_iso)
         if idol_username:
             clauses.append("LOWER(rs.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
@@ -967,10 +1062,27 @@ class ProfileStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def fetch_idol_rankings(self, limit: int = 100) -> list[dict]:
+    def fetch_idol_rankings(
+        self,
+        limit: int = 100,
+        period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> list[dict]:
         """Bảng xếp hạng các phòng Idol thu nhiều xu/quà nhất (kiểu TikLeap / TikRadar)."""
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        time_clauses: list[str] = []
+        time_params: list = []
+        if since_iso:
+            time_clauses.append("sent_at >= ?")
+            time_params.append(since_iso)
+        if until_iso:
+            time_clauses.append("sent_at <= ?")
+            time_params.append(until_iso)
+        where_sql = f"WHERE {' AND '.join(time_clauses)}" if time_clauses else ""
+
         rows = self._conn.execute(
-            """
+            f"""
             SELECT
                 idol_username,
                 COUNT(*) AS total_drops,
@@ -980,11 +1092,12 @@ class ProfileStorage:
                 ROUND(COALESCE(SUM(total_coins), 0) * 0.005, 2) AS est_usd,
                 MAX(sent_at) AS last_gift_at
             FROM gifts
+            {where_sql}
             GROUP BY idol_username
             ORDER BY total_coins DESC, unique_gifters DESC
             LIMIT ?
             """,
-            (max(1, min(limit, 200)),),
+            (*time_params, max(1, min(limit, 200))),
         ).fetchall()
 
         result: list[dict] = [dict(r) for r in rows]
@@ -993,6 +1106,12 @@ class ProfileStorage:
 
         idol_names = [item["idol_username"] for item in result]
         placeholders = ",".join("?" for _ in idol_names)
+        top_where = f"WHERE idol_username IN ({placeholders})"
+        top_params: list = list(idol_names)
+        if time_clauses:
+            top_where += " AND " + " AND ".join(time_clauses)
+            top_params.extend(time_params)
+
         top_rows = self._conn.execute(
             f"""
             SELECT idol_username, username, coins
@@ -1003,12 +1122,12 @@ class ProfileStorage:
                     SUM(total_coins) AS coins,
                     ROW_NUMBER() OVER (PARTITION BY idol_username ORDER BY SUM(total_coins) DESC) AS rn
                 FROM gifts
-                WHERE idol_username IN ({placeholders})
+                {top_where}
                 GROUP BY idol_username, user_id
             )
             WHERE rn = 1
             """,
-            idol_names,
+            top_params,
         ).fetchall()
         top_map = {r["idol_username"]: r for r in top_rows}
 
@@ -1292,6 +1411,8 @@ class ProfileStorage:
         self,
         *,
         period: str = "month",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         region_mode: str = "foreign_strict",
         min_level: Optional[int] = None,
         max_level: Optional[int] = None,
@@ -1311,13 +1432,20 @@ class ProfileStorage:
     ) -> list[dict]:
         """
         Tổng hợp và chấm điểm 'Khách hàng tiềm năng' (0-100 điểm) từ bảng users + gifts + room_supporters
-        theo khoảng thời gian tuần / tháng / toàn thời gian.
+        theo khoảng thời gian tuần / tháng / tùy chọn từ ngày đến ngày.
         """
-        since_iso = _period_to_since_iso(period)
-        gift_where = "WHERE sent_at >= ?" if since_iso else ""
-        gift_params = [since_iso] if since_iso else []
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        gift_clauses: list[str] = []
+        gift_params: list = []
+        if since_iso:
+            gift_clauses.append("sent_at >= ?")
+            gift_params.append(since_iso)
+        if until_iso:
+            gift_clauses.append("sent_at <= ?")
+            gift_params.append(until_iso)
+        gift_where = f"WHERE {' AND '.join(gift_clauses)}" if gift_clauses else ""
 
-        # 1. Gom tổng donate theo user_id trong kỳ (tuần / tháng / all)
+        # 1. Gom tổng donate theo user_id trong kỳ (tuần / tháng / tùy chọn / all)
         gift_map: dict[str, dict] = {}
         for r in self._conn.execute(
             f"""
@@ -1346,9 +1474,19 @@ class ProfileStorage:
             gift_map[r["user_id"]] = dict(r)
 
         # 2. Gom điểm phòng cao nhất từ room_supporters (đại gia đập trước khi tool vào)
+        sup_clauses: list[str] = []
+        sup_params: list = []
+        if since_iso:
+            sup_clauses.append("updated_at >= ?")
+            sup_params.append(since_iso)
+        if until_iso:
+            sup_clauses.append("updated_at <= ?")
+            sup_params.append(until_iso)
+        sup_where = f"WHERE {' AND '.join(sup_clauses)}" if sup_clauses else ""
+
         sup_map: dict[str, dict] = {}
         for r in self._conn.execute(
-            """
+            f"""
             SELECT
                 user_id,
                 MAX(username) AS username,
@@ -1362,8 +1500,10 @@ class ProfileStorage:
                 MAX(room_score) AS max_room_score,
                 MAX(updated_at) AS updated_at
             FROM room_supporters
+            {sup_where}
             GROUP BY user_id
-            """
+            """,
+            sup_params,
         ).fetchall():
             sup_map[r["user_id"]] = dict(r)
 
@@ -1380,7 +1520,16 @@ class ProfileStorage:
         for r in self._conn.execute("SELECT * FROM crm_contacts").fetchall():
             crm_map[r["user_id"]] = dict(r)
 
-        all_ids = set(user_map.keys()) | set(gift_map.keys()) | set(sup_map.keys())
+        if since_iso or until_iso:
+            user_ids_in_range = {
+                uid
+                for uid, u in user_map.items()
+                if _in_time_bounds(u.get("last_seen_at") or "", since_iso, until_iso)
+                or _in_time_bounds(u.get("first_seen_at") or "", since_iso, until_iso)
+            }
+            all_ids = user_ids_in_range | set(gift_map.keys()) | set(sup_map.keys())
+        else:
+            all_ids = set(user_map.keys()) | set(gift_map.keys()) | set(sup_map.keys())
         leads: list[dict] = []
 
         for uid in all_ids:
@@ -1708,6 +1857,7 @@ class ProfileStorage:
         breakdowns = self._fetch_gift_breakdowns(
             [item["user_id"] for item in top_leads if item["period_coins"] > 0 or item["period_gifts"] > 0],
             since_iso=since_iso,
+            until_iso=until_iso,
         )
         for item in top_leads:
             bd = breakdowns.get(item["user_id"])
@@ -1935,6 +2085,9 @@ class ProfileStorage:
         contacted: Optional[bool] = None,
         has_contact: bool = False,
         date_prefix: Optional[str] = None,
+        period: str = "all",
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         search: Optional[str] = None,
         sort_by: str = "level",
     ) -> list[dict]:
@@ -1961,7 +2114,14 @@ class ProfileStorage:
             params.append(int(bool(contacted)))
         if has_contact:
             clauses.append("COALESCE(u.contact_in_bio, '') != ''")
-        if date_prefix:
+        since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
+        if since_iso:
+            clauses.append("u.first_seen_at >= ?")
+            params.append(since_iso)
+        if until_iso:
+            clauses.append("u.first_seen_at <= ?")
+            params.append(until_iso)
+        if date_prefix and not since_iso and not until_iso:
             clauses.append("u.first_seen_at LIKE ?")
             params.append(f"{date_prefix.strip()}%")
         if search:

@@ -21,8 +21,8 @@ export function ControlPanel({
   onNotify,
 }: ControlPanelProps) {
   const isAdmin = state.current_user?.role === "admin";
-  const [minLevel, setMinLevel] = useState(21);
-  const [maxLevel, setMaxLevel] = useState(27);
+  const [minLevel, setMinLevel] = useState(18);
+  const [maxLevel, setMaxLevel] = useState(50);
   const [regionMode, setRegionMode] = useState("foreign_strict");
   const [maxRooms, setMaxRooms] = useState(5);
   const [roomMaxMinutes, setRoomMaxMinutes] = useState(30);

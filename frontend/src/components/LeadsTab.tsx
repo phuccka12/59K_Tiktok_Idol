@@ -17,6 +17,7 @@ import { loadDmTemplate, renderDmMessage, saveDmTemplate } from "@/lib/dmTemplat
 import type { EnrichStatus, PotentialLead } from "@/lib/types";
 import { CountryBadge, CountryQuickChips, IdolPills, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
+import { DateRangeBar } from "./DateRangeBar";
 
 interface LeadsTabProps {
   canOperate: boolean;
@@ -35,6 +36,8 @@ export function LeadsTab({
 }: LeadsTabProps) {
   const [preset, setPreset] = useState("all");
   const [period, setPeriod] = useState("month");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [tier, setTier] = useState("all");
   const [minIdols, setMinIdols] = useState("0");
   const [minDays, setMinDays] = useState("0");
@@ -79,7 +82,9 @@ export function LeadsTab({
 
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
-    p.set("period", period);
+    if (dateFrom) p.set("date_from", dateFrom);
+    if (dateTo) p.set("date_to", dateTo);
+    p.set("period", dateFrom || dateTo ? "all" : period);
     p.set("tier", tier);
     p.set("region_mode", regionMode);
     p.set("sort_by", sortBy);
@@ -92,8 +97,8 @@ export function LeadsTab({
     if (Number(minReplyScore) > 0) p.set("min_reply_score", minReplyScore);
     if (hasBio) p.set("has_bio", "true");
     if (onlyLv2127) {
-      p.set("min_level", "21");
-      p.set("max_level", "27");
+      p.set("min_level", "18");
+      p.set("max_level", "50");
     }
     if (onlyPublic) p.set("only_public", "true");
     if (onlyUncontacted) p.set("only_uncontacted", "true");
@@ -101,6 +106,8 @@ export function LeadsTab({
     return p.toString();
   }, [
     period,
+    dateFrom,
+    dateTo,
     tier,
     regionMode,
     sortBy,
@@ -157,6 +164,8 @@ export function LeadsTab({
   function applyPreset(name: string) {
     setPreset(name);
     setPeriod("month");
+    setDateFrom("");
+    setDateTo("");
     setTier("all");
     setMinIdols("0");
     setMinDays("0");
@@ -281,6 +290,20 @@ export function LeadsTab({
         </div>
       </div>
 
+      {/* Date / Time Range Bar */}
+      <DateRangeBar
+        period={period}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        defaultPeriod="month"
+        onChange={({ period: nextP, dateFrom: nextF, dateTo: nextT }) => {
+          setPreset("");
+          setPeriod(nextP);
+          setDateFrom(nextF);
+          setDateTo(nextT);
+        }}
+      />
+
       {/* Row 2: Country Quick Chips + Collapsible Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
         <CountryQuickChips value={country} onChange={setCountry} />
@@ -336,20 +359,6 @@ export function LeadsTab({
       {/* Collapsible Advanced Filters */}
       {showMoreFilters && (
         <div className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200/80">
-          <select
-            value={period}
-            onChange={(e) => {
-              setPreset("");
-              setPeriod(e.target.value);
-            }}
-            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 font-medium"
-          >
-            <option value="today">Kỳ: Hôm nay</option>
-            <option value="week">Kỳ: 7 ngày</option>
-            <option value="month">Kỳ: 30 ngày</option>
-            <option value="all">Kỳ: Toàn thời gian</option>
-          </select>
-
           <select
             value={tier}
             onChange={(e) => {
@@ -505,7 +514,7 @@ export function LeadsTab({
               onChange={(e) => setOnlyLv2127(e.target.checked)}
               className="accent-sky-600"
             />
-            Lv.21–27
+            Lv.18–50
           </label>
           <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
             <input
@@ -696,7 +705,9 @@ export function LeadsTab({
         onClose={() => setSheetOpen(false)}
         dataset="leads"
         filters={{
-          period,
+          period: dateFrom || dateTo ? "all" : period,
+          date_from: dateFrom,
+          date_to: dateTo,
           tier,
           region_mode: regionMode,
           country,
@@ -708,8 +719,8 @@ export function LeadsTab({
           min_reply_score: Number(minReplyScore) || 0,
           has_bio: hasBio,
           sort_by: sortBy,
-          min_level: onlyLv2127 ? 21 : null,
-          max_level: onlyLv2127 ? 27 : null,
+          min_level: onlyLv2127 ? 18 : null,
+          max_level: onlyLv2127 ? 50 : null,
           only_public: onlyPublic,
           only_uncontacted: onlyUncontacted,
           has_contact: hasContact,

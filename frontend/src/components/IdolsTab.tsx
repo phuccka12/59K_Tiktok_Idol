@@ -5,6 +5,7 @@ import { Download, ExternalLink } from "lucide-react";
 import { apiFetch, formatNumber } from "@/lib/api";
 import type { IdolRanking, RoomSupporter } from "@/lib/types";
 import { CountryBadge, LevelBadge, UserAvatar } from "./Badges";
+import { DateRangeBar } from "./DateRangeBar";
 
 export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) => void }) {
   const [idols, setIdols] = useState<IdolRanking[]>([]);
@@ -12,23 +13,37 @@ export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) 
   const [idolFilter, setIdolFilter] = useState("");
   const [minScore, setMinScore] = useState("100");
   const [regionMode, setRegionMode] = useState("all");
+  const [period, setPeriod] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+
+  const buildDateQuery = useCallback(() => {
+    const p = new URLSearchParams();
+    if (dateFrom) p.set("date_from", dateFrom);
+    if (dateTo) p.set("date_to", dateTo);
+    if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
+    return p;
+  }, [period, dateFrom, dateTo]);
 
   const loadData = useCallback(async () => {
     try {
-      const p = new URLSearchParams();
-      if (idolFilter.trim()) p.set("idol", idolFilter.trim());
-      if (Number(minScore) > 0) p.set("min_score", minScore);
-      if (regionMode !== "all") p.set("region_mode", regionMode);
+      const pIdols = buildDateQuery();
+      const pSup = buildDateQuery();
+      if (idolFilter.trim()) pSup.set("idol", idolFilter.trim());
+      if (Number(minScore) > 0) pSup.set("min_score", minScore);
+      if (regionMode !== "all") pSup.set("region_mode", regionMode);
+      const qsIdols = pIdols.toString();
+      const qsSup = pSup.toString();
       const [dIdols, dSup] = await Promise.all([
-        apiFetch<{ idols: IdolRanking[] }>("/api/idols/rankings"),
-        apiFetch<{ supporters: RoomSupporter[] }>(`/api/room-supporters?${p.toString()}`),
+        apiFetch<{ idols: IdolRanking[] }>(`/api/idols/rankings${qsIdols ? `?${qsIdols}` : ""}`),
+        apiFetch<{ supporters: RoomSupporter[] }>(`/api/room-supporters${qsSup ? `?${qsSup}` : ""}`),
       ]);
       setIdols(dIdols.idols || []);
       setSupporters(dSup.supporters || []);
     } catch {
       // ignore
     }
-  }, [idolFilter, minScore, regionMode]);
+  }, [buildDateQuery, idolFilter, minScore, regionMode]);
 
   useEffect(() => {
     const t = setTimeout(loadData, 160);
@@ -68,18 +83,41 @@ export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) 
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => (window.location.href = "/api/export/idols-csv")}
+            onClick={() => {
+              const qs = buildDateQuery().toString();
+              window.location.href = `/api/export/idols-csv${qs ? `?${qs}` : ""}`;
+            }}
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-bold text-amber-800 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> CSV Xếp Hạng Idol
           </button>
           <button
-            onClick={() => (window.location.href = `/api/export/supporters-csv?min_score=${minScore}`)}
+            onClick={() => {
+              const p = buildDateQuery();
+              if (Number(minScore) > 0) p.set("min_score", minScore);
+              if (idolFilter.trim()) p.set("idol", idolFilter.trim());
+              if (regionMode !== "all") p.set("region_mode", regionMode);
+              window.location.href = `/api/export/supporters-csv?${p.toString()}`;
+            }}
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-xs font-bold text-sky-800 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> CSV Top Phòng
           </button>
         </div>
+      </div>
+
+      <div className="mb-4">
+        <DateRangeBar
+          period={period}
+          dateFrom={dateFrom}
+          dateTo={dateTo}
+          defaultPeriod="all"
+          onChange={({ period: nextP, dateFrom: nextF, dateTo: nextT }) => {
+            setPeriod(nextP);
+            setDateFrom(nextF);
+            setDateTo(nextT);
+          }}
+        />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">

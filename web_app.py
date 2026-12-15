@@ -61,15 +61,15 @@ app.add_middleware(
 
 class CrawlStartRequest(BaseModel):
     links: str = ""
-    min_level: int = 21
-    max_level: int = 27
+    min_level: int = 18
+    max_level: int = 50
     region_mode: str = "foreign_strict"
     verified_public_only: bool = True
     auto_pk: bool = True
     watch_clipboard: bool = True
     continuous_rotate: bool = True
     room_max_minutes: int = 30
-    max_rooms: int = 5
+    max_rooms: int = 8
     sign_api_key: str = ""
 
 
@@ -229,6 +229,7 @@ class CrawlerManager:
             min_level=req.min_level,
             max_level=req.max_level,
             output_dir=OUTPUT_DIR,
+            db_name=DEFAULT_DB.name,
             sign_api_key=api_key or None,
             enrich_profile=True,
             auto_pk=req.auto_pk,
@@ -945,6 +946,9 @@ def _query_filtered_users(
     contacted: str = "all",
     has_contact: bool = False,
     only_today: bool = False,
+    period: str = "all",
+    date_from: str = "",
+    date_to: str = "",
     min_level: Optional[int] = None,
     max_level: Optional[int] = None,
     country: str = "",
@@ -965,6 +969,9 @@ def _query_filtered_users(
             contacted=contacted_bool,
             has_contact=has_contact,
             date_prefix=date_prefix,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
             search=search or None,
             sort_by=sort_by,
         )
@@ -997,6 +1004,9 @@ async def list_users(
     contacted: str = Query(default="all"),
     has_contact: bool = Query(default=False),
     only_today: bool = Query(default=False),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     country: str = Query(default=""),
@@ -1007,6 +1017,9 @@ async def list_users(
         contacted=contacted,
         has_contact=has_contact,
         only_today=only_today,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
         min_level=min_level,
         max_level=max_level,
         country=country,
@@ -1040,11 +1053,21 @@ async def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request)
 async def list_contacted_users(
     search: str = Query(default=""),
     contacted_by: str = Query(default="all"),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     limit: int = Query(default=300),
 ) -> dict:
     st = _open_storage()
     try:
-        rows = st.fetch_contacted_history(search=search, contacted_by=contacted_by, limit=limit)
+        rows = st.fetch_contacted_history(
+            search=search,
+            contacted_by=contacted_by,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            limit=limit,
+        )
         senders = [
             str(r["contacted_by"])
             for r in st._conn.execute(
@@ -1060,10 +1083,20 @@ async def list_contacted_users(
 async def export_contacted_csv(
     search: str = Query(default=""),
     contacted_by: str = Query(default="all"),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
     try:
-        rows = st.fetch_contacted_history(search=search, contacted_by=contacted_by, limit=500)
+        rows = st.fetch_contacted_history(
+            search=search,
+            contacted_by=contacted_by,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            limit=500,
+        )
     finally:
         st.close()
     cols = [
@@ -1102,6 +1135,8 @@ async def get_top_gifters(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     country: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
@@ -1114,6 +1149,8 @@ async def get_top_gifters(
             min_level=min_level,
             max_level=max_level,
             period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1129,6 +1166,9 @@ async def get_recent_gifts(
     region_mode: str = Query(default="all"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     country: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
@@ -1140,6 +1180,9 @@ async def get_recent_gifts(
             region_mode=region_mode,
             min_level=min_level,
             max_level=max_level,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1155,6 +1198,8 @@ async def export_top_gifters_csv(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     country: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
@@ -1167,6 +1212,8 @@ async def export_top_gifters_csv(
             min_level=min_level,
             max_level=max_level,
             period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1195,6 +1242,9 @@ async def export_recent_gifts_csv(
     region_mode: str = Query(default="all"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     country: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
@@ -1206,6 +1256,9 @@ async def export_recent_gifts_csv(
             region_mode=region_mode,
             min_level=min_level,
             max_level=max_level,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1240,10 +1293,20 @@ async def get_gifter_profile(user_id: str) -> dict:
 
 
 @app.get("/api/idols/rankings")
-async def get_idol_rankings(limit: int = Query(default=100)) -> dict:
+async def get_idol_rankings(
+    limit: int = Query(default=100),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+) -> dict:
     st = _open_storage()
     try:
-        rows = st.fetch_idol_rankings(limit=limit)
+        rows = st.fetch_idol_rankings(
+            limit=limit,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
+        )
     finally:
         st.close()
     return {"total": len(rows), "idols": rows}
@@ -1255,6 +1318,9 @@ async def get_room_supporters(
     idol: str = Query(default=""),
     min_score: int = Query(default=0),
     region_mode: str = Query(default="all"),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
     try:
@@ -1263,6 +1329,9 @@ async def get_room_supporters(
             idol_username=idol or None,
             min_score=min_score,
             region_mode=region_mode,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1270,10 +1339,19 @@ async def get_room_supporters(
 
 
 @app.get("/api/export/idols-csv")
-async def export_idols_csv() -> Response:
+async def export_idols_csv(
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+) -> Response:
     st = _open_storage()
     try:
-        rows = st.fetch_idol_rankings(limit=200)
+        rows = st.fetch_idol_rankings(
+            limit=200,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
+        )
     finally:
         st.close()
     cols = [
@@ -1297,6 +1375,9 @@ async def export_supporters_csv(
     idol: str = Query(default=""),
     min_score: int = Query(default=0),
     region_mode: str = Query(default="all"),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
 ) -> Response:
     st = _open_storage()
     try:
@@ -1305,6 +1386,9 @@ async def export_supporters_csv(
             idol_username=idol or None,
             min_score=min_score,
             region_mode=region_mode,
+            period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
         )
     finally:
         st.close()
@@ -1328,6 +1412,8 @@ async def export_supporters_csv(
 @app.get("/api/leads")
 async def get_potential_leads(
     period: str = Query(default="month"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     region_mode: str = Query(default="foreign_strict"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
@@ -1350,6 +1436,8 @@ async def get_potential_leads(
     try:
         rows = st.fetch_potential_leads(
             period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
             region_mode=region_mode,
             min_level=min_level,
             max_level=max_level,
@@ -1376,6 +1464,8 @@ async def get_potential_leads(
 @app.get("/api/export/leads-csv")
 async def export_leads_csv(
     period: str = Query(default="month"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     region_mode: str = Query(default="foreign_strict"),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
@@ -1397,6 +1487,8 @@ async def export_leads_csv(
     try:
         rows = st.fetch_potential_leads(
             period=period,
+            date_from=date_from or None,
+            date_to=date_to or None,
             region_mode=region_mode,
             min_level=min_level,
             max_level=max_level,
@@ -1443,6 +1535,9 @@ async def export_download(
     contacted: str = Query(default="all"),
     has_contact: bool = Query(default=False),
     only_today: bool = Query(default=False),
+    period: str = Query(default="all"),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     country: str = Query(default=""),
@@ -1452,6 +1547,9 @@ async def export_download(
         contacted=contacted,
         has_contact=has_contact,
         only_today=only_today,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
         min_level=min_level,
         max_level=max_level,
         country=country,
@@ -1653,6 +1751,9 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
                 contacted=str(filters.get("contacted") or "all"),
                 has_contact=bool(filters.get("has_contact")),
                 only_today=bool(filters.get("only_today")),
+                period=str(filters.get("period") or "all"),
+                date_from=str(filters.get("date_from") or ""),
+                date_to=str(filters.get("date_to") or ""),
                 min_level=filters.get("min_level"),
                 max_level=filters.get("max_level"),
                 country=str(filters.get("country") or ""),
@@ -1693,6 +1794,8 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
                 min_level=filters.get("min_level"),
                 max_level=filters.get("max_level"),
                 period=str(filters.get("period") or "all"),
+                date_from=str(filters.get("date_from") or "") or None,
+                date_to=str(filters.get("date_to") or "") or None,
             )
             rows = _filter_by_country(rows, str(filters.get("country") or ""))
             headers = [
@@ -1722,6 +1825,8 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
         # Default: leads
         rows = st.fetch_potential_leads(
             period=str(filters.get("period") or "month"),
+            date_from=str(filters.get("date_from") or "") or None,
+            date_to=str(filters.get("date_to") or "") or None,
             region_mode=str(filters.get("region_mode") or "foreign_strict"),
             min_level=filters.get("min_level"),
             max_level=filters.get("max_level"),

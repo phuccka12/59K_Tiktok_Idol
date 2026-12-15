@@ -5,6 +5,7 @@ import { Download, Copy, ExternalLink, Undo2, CheckCircle2, RefreshCw } from "lu
 import { apiFetch, ApiError, formatNumber } from "@/lib/api";
 import type { ContactedItem } from "@/lib/types";
 import { CountryBadge, IdolPills, LevelBadge, UserAvatar } from "./Badges";
+import { DateRangeBar } from "./DateRangeBar";
 
 interface ContactedTabProps {
   onSelectGifter: (userId: string) => void;
@@ -21,6 +22,9 @@ export function ContactedTab({
 }: ContactedTabProps) {
   const [search, setSearch] = useState("");
   const [sender, setSender] = useState("all");
+  const [period, setPeriod] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [senders, setSenders] = useState<string[]>([]);
   const [items, setItems] = useState<ContactedItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -29,8 +33,11 @@ export function ContactedTab({
     const p = new URLSearchParams();
     if (search.trim()) p.set("search", search.trim());
     if (sender !== "all") p.set("contacted_by", sender);
+    if (dateFrom) p.set("date_from", dateFrom);
+    if (dateTo) p.set("date_to", dateTo);
+    if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
     return p.toString();
-  }, [search, sender]);
+  }, [search, sender, period, dateFrom, dateTo]);
 
   const loadData = useCallback(async () => {
     try {
@@ -123,6 +130,19 @@ export function ContactedTab({
           </button>
         </div>
       </div>
+
+      {/* Date / Time Range Bar */}
+      <DateRangeBar
+        period={period}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        defaultPeriod="all"
+        onChange={({ period: nextP, dateFrom: nextF, dateTo: nextT }) => {
+          setPeriod(nextP);
+          setDateFrom(nextF);
+          setDateTo(nextT);
+        }}
+      />
 
       {/* Table */}
       <div className="overflow-x-auto rounded-2xl border border-slate-200 max-h-[650px]">

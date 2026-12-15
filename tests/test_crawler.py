@@ -906,3 +906,115 @@ def test_auth_login_register_admin_approval_and_rbac(tmp_path: Path, monkeypatch
     assert logs_res.status_code == 200
     assert logs_res.json()["total"] >= 5
     clear_login_rate_limits()
+
+
+def test_date_and_time_range_filtering(tmp_path: Path) -> None:
+    db_path = tmp_path / "date_range_test.db"
+    st = ProfileStorage(db_path)
+    try:
+        # 2 user ở 2 ngày và khung giờ khác nhau
+        st.upsert(
+            UserProfile(
+                user_id="d1",
+                username="dec09_user",
+                nickname="Dec09 🇺🇸",
+                gifter_level=24,
+                nationality_status="foreign_confirmed",
+                detected_country="US",
+                idol_username="idol_a",
+                first_seen_at="2026-12-09T10:30:00+07:00",
+                last_seen_at="2026-12-09T10:30:00+07:00",
+            )
+        )
+        st.upsert(
+            UserProfile(
+                user_id="d2",
+                username="dec10_pm_user",
+                nickname="Dec10 PM 🇯🇵",
+                gifter_level=26,
+                nationality_status="foreign_confirmed",
+                detected_country="JP",
+                idol_username="idol_b",
+                first_seen_at="2026-12-10T15:45:00+07:00",
+                last_seen_at="2026-12-10T15:45:00+07:00",
+            )
+        )
+        # 3 lượt đập quà ở 3 mốc giờ khác nhau
+        st.record_gift(
+            user_id="d1",
+            username="dec09_user",
+            nickname="Dec09 🇺🇸",
+            profile_url="https://www.tiktok.com/@dec09_user",
+            gifter_level=24,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            idol_username="idol_a",
+            gift_id=1,
+            gift_name="Galaxy",
+            repeat_count=1,
+            unit_coins=1000,
+            total_coins=1000,
+            sent_at="2026-12-09T10:30:00+07:00",
+        )
+        st.record_gift(
+            user_id="d2",
+            username="dec10_pm_user",
+            nickname="Dec10 PM 🇯🇵",
+            profile_url="https://www.tiktok.com/@dec10_pm_user",
+            gifter_level=26,
+            nationality_status="foreign_confirmed",
+            detected_country="JP",
+            idol_username="idol_b",
+            gift_id=2,
+            gift_name="Rose",
+            repeat_count=10,
+            unit_coins=1,
+            total_coins=10,
+            sent_at="2026-12-10T09:15:00+07:00",
+        )
+        st.record_gift(
+            user_id="d2",
+            username="dec10_pm_user",
+            nickname="Dec10 PM 🇯🇵",
+            profile_url="https://www.tiktok.com/@dec10_pm_user",
+            gifter_level=26,
+            nationality_status="foreign_confirmed",
+            detected_country="JP",
+            idol_username="idol_b",
+            gift_id=3,
+            gift_name="Lion",
+            repeat_count=1,
+            unit_coins=500,
+            total_coins=500,
+            sent_at="2026-12-10T15:45:00+07:00",
+        )
+
+        # 1. Lọc users theo 1 ngày cụ thể
+        u_dec09 = st.fetch_users(date_from="2026-12-09", date_to="2026-12-09")
+        assert [u["username"] for u in u_dec09] == ["dec09_user"]
+
+        # 2. Lọc top gifters + recent gifts theo khung giờ chính xác (10/12 từ 12:00 đến 18:00)
+        top_pm = st.fetch_top_gifters(date_from="2026-12-10T12:00", date_to="2026-12-10T18:00")
+        assert len(top_pm) == 1
+        assert top_pm[0]["username"] == "dec10_pm_user"
+        assert top_pm[0]["total_coins"] == 500
+
+        rec_am = st.fetch_recent_gifts(date_from="2026-12-10T08:00", date_to="2026-12-10T11:00")
+        assert len(rec_am) == 1
+        assert rec_am[0]["gift_name"] == "Rose"
+
+        # 3. Lọc xếp hạng phòng idol theo ngày
+        idols_09 = st.fetch_idol_rankings(date_from="2026-12-09", date_to="2026-12-09")
+        assert [r["idol_username"] for r in idols_09] == ["idol_a"]
+        assert idols_09[0]["total_coins"] == 1000
+
+        # 4. Lọc leads theo ngày chính xác (không bị trộn user ngày khác)
+        leads_09 = st.fetch_potential_leads(
+            period="all",
+            date_from="2026-12-09",
+            date_to="2026-12-09",
+            region_mode="foreign_strict",
+        )
+        assert [l["username"] for l in leads_09] == ["dec09_user"]
+    finally:
+        st.close()

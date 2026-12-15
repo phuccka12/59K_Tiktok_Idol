@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>ChatTrans AI</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #131c31;
+      --surface-2: #1a2540;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(168, 85, 247, 0.45);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #8b5cf6;
+      --sky: #0ea5e9;
+      --green: #10b981;
+      --rose: #f43f5e;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+    html, body {
+      width: 380px;
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12.5px;
+      overflow: hidden;
+    }
+
+    /* Ultra-slim custom scrollbar */
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.45); }
+
+    /* Header */
+    .header {
+      padding: 12px 14px 10px;
+      background: linear-gradient(135deg, rgba(139, 92, 246, 0.22), rgba(14, 165, 233, 0.16), rgba(244, 63, 94, 0.12));
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #0ea5e9, #8b5cf6, #fe2c55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      box-shadow: 0 4px 12px rgba(139, 92, 246, 0.35);
+    }
+    .brand-name { font-size: 13.5px; font-weight: 800; letter-spacing: -0.01em; line-height: 1.15; }
+    .brand-sub { font-size: 10.5px; color: var(--muted); }
+    .header-right { display: flex; align-items: center; gap: 6px; }
+    .badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .badge-ai { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.32); }
+    .badge-free { background: rgba(14, 165, 233, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.3); }
+    .saved-pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #34d399;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+    .saved-pill.show { opacity: 1; }
+
+    /* Segmented Tabs */
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 4px;
+      padding: 8px 12px 0;
+      background: var(--bg);
+    }
+    .tab-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 7px 6px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+    .tab-btn.active {
+      background: var(--surface);
+      color: #ffffff;
+      border-color: var(--border);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    }
+
+    /* Tab Content Area */
+    .panel {
+      display: none;
+      padding: 10px 12px 12px;
+      max-height: 410px;
+      overflow-y: auto;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel.active { display: flex; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .card-ai {
+      background: linear-gradient(180deg, rgba(139, 92, 246, 0.12), var(--surface) 75%);
+      border-color: rgba(168, 85, 247, 0.28);
+    }
+    .label-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .label { font-size: 10.5px; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .link { font-size: 11px; color: #38bdf8; text-decoration: none; font-weight: 700; }
+    .link:hover { text-decoration: underline; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field-label { font-size: 10.5px; font-weight: 700; color: var(--muted); }
+
+    select, input[type="password"], input[type="text"], textarea {
+      width: 100%;
+      border-radius: 9px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: var(--bg);
+      color: #f8fafc;
+      padding: 7px 9px;
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    select:focus, input:focus, textarea:focus { border-color: #a855f7; }
+    textarea { min-height: 68px; resize: vertical; line-height: 1.45; }
+
+    .input-group { display: flex; gap: 5px; align-items: center; }
+    .key-wrap { position: relative; flex: 1; }
+    .key-wrap input { padding-right: 30px; }
+    .eye-btn {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 13px;
+      padding: 2px;
+    }
+    .eye-btn:hover { color: #fff; }
+
+    .btn-test {
+      border: 1px solid rgba(192, 132, 252, 0.45);
+      background: linear-gradient(135deg, rgba(139, 92, 246, 0.35), rgba(14, 165, 233, 0.28));
+      color: #f8fafc;
+      border-radius: 9px;
+      padding: 7px 11px;
+      font-size: 11.5px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: filter 0.15s ease;
+    }
+    .btn-test:hover { filter: brightness(1.12); }
+    .btn-test:disabled { opacity: 0.6; cursor: wait; }
+
+    /* iOS Pill Switch */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .switch {
+      position: relative;
+      width: 34px;
+      height: 19px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #334155;
+      border-radius: 999px;
+      transition: background 0.2s ease;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 15px;
+      width: 15px;
+      left: 2px;
+      top: 2px;
+      background: #ffffff;
+      border-radius: 50%;
+      transition: transform 0.2s ease;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .switch input:checked + .slider {
+      background: linear-gradient(135deg, #8b5cf6, #0ea5e9);
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(15px);
+    }
+
+    /* Status banner */
+    .status-box {
+      display: none;
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.4;
+      padding: 7px 9px;
+      border-radius: 9px;
+    }
+    .status-box.ok { display: block; background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .status-box.err { display: block; background: rgba(244, 63, 94, 0.14); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.3); }
+    .status-box.info { display: block; background: rgba(14, 165, 233, 0.14); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.3); }
+
+    /* Quick Replies List */
+    .reply-list { display: flex; flex-direction: column; gap: 6px; }
+    .reply-card {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 9px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: #e2e8f0;
+    }
+    .reply-del {
+      border: none;
+      background: transparent;
+      color: #64748b;
+      cursor: pointer;
+      font-size: 12px;
+      padding: 0 3px;
+      flex-shrink: 0;
+    }
+    .reply-del:hover { color: #fb7185; }
+
+    /* Persona Chips */
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: #cbd5e1;
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: #a855f7; color: #fff; }
+
+    /* Shortcut Strip */
+    .footer-keys {
+      padding: 7px 12px 9px;
+      border-top: 1px solid var(--border);
+      background: rgba(19, 28, 49, 0.7);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    kbd {
+      background: var(--bg);
+      border: 1px solid rgba(148, 163, 184, 0.32);
+      border-radius: 5px;
+      padding: 1px 5px;
+      font-size: 10px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <div class="logo">🧠</div>
+      <div>
+        <div class="brand-name">ChatTrans AI</div>
+        <div class="brand-sub">Dịch chat đa quốc gia 2 chiều</div>
+      </div>
+    </div>
+    <div class="header-right">
+      <span id="savedPill" class="saved-pill">✓ Đã lưu</span>
+      <span id="engineBadge" class="badge badge-free">● Free</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="ai">🧠 AI &amp; Dịch</button>
+    <button class="tab-btn" data-tab="more">⚙️ Tùy chỉnh</button>
+  </nav>
+
+  <!-- TAB 1: AI & Translation (Fits 1 screen, zero scroll!) -->
+  <section id="tab-ai" class="panel active">
+    <div class="card card-ai">
+      <div class="label-row">
+        <span class="label">Bộ não Gemini AI</span>
+        <a class="link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Lấy Key miễn phí ↗</a>
+      </div>
+
+      <label class="switch-row">
+        <span>Dịch tự nhiên &amp; gợi ý bằng Gemini AI</span>
+        <span class="switch">
+          <input id="useGemini" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+
+      <div class="input-group">
+        <div class="key-wrap">
+          <input id="geminiApiKey" type="password" placeholder="Dán Gemini API Key (AIzaSy...)..." autocomplete="off" />
+          <button id="toggleEye" class="eye-btn" type="button" title="Hiện / ẩn key">👁</button>
+        </div>
+        <button id="testKeyBtn" class="btn-test" type="button">🧪 Test</button>
+      </div>
+      <div id="testStatus" class="status-box"></div>
+
+      <div class="grid-2">
+        <div class="field">
+          <span class="field-label">Model AI</span>
+          <select id="geminiModel">
+            <option value="auto">✨ Tự chọn Flash nhanh nhất</option>
+            <option value="gemini-2.5-flash">⚡ gemini-2.5-flash</option>
+            <option value="gemini-2.5-flash-lite">🚀 gemini-2.5-flash-lite</option>
+            <option value="gemini-flash-latest">🔄 gemini-flash-latest</option>
+          </select>
+        </div>
+        <div class="field">
+          <span class="field-label">Giọng điệu chat</span>
+          <select id="aiTone">
+            <option value="friendly">😊 Thân thiện</option>
+            <option value="warm">✨ Ngọt ngào</option>
+            <option value="professional">💼 Lịch sự</option>
+            <option value="casual">🔥 Ngắn gọn</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="field">
+        <span class="field-label">Ngôn ngữ gửi cho khách (mặc định)</span>
+        <select id="targetLang">
+          <option value="en">🇺🇸 Tiếng Anh (EN)</option>
+          <option value="es">🇪🇸 Tiếng Tây Ban Nha (ES)</option>
+          <option value="th">🇹🇭 Tiếng Thái (TH)</option>
+          <option value="id">🇮🇩 Tiếng Indonesia (ID)</option>
+          <option value="ja">🇯🇵 Tiếng Nhật (JA)</option>
+          <option value="ko">🇰🇷 Tiếng Hàn (KO)</option>
+          <option value="zh-CN">🇨🇳 Tiếng Trung (ZH)</option>
+          <option value="ar">🇸🇦 Tiếng Ả Rập (AR)</option>
+          <option value="pt">🇧🇷 Tiếng Bồ Đào Nha (PT)</option>
+          <option value="ru">🇷🇺 Tiếng Nga (RU)</option>
+          <option value="fr">🇫🇷 Tiếng Pháp (FR)</option>
+          <option value="de">🇩🇪 Tiếng Đức (DE)</option>
+          <option value="tr">🇹🇷 Tiếng Thổ Nhĩ Kỳ (TR)</option>
+          <option value="tl">🇵🇭 Tiếng Philippines (TL)</option>
+          <option value="ms">🇲🇾 Tiếng Malaysia (MS)</option>
+        </select>
+      </div>
+
+      <label class="switch-row">
+        <span>✨ Tự dịch tin khách trong khung chat</span>
+        <span class="switch">
+          <input id="autoTranslateChat" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>🧠 Dùng Gemini AI dịch cả khung chat (gom 10 tin/lần)</span>
+        <span class="switch">
+          <input id="aiAutoChat" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+    </div>
+  </section>
+
+  <!-- TAB 2: Persona & Display Preferences -->
+  <section id="tab-more" class="panel">
+    <div class="card">
+      <div class="label-row">
+        <span class="label">Bối cảnh / Vai trò của bạn cho AI</span>
+      </div>
+      <div class="chips">
+        <button type="button" class="chip" data-persona="live">🎤 Chăm sóc fan LIVE</button>
+        <button type="button" class="chip" data-persona="sales">💼 Tư vấn / Sale</button>
+        <button type="button" class="chip" data-persona="friend">😊 Bạn bè thân thiện</button>
+      </div>
+      <textarea id="aiPersona" placeholder="Mô tả ngắn cách bạn muốn AI xưng hô & trả lời khách..."></textarea>
+    </div>
+
+    <div class="card">
+      <div class="label-row">
+        <span class="label">🔒 Từ điển khóa từ (Glossary)</span>
+      </div>
+      <textarea id="glossary" style="min-height:52px;" placeholder="Tên riêng / thuật ngữ không dịch sai, VD: StarE, Ruby, PK = PK, xu = coins (cách nhau bằng dấu phẩy hoặc xuống dòng)"></textarea>
+    </div>
+
+    <div class="card">
+      <div class="label-row">
+        <span class="label">Vị trí bảng dịch nổi (mọi tab)</span>
+        <button id="resetPosBtn" type="button" class="chip" title="Đưa bảng về đúng góc đã chọn">↺ Đặt lại</button>
+      </div>
+      <div class="grid-2">
+        <button type="button" class="chip anchor-btn" data-anchor="top-left">↖ Trên - Trái</button>
+        <button type="button" class="chip anchor-btn" data-anchor="top-right">↗ Trên - Phải</button>
+        <button type="button" class="chip anchor-btn" data-anchor="bottom-left">↙ Dưới - Trái</button>
+        <button type="button" class="chip anchor-btn" data-anchor="bottom-right">↘ Dưới - Phải</button>
+      </div>
+      <label class="switch-row">
+        <span>📌 Tự mở sẵn bảng dịch trên mọi tab</span>
+        <span class="switch">
+          <input id="keepDrawerOpen" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="label">Tiện ích trên trang chat</div>
+      <label class="switch-row">
+        <span>👤 Tự nhớ ngôn ngữ riêng cho từng khách</span>
+        <span class="switch">
+          <input id="rememberContactLang" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>⚡ Nút "Dịch ngay" gọn cạnh ô gõ chat</span>
+        <span class="switch">
+          <input id="showInputQuickBtn" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>🎯 Tự đổi ngôn ngữ trả lời theo tiếng khách</span>
+        <span class="switch">
+          <input id="autoAdaptLang" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>🖱️ Hiện popup dịch khi bôi đen chữ</span>
+        <span class="switch">
+          <input id="selectionPopup" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>📌 Hiện thanh nổi mini góc màn hình</span>
+        <span class="switch">
+          <input id="showFloatingDock" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+      <label class="switch-row">
+        <span>💬 Chỉ tự hiện trên trang Chat (TikTok, IG, TG, WA)</span>
+        <span class="switch">
+          <input id="chatSitesOnly" type="checkbox" />
+          <span class="slider"></span>
+        </span>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="label-row">
+        <span class="label">💾 Cache dịch lưu vĩnh viễn</span>
+        <button id="clearCacheBtn" type="button" class="chip" title="Xóa toàn bộ câu đã lưu để dịch mới lại">🗑 Xóa cache</button>
+      </div>
+      <div id="cacheInfo" style="font-size:11.5px;color:#94a3b8;">Đang kiểm tra bộ nhớ cache...</div>
+    </div>
+  </section>
+
+  <footer class="footer-keys">
+    <span><kbd>Alt</kbd>+<kbd>T</kbd> Dịch ô chat</span>
+    <span><kbd>Alt</kbd>+<kbd>Q</kbd> Mở bảng</span>
+    <span>🖱️ Bôi đen để dịch &amp; gợi ý</span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

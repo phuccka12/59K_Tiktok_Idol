@@ -1,4 +1,4 @@
-"use client";
+w"use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -11,6 +11,8 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   Radio,
@@ -57,7 +59,7 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
   },
   users: {
     title: "Danh sách User lọc & CRM",
-    subtitle: "User công khai Lv.21–27 (mặc định mới bắt nhất lên đầu)",
+    subtitle: "User công khai Lv.18–50 (mặc định mới bắt nhất lên đầu)",
   },
   contacted: {
     title: "Lịch sử Khách Đã Nhắn",
@@ -85,7 +87,42 @@ export default function DashboardPage() {
 
   const [activeNav, setActiveNav] = useState<NavId>("gifts");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("tt_studio_sidebar_collapsed");
+      if (saved === "1") setSidebarCollapsed(true);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("tt_studio_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleSidebar]);
 
   const [alertSound, setAlertSound] = useState(true);
   const [whaleThreshold, setWhaleThreshold] = useState(500);
@@ -95,6 +132,18 @@ export default function DashboardPage() {
   const [liveGiftSignal, setLiveGiftSignal] = useState<RecentGift | null>(null);
 
   const [tabCounts, setTabCounts] = useState({ gifts: 0, users: 0, leads: 0 });
+  const handleGiftsCount = useCallback(
+    (c: number) => setTabCounts((p) => (p.gifts === c ? p : { ...p, gifts: c })),
+    []
+  );
+  const handleLeadsCount = useCallback(
+    (c: number) => setTabCounts((p) => (p.leads === c ? p : { ...p, leads: c })),
+    []
+  );
+  const handleUsersCount = useCallback(
+    (c: number) => setTabCounts((p) => (p.users === c ? p : { ...p, users: c })),
+    []
+  );
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
   const [changePwOpen, setChangePwOpen] = useState(false);
@@ -138,11 +187,12 @@ export default function DashboardPage() {
         setLinksText(data.idols_text);
         initialLinksSet.current = true;
       }
-      setTabCounts((prev) => ({
-        ...prev,
-        users: data.stats.db_total || prev.users,
-        gifts: data.stats.unique_gifters || prev.gifts,
-      }));
+      setTabCounts((prev) => {
+        const nextUsers = data.stats.db_total || prev.users;
+        const nextGifts = data.stats.unique_gifters || prev.gifts;
+        if (prev.users === nextUsers && prev.gifts === nextGifts) return prev;
+        return { ...prev, users: nextUsers, gifts: nextGifts };
+      });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
@@ -214,8 +264,8 @@ export default function DashboardPage() {
           method: "POST",
           body: JSON.stringify({
             links: linksText,
-            min_level: 21,
-            max_level: 27,
+            min_level: 18,
+            max_level: 50,
             region_mode: "foreign_strict",
             verified_public_only: true,
             auto_pk: true,
@@ -333,12 +383,22 @@ export default function DashboardPage() {
             <div className="text-[10.5px] text-slate-400 font-medium">Live Analytics &amp; CRM</div>
           </div>
         </div>
-        <button
-          onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={toggleSidebar}
+            title="Ẩn thanh bên (Ctrl+B)"
+            aria-label="Ẩn thanh bên"
+            className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Navigation Links */}
@@ -480,9 +540,13 @@ export default function DashboardPage() {
 
   return (
     <div className="min-h-screen flex bg-[#f4f7fb]">
-      {/* Desktop Fixed Left Sidebar */}
-      <aside className="hidden lg:block w-[238px] shrink-0 sticky top-0 h-screen">
-        {sidebarContent}
+      {/* Desktop Collapsible Left Sidebar */}
+      <aside
+        className={`hidden lg:block shrink-0 sticky top-0 h-screen overflow-hidden transition-all duration-200 ease-out ${
+          sidebarCollapsed ? "w-0 opacity-0 pointer-events-none" : "w-[238px] opacity-100"
+        }`}
+      >
+        <div className="w-[238px] h-full">{sidebarContent}</div>
       </aside>
 
       {/* Mobile Drawer Sidebar */}
@@ -504,9 +568,26 @@ export default function DashboardPage() {
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl bg-slate-100 text-slate-700"
+              className="lg:hidden p-2 rounded-xl bg-slate-100 text-slate-700 cursor-pointer"
+              title="Mở menu"
             >
               <Menu className="w-4 h-4" />
+            </button>
+            <button
+              onClick={toggleSidebar}
+              title={sidebarCollapsed ? "Mở thanh bên (Ctrl+B)" : "Ẩn thanh bên (Ctrl+B)"}
+              aria-label={sidebarCollapsed ? "Mở thanh bên" : "Ẩn thanh bên"}
+              className={`hidden lg:inline-flex items-center justify-center p-2 rounded-xl border transition cursor-pointer shrink-0 ${
+                sidebarCollapsed
+                  ? "bg-sky-50 border-sky-200 text-sky-700 hover:bg-sky-100"
+                  : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              }`}
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -670,9 +751,9 @@ export default function DashboardPage() {
               <div className="w-10 h-10 rounded-xl bg-amber-50 flex items-center justify-center text-lg">🪙</div>
             </div>
 
-            <div className="rounded-2xl bg-white border border-slate-200/90 px-4 py-3 shadow-sm flex items-center justify-between">
+            <div classNaj,me="rounded-2xl bg-white border border-slate-200/90 px-4 py-3 shadow-sm flex items-center justify-between">
               <div>
-                <div className="text-[11px] font-semibold text-slate-500">User công khai Lv.21–27</div>
+                <div className="text-[11px] font-semibold text-slate-500">User công khai Lv.18–50</div>
                 <div className="text-xl font-extrabold font-mono text-emerald-600 mt-0.5">
                   {formatNumber(s.db_total)}
                 </div>
@@ -725,7 +806,7 @@ export default function DashboardPage() {
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
-              onCountChange={(c) => setTabCounts((p) => ({ ...p, gifts: c }))}
+              onCountChange={handleGiftsCount}
             />
           )}
           {activeNav === "leads" && (
@@ -734,7 +815,7 @@ export default function DashboardPage() {
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
-              onCountChange={(c) => setTabCounts((p) => ({ ...p, leads: c }))}
+              onCountChange={handleLeadsCount}
             />
           )}
           {activeNav === "users" && (
@@ -743,7 +824,7 @@ export default function DashboardPage() {
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
-              onCountChange={(c) => setTabCounts((p) => ({ ...p, users: c }))}
+              onCountChange={handleUsersCount}
             />
           )}
           {activeNav === "contacted" && (

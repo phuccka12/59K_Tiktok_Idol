@@ -13,6 +13,7 @@ import {
   UserAvatar,
 } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
+import { DateRangeBar } from "./DateRangeBar";
 
 interface GiftsTabProps {
   liveGiftSignal: RecentGift | null;
@@ -30,6 +31,8 @@ export function GiftsTab({
   onCountChange,
 }: GiftsTabProps) {
   const [period, setPeriod] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [idol, setIdol] = useState("");
   const [minCoins, setMinCoins] = useState("0");
   const [regionMode, setRegionMode] = useState("all");
@@ -43,24 +46,25 @@ export function GiftsTab({
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const activeExtraCount =
-    (period !== "all" ? 1 : 0) +
     (Number(minCoins) > 0 ? 1 : 0) +
     (regionMode !== "all" ? 1 : 0) +
     (onlyLv2127 ? 1 : 0);
 
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
-    if (period !== "all") p.set("period", period);
+    if (dateFrom) p.set("date_from", dateFrom);
+    if (dateTo) p.set("date_to", dateTo);
+    if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
     if (idol.trim()) p.set("idol", idol.trim());
     if (Number(minCoins) > 0) p.set("min_coins", minCoins);
     if (regionMode !== "all") p.set("region_mode", regionMode);
     if (country) p.set("country", country);
     if (onlyLv2127) {
-      p.set("min_level", "21");
-      p.set("max_level", "27");
+      p.set("min_level", "18");
+      p.set("max_level", "50");
     }
     return p.toString();
-  }, [period, idol, minCoins, regionMode, country, onlyLv2127]);
+  }, [period, dateFrom, dateTo, idol, minCoins, regionMode, country, onlyLv2127]);
 
   const loadData = useCallback(async () => {
     try {
@@ -92,13 +96,16 @@ export function GiftsTab({
 
   useEffect(() => {
     if (!liveGiftSignal) return;
+    if (period === "yesterday" || Boolean(dateTo)) return;
     if (idol.trim() && !liveGiftSignal.idol_username.toLowerCase().includes(idol.trim().toLowerCase())) return;
     if (Number(minCoins) > 0 && liveGiftSignal.total_coins < Number(minCoins)) return;
     setRecentGifts((prev) => [liveGiftSignal, ...prev].slice(0, 100));
-  }, [liveGiftSignal, idol, minCoins]);
+  }, [liveGiftSignal, idol, minCoins, period, dateTo]);
 
   function resetFilters() {
     setPeriod("all");
+    setDateFrom("");
+    setDateTo("");
     setIdol("");
     setMinCoins("0");
     setRegionMode("all");
@@ -159,20 +166,23 @@ export function GiftsTab({
         </div>
       </div>
 
+      {/* Date / Time Range Bar */}
+      <DateRangeBar
+        period={period}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        defaultPeriod="all"
+        onChange={({ period: nextP, dateFrom: nextF, dateTo: nextT }) => {
+          setPeriod(nextP);
+          setDateFrom(nextF);
+          setDateTo(nextT);
+        }}
+      />
+
       {/* Collapsible Advanced Filters */}
       {showMoreFilters && (
         <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200/80">
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={period}
-              onChange={(e) => setPeriod(e.target.value)}
-              className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 font-medium"
-            >
-              <option value="all">Kỳ: Toàn thời gian</option>
-              <option value="today">Kỳ: Hôm nay</option>
-              <option value="week">Kỳ: 7 ngày</option>
-              <option value="month">Kỳ: 30 ngày</option>
-            </select>
             <select
               value={minCoins}
               onChange={(e) => setMinCoins(e.target.value)}
@@ -213,7 +223,7 @@ export function GiftsTab({
                 onChange={(e) => setOnlyLv2127(e.target.checked)}
                 className="accent-sky-600"
               />
-              Chỉ Lv.21–27
+              Chỉ Lv.18–50
             </label>
           </div>
           <div className="flex items-center gap-1.5">
@@ -393,7 +403,7 @@ export function GiftsTab({
                         {formatNumber(g.total_coins)} xu
                       </div>
                       <div className="text-[10.5px] text-slate-500 font-mono">
-                        ~${Number(g.est_usd || 0).toFixed(2)} · {String(g.sent_at || "").slice(11, 19)}
+                        ~${Number(g.est_usd || 0).toFixed(2)} · {String(g.sent_at || "").slice(5, 19).replace("T", " ")}
                       </div>
                     </div>
                   </div>
@@ -408,13 +418,15 @@ export function GiftsTab({
         onClose={() => setSheetOpen(false)}
         dataset="top_gifters"
         filters={{
-          period,
+          period: dateFrom || dateTo ? "all" : period,
+          date_from: dateFrom,
+          date_to: dateTo,
           idol,
           min_coins: Number(minCoins) || 0,
           region_mode: regionMode,
           country,
-          min_level: onlyLv2127 ? 21 : null,
-          max_level: onlyLv2127 ? 27 : null,
+          min_level: onlyLv2127 ? 18 : null,
+          max_level: onlyLv2127 ? 50 : null,
         }}
         onNotify={(msg) => onNotify?.(msg)}
       />

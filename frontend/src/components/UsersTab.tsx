@@ -17,6 +17,7 @@ import { loadDmTemplate, renderDmMessage } from "@/lib/dmTemplate";
 import type { CrawledUser } from "@/lib/types";
 import { CountryBadge, CountryQuickChips, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
+import { DateRangeBar } from "./DateRangeBar";
 
 interface UsersTabProps {
   isAdmin: boolean;
@@ -35,7 +36,9 @@ export function UsersTab({
 }: UsersTabProps) {
   const [search, setSearch] = useState("");
   const [contacted, setContacted] = useState("all");
-  const [onlyToday, setOnlyToday] = useState(false);
+  const [period, setPeriod] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [hasContact, setHasContact] = useState(false);
   const [country, setCountry] = useState("");
   const [showMoreFilters, setShowMoreFilters] = useState(false);
@@ -44,17 +47,19 @@ export function UsersTab({
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const activeExtraCount =
-    (contacted !== "all" ? 1 : 0) + (onlyToday ? 1 : 0) + (hasContact ? 1 : 0);
+    (contacted !== "all" ? 1 : 0) + (hasContact ? 1 : 0);
 
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
     if (search.trim()) p.set("search", search.trim());
     if (contacted !== "all") p.set("contacted", contacted);
-    if (onlyToday) p.set("only_today", "true");
+    if (dateFrom) p.set("date_from", dateFrom);
+    if (dateTo) p.set("date_to", dateTo);
+    if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
     if (hasContact) p.set("has_contact", "true");
     if (country) p.set("country", country);
     return p.toString();
-  }, [search, contacted, onlyToday, hasContact, country]);
+  }, [search, contacted, period, dateFrom, dateTo, hasContact, country]);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -110,7 +115,9 @@ export function UsersTab({
   function resetFilters() {
     setSearch("");
     setContacted("all");
-    setOnlyToday(false);
+    setPeriod("all");
+    setDateFrom("");
+    setDateTo("");
     setHasContact(false);
     setCountry("");
   }
@@ -169,6 +176,19 @@ export function UsersTab({
         </div>
       </div>
 
+      {/* Date / Time Range Bar */}
+      <DateRangeBar
+        period={period}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        defaultPeriod="all"
+        onChange={({ period: nextP, dateFrom: nextF, dateTo: nextT }) => {
+          setPeriod(nextP);
+          setDateFrom(nextF);
+          setDateTo(nextT);
+        }}
+      />
+
       {/* Collapsible Advanced Filters */}
       {showMoreFilters && (
         <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200/80">
@@ -193,15 +213,6 @@ export function UsersTab({
                 </option>
               ))}
             </select>
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                checked={onlyToday}
-                onChange={(e) => setOnlyToday(e.target.checked)}
-                className="accent-sky-600"
-              />
-              Mới hôm nay
-            </label>
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
               <input
                 type="checkbox"
@@ -386,7 +397,9 @@ export function UsersTab({
         filters={{
           search,
           contacted,
-          only_today: onlyToday,
+          period: dateFrom || dateTo ? "all" : period,
+          date_from: dateFrom,
+          date_to: dateTo,
           has_contact: hasContact,
           country,
         }}
