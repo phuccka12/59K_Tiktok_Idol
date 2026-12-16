@@ -60,9 +60,13 @@ export interface AppState {
 
 export interface GiftBreakdownItem {
   gift_name: string;
-  qty: number;
-  coins: number;
+  qty?: number;
+  total_qty?: number;
+  coins?: number;
+  total_coins?: number;
+  unit_coins?: number;
   icon_url?: string;
+  gift_icon_url?: string;
 }
 
 export interface TopGifter {
@@ -74,8 +78,12 @@ export interface TopGifter {
   gifter_level: number | null;
   nationality_status: string;
   detected_country: string;
+  gender?: string;
+  contact_in_bio?: string;
+  bio?: string;
   total_coins: number;
   est_usd: number;
+  whale_spend_usd?: number;
   total_gifts: number;
   active_days: number;
   drop_events: number;
@@ -100,6 +108,7 @@ export interface RecentGift {
   gifter_level: number | null;
   nationality_status: string;
   detected_country: string;
+  gender?: string;
   idol_username: string;
   gift_id: number;
   gift_name: string;
@@ -125,6 +134,9 @@ export interface CrawledUser {
   nationality_status: string;
   detected_country: string;
   detected_language: string;
+  gender?: string;
+  dm_open?: string;
+  is_creator?: boolean;
   privacy_status: string;
   idol_username: string;
   total_coins: number;
@@ -146,7 +158,8 @@ export interface PotentialLead {
   avatar_url?: string;
   gifter_level: number | null;
   lead_score: number;
-  tier: string;
+  lead_tier?: string;
+  tier?: string;
   tier_label: string;
   lead_reasons: string;
   reply_score?: number;
@@ -161,6 +174,9 @@ export interface PotentialLead {
   biggest_gift: string;
   nationality_status: string;
   detected_country: string;
+  gender?: string;
+  dm_open?: string;
+  is_creator?: boolean;
   privacy_status: string;
   contact_in_bio: string;
   bio: string;
@@ -219,6 +235,20 @@ export interface RoomSupporter {
   updated_at: string;
 }
 
+export interface WhaleAiInsight {
+  persona_tag: string;
+  vibe_summary: string;
+  best_approach: string;
+  recommended_pronoun?: string;
+  recommended_tone?: string;
+  golden_timing: string;
+  opening_hook: string;
+  opening_hook_vi: string;
+  reply_lang?: string;
+  provider?: string;
+  updated_at?: string;
+}
+
 export interface GifterDetail {
   user_id: string;
   username: string;
@@ -228,6 +258,9 @@ export interface GifterDetail {
   gifter_level: number | null;
   nationality_status: string;
   detected_country: string;
+  gender?: string;
+  dm_open?: string;
+  is_creator?: boolean;
   bio: string;
   contact_in_bio: string;
   follower_count: number | null;
@@ -246,6 +279,7 @@ export interface GifterDetail {
   last_gift_at: string;
   by_idol: Array<{
     idol_username: string;
+    drops?: number;
     total_coins: number;
     est_usd: number;
     total_gifts: number;
@@ -269,6 +303,15 @@ export interface GifterDetail {
   }>;
   weekly_stats: Array<{ week?: string; week_label?: string; total_coins: number; total_gifts: number }>;
   monthly_stats: Array<{ month?: string; month_label?: string; total_coins: number; total_gifts: number }>;
+  peak_hours?: string[];
+  ai_insight?: WhaleAiInsight | null;
+  month_avg?: {
+    coins_30d?: number;
+    active_days_30d?: number;
+    avg_coins_per_drop?: number;
+    peak_day_coins?: number;
+    peak_day_date?: string;
+  };
 }
 
 export interface EnrichStatus {

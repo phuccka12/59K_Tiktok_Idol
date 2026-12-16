@@ -1,4 +1,4 @@
-/* ChatTrans AI v2.5 — Ultra-Smooth Context-Aware Gemini Translation & Smart Reply Engine (MV3) */
+/* ChatTrans AI v3.0.0 — Context-Aware AI Translation, Circuit Breaker, Pronoun Lock & VIP Whale Bridge (MV3) */
 
 const DEFAULT_SETTINGS = {
   myLang: "vi",
@@ -12,7 +12,10 @@ const DEFAULT_SETTINGS = {
   chatSitesOnly: true,
   autoAdaptLang: false,
   useGemini: true,
+  aiProvider: "xkiro",
   geminiModel: "auto",
+  xkiroBaseUrl: "https://api.xkiro.com/v1",
+  xkiroModel: "qwen/qwen3.8-omni-flash:free",
   aiTone: "friendly",
   dockAnchor: "bottom-right",
   dockCustomPos: null,
@@ -53,13 +56,133 @@ const TONE_PROMPTS = {
     "short, punchy, playful modern texting style with light natural slang and casual energy"
 };
 
+const PRONOUN_RULES = {
+  "em-anh": {
+    inVi:
+      'LOCKED PRONOUNS: The foreign speaker [Them] is an older/respected male ("Anh") and the Vietnamese user [Me] is younger ("Em"). In your Vietnamese translation, ALWAYS refer to [Them] as "anh" and address [Me] as "em" naturally.',
+    outForeign:
+      'LOCKED PRONOUNS & HONORIFICS (Em -> Anh): The sender [Me] is "Em" (younger/sweet/respectful) speaking to a male customer/friend "Anh" (older brother / gentleman VIP).\n' +
+      '- In Thai: use warm polite female/younger particles ("ค่ะ/คะ/นะคะ"), address him as "พี่" (P\'), never stiff "ฉัน/คุณ".\n' +
+      '- In Korean: use warm friendly-polite 해요체 and address him as "오빠" (oppa) where natural.\n' +
+      '- In Japanese: use warm, charming polite-friendly chat.\n' +
+      '- In Indonesian/Malay: use warm "kak" / "abang" and "aku".\n' +
+      '- In English/Spanish/other languages: keep a sweet, warm, respectful younger-to-older-gentleman vibe.\n' +
+      '- In Vietnamese back-translations ("backVi" / "vi"): STRICTLY use "em" (for sender) and "anh" (for recipient).'
+  },
+  "em-chi": {
+    inVi:
+      'LOCKED PRONOUNS: The foreign speaker [Them] is an older/respected female ("Chị") and the Vietnamese user [Me] is younger ("Em"). In your Vietnamese translation, ALWAYS refer to [Them] as "chị" and address [Me] as "em" naturally.',
+    outForeign:
+      'LOCKED PRONOUNS & HONORIFICS (Em -> Chị): The sender [Me] is "Em" (younger/warm/respectful) speaking to a female customer/friend "Chị" (older sister / lady VIP).\n' +
+      '- In Thai: address her warmly as "พี่" (P\') with polite warm particles ("ค่ะ/คะ/นะคะ").\n' +
+      '- In Korean: use warm friendly-polite 해요체 (with "언니" where natural).\n' +
+      '- In Indonesian/Malay: use warm "kak" / "kakak" and "aku".\n' +
+      '- In Vietnamese back-translations ("backVi" / "vi"): STRICTLY use "em" (for sender) and "chị" (for recipient).'
+  },
+  "minh-ban": {
+    inVi:
+      'LOCKED PRONOUNS: Peer-to-peer friendly equals ("Mình" - "Bạn"). Translate into Vietnamese using natural peer pronouns ("mình" / "bạn" or "cậu" / "tớ").',
+    outForeign:
+      'LOCKED PRONOUNS & HONORIFICS (Mình -> Bạn): Equal-age friendly peers chatting casually and warmly.\n' +
+      '- In Thai: casual friendly peer tone ("เรา/เธอ" or friendly particles "นะ/เลย").\n' +
+      '- In Korean: friendly casual-polite 해요체 between peers.\n' +
+      '- In Vietnamese back-translations ("backVi" / "vi"): STRICTLY use "mình" and "bạn".'
+  },
+  "anh-em": {
+    inVi:
+      'LOCKED PRONOUNS: The foreign speaker [Them] is younger ("Em") and the Vietnamese user [Me] is an older male ("Anh"). In your Vietnamese translation, ALWAYS refer to [Them] as "em" and address [Me] as "anh" naturally.',
+    outForeign:
+      'LOCKED PRONOUNS & HONORIFICS (Anh -> Em): The sender [Me] is "Anh" (caring, confident, warm older brother / gentleman) speaking to younger "Em".\n' +
+      '- In Thai: use warm male polite particles ("ครับ/นะครับ"), self "พี่", addressing them warmly as "น้อง" or by name.\n' +
+      '- In Korean/Japanese/English/etc.: warm, caring, attentive older-brother / gentleman tone.\n' +
+      '- In Vietnamese back-translations ("backVi" / "vi"): STRICTLY use "anh" (for sender) and "em" (for recipient).'
+  }
+};
+
+function formatPronounAndNoteBlock(pronounStyle, contactNote, isToVietnamese = false) {
+  let out = "";
+  const pKey = String(pronounStyle || "auto").trim().toLowerCase();
+  if (pKey && pKey !== "auto" && PRONOUN_RULES[pKey]) {
+    out += (isToVietnamese ? PRONOUN_RULES[pKey].inVi : PRONOUN_RULES[pKey].outForeign) + "\n\n";
+  }
+  const cleanNote = String(contactNote || "").trim().slice(0, 400);
+  if (cleanNote) {
+    out += `Customer CRM Note / Personal Context (tailor tone & references subtly to this): ${cleanNote}\n\n`;
+  }
+  return out;
+}
+
 const MAX_CACHE = 2500;
 const DISK_CACHE_KEY = "chattrans_disk_cache_v2";
+const VIP_DOSSIERS_KEY = "chattrans_vip_dossiers";
+const MAX_VIP_DOSSIERS = 300;
+const STUDIO_TABS_KEY = "chattrans_studio_tabs";
+
 const translationCache = new Map();
 const inFlightTranslations = new Map();
 let cacheLoaded = false;
 let cacheLoadPromise = null;
 let diskFlushTimer = null;
+
+// ===== Model Cooldown Circuit Breaker (60s cooldown on 429 / 502 / 503 / Timeout) =====
+const MODEL_COOLDOWN_MS = 60_000;
+const modelCooldownUntil = new Map();
+
+function isModelCooledDown(modelKey) {
+  const until = modelCooldownUntil.get(modelKey);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(modelKey);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooldown(modelKey, durationMs = MODEL_COOLDOWN_MS) {
+  modelCooldownUntil.set(modelKey, Date.now() + durationMs);
+}
+
+// ===== Tracked TikTok Studio Tabs (No extra "tabs" permission required!) =====
+const studioTabIds = new Set();
+let studioTabsLoaded = false;
+
+async function ensureStudioTabsLoaded() {
+  if (studioTabsLoaded) return;
+  await new Promise((resolve) => {
+    chrome.storage.local.get({ [STUDIO_TABS_KEY]: [] }, (data) => {
+      const list = Array.isArray(data?.[STUDIO_TABS_KEY]) ? data[STUDIO_TABS_KEY] : [];
+      for (const id of list) {
+        if (typeof id === "number" && id > 0) studioTabIds.add(id);
+      }
+      studioTabsLoaded = true;
+      resolve();
+    });
+  });
+}
+
+function persistStudioTabs() {
+  const arr = Array.from(studioTabIds).slice(-20);
+  chrome.storage.local.set({ [STUDIO_TABS_KEY]: arr });
+}
+
+async function registerStudioTab(tabId) {
+  if (typeof tabId !== "number" || tabId <= 0) return;
+  await ensureStudioTabsLoaded();
+  if (!studioTabIds.has(tabId)) {
+    studioTabIds.add(tabId);
+    persistStudioTabs();
+  }
+}
+
+try {
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    if (studioTabIds.delete(tabId)) {
+      persistStudioTabs();
+    }
+  });
+} catch {
+  // ignore if unavailable
+}
 
 function formatGlossaryBlock(rawGlossary) {
   const lines = String(rawGlossary || "")
@@ -85,6 +208,10 @@ function formatGlossaryBlock(rawGlossary) {
 
 function getCacheKey(text, sl, tl, mode, tone, ctxHash = "") {
   return `${mode}|${tone}|${sl}|${tl}|${ctxHash}|${text}`;
+}
+
+function getIncomingViSharedKey(text, aiActive, glossHash = "") {
+  return `in-vi-v3|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
 }
 
 function hashContext(ctx) {
@@ -128,6 +255,14 @@ function scheduleDiskFlush() {
   }, 700);
 }
 
+function getCacheHit(key) {
+  if (!translationCache.has(key)) return null;
+  const hit = translationCache.get(key);
+  translationCache.delete(key);
+  translationCache.set(key, hit);
+  return hit;
+}
+
 function setCache(key, value) {
   if (translationCache.has(key)) {
     translationCache.delete(key);
@@ -153,11 +288,12 @@ async function clearPersistentCache() {
 function getAllConfig() {
   return new Promise((resolve) => {
     chrome.storage.sync.get(DEFAULT_SETTINGS, (syncCfg) => {
-      chrome.storage.local.get({ geminiApiKey: "" }, (localCfg) => {
+      chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "" }, (localCfg) => {
         resolve({
           ...DEFAULT_SETTINGS,
           ...syncCfg,
-          geminiApiKey: String(localCfg.geminiApiKey || "").trim()
+          geminiApiKey: String(localCfg.geminiApiKey || "").trim(),
+          xkiroApiKey: String(localCfg.xkiroApiKey || "").trim()
         });
       });
     });
@@ -175,18 +311,21 @@ function extractJsonObject(rawText) {
     if (start >= 0 && end > start) {
       return JSON.parse(fenced.slice(start, end + 1));
     }
-    throw new Error("Gemini không trả về JSON hợp lệ.");
+    throw new Error("AI không trả về JSON hợp lệ.");
   }
 }
 
-async function fetchWithTimeout(url, options, timeoutMs = 18000) {
+async function fetchWithTimeout(url, options, timeoutMs = 12000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(url, { ...options, signal: ctrl.signal });
   } catch (err) {
     if (err?.name === "AbortError") {
-      throw new Error("Quá thời gian chờ (18s) — kiểm tra mạng rồi thử lại nhé.");
+      const secs = (timeoutMs / 1000).toFixed(1).replace(/\.0$/, "");
+      const tErr = new Error(`Quá thời gian chờ (${secs}s) — tự chuyển model dự phòng.`);
+      tErr.isTimeout = true;
+      throw tErr;
     }
     throw err;
   } finally {
@@ -228,7 +367,7 @@ async function discoverGeminiModels(apiKey) {
       method: "GET",
       headers: { "x-goog-api-key": apiKey }
     },
-    12000
+    10000
   );
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
@@ -252,16 +391,26 @@ async function discoverGeminiModels(apiKey) {
   return usable;
 }
 
-async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6) {
-  let candidates = [];
-  if (preferredModel && preferredModel !== "auto") {
-    candidates.push(preferredModel);
+async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6, timeoutMs = 11000) {
+  const hasPreferred = Boolean(preferredModel && preferredModel !== "auto");
+  let pool = [];
+  let discovered = false;
+
+  if (hasPreferred && !isModelCooledDown(`gemini:${preferredModel}`)) {
+    pool.push(preferredModel);
+  } else {
+    const live = await discoverGeminiModels(apiKey);
+    discovered = true;
+    if (hasPreferred) {
+      pool = [preferredModel, ...live.filter((m) => m !== preferredModel)];
+    } else {
+      pool = [...live];
+    }
   }
 
-  let discovered = false;
-  if (!candidates.length) {
-    candidates = await discoverGeminiModels(apiKey);
-    discovered = true;
+  let candidates = pool.filter((m) => !isModelCooledDown(`gemini:${m}`));
+  if (!candidates.length && pool.length) {
+    candidates = [pool[0]];
   }
 
   let lastErr = null;
@@ -277,24 +426,8 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6)
       genConfig.thinkingConfig = { thinkingBudget: 0 };
     }
 
-    let res = await fetchWithTimeout(
-      url,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey
-        },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: genConfig
-        })
-      },
-      18000
-    );
-
-    if (res.status === 400 && genConfig.thinkingConfig) {
-      delete genConfig.thinkingConfig;
+    let res;
+    try {
       res = await fetchWithTimeout(
         url,
         {
@@ -308,18 +441,59 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6)
             generationConfig: genConfig
           })
         },
-        18000
+        timeoutMs
       );
+
+      if (res.status === 400 && genConfig.thinkingConfig) {
+        delete genConfig.thinkingConfig;
+        res = await fetchWithTimeout(
+          url,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey
+            },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              generationConfig: genConfig
+            })
+          },
+          timeoutMs
+        );
+      }
+    } catch (fetchErr) {
+      markModelCooldown(`gemini:${model}`);
+      lastErr = fetchErr;
+      if (!discovered) {
+        discovered = true;
+        try {
+          const liveModels = await discoverGeminiModels(apiKey);
+          for (const lm of liveModels) {
+            if (!candidates.includes(lm) && !isModelCooledDown(`gemini:${lm}`)) {
+              candidates.push(lm);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      continue;
     }
 
-    if (res.status === 404 || res.status === 429) {
+    if (res.status === 404 || res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+      if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+        markModelCooldown(`gemini:${model}`);
+      }
       lastErr = new Error(`Model ${model}: HTTP ${res.status}`);
       if (!discovered) {
         discovered = true;
         try {
           const liveModels = await discoverGeminiModels(apiKey);
           for (const lm of liveModels) {
-            if (!candidates.includes(lm)) candidates.push(lm);
+            if (!candidates.includes(lm) && !isModelCooledDown(`gemini:${lm}`)) {
+              candidates.push(lm);
+            }
           }
         } catch {
           // ignore
@@ -345,10 +519,8 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6)
         .join("")
         .trim() || "";
     if (!text) {
-      throw new Error("Gemini trả về nội dung trống.");
-    }
-    if (preferredModel && preferredModel !== "auto" && model !== preferredModel && res.status !== 429) {
-      chrome.storage.sync.set({ geminiModel: model });
+      lastErr = new Error(`Gemini (${model}) trả về nội dung trống.`);
+      continue;
     }
     return { json: extractJsonObject(text), model };
   }
@@ -356,27 +528,209 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6)
   throw lastErr || new Error("Không tìm thấy model Gemini phù hợp trên API Key này.");
 }
 
-async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext = "") {
+const XKIRO_FREE_FALLBACKS = [
+  "qwen/qwen3.8-omni-flash:free",
+  "qwen/qwen3.7-flash:free",
+  "qwen/qwen3.5-flash:free",
+  "qwen/qwen3.8-max:free",
+  "cohere/command-a-translate",
+  "cohere/command-a-plus",
+  "cohere/aya-expanse-32b",
+  "meta/muse-ember-1.1:free",
+  "sensenova/sensenova-6.8-flash-lite"
+];
+
+async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs = 8500) {
+  const url = `${cleanBase}/chat/completions`;
+  const makeBody = (withJsonFormat) => {
+    const payload = {
+      model,
+      messages: [
+        {
+          role: "system",
+          content: "You are a precise JSON API. Always reply with valid JSON only, no markdown fences or extra commentary."
+        },
+        { role: "user", content: prompt }
+      ],
+      temperature
+    };
+    if (withJsonFormat) {
+      payload.response_format = { type: "json_object" };
+    }
+    return JSON.stringify(payload);
+  };
+
+  let res = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        "x-api-key": apiKey
+      },
+      body: makeBody(true)
+    },
+    timeoutMs
+  );
+
+  // Some models (e.g. Cohere Translate / free previews) reject response_format: json_object -> retry without it
+  if (res.status === 400 || res.status === 422) {
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+          "x-api-key": apiKey
+        },
+        body: makeBody(false)
+      },
+      timeoutMs
+    );
+  }
+
+  return res;
+}
+
+async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6, timeoutMs = 8500) {
+  const cleanBase = String(baseUrl || "https://api.xkiro.com/v1").trim().replace(/\/+$/, "");
+  const primary = String(modelId || "").trim() || "qwen/qwen3.8-omni-flash:free";
+  const pool = [primary, ...XKIRO_FREE_FALLBACKS.filter((m) => m !== primary)];
+  const healthy = pool.filter((m) => !isModelCooledDown(`xkiro:${m}`));
+  const candidates = (healthy.length ? healthy : [primary]).slice(0, 4);
+
+  let lastErr = null;
+  for (const model of candidates) {
+    let res;
+    try {
+      res = await callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs);
+    } catch (fetchErr) {
+      markModelCooldown(`xkiro:${model}`);
+      lastErr = new Error(`xKiro (${model}): ${fetchErr?.message || fetchErr}`);
+      continue;
+    }
+
+    if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+      markModelCooldown(`xkiro:${model}`);
+      lastErr = new Error(`xKiro (${model}): HTTP ${res.status}`);
+      continue;
+    }
+    if (res.status === 404) {
+      markModelCooldown(`xkiro:${model}`);
+      lastErr = new Error(`xKiro (${model}): HTTP 404`);
+      continue;
+    }
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        detail = errJson?.error?.message || errJson?.message || detail;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`xKiro API (${model}): ${detail}`);
+      }
+      lastErr = new Error(`xKiro API (${model}): ${detail}`);
+      continue;
+    }
+
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    const text = Array.isArray(content)
+      ? content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("").trim()
+      : String(content || "").trim();
+    if (!text) {
+      lastErr = new Error(`xKiro (${model}) trả về nội dung trống.`);
+      continue;
+    }
+    try {
+      return { json: extractJsonObject(text), model: data?.model || model };
+    } catch (parseErr) {
+      lastErr = parseErr;
+      continue;
+    }
+  }
+
+  throw lastErr || new Error("Không kết nối được model xKiro.");
+}
+
+function isXkiroActive(cfg) {
+  if (cfg.aiProvider === "xkiro") {
+    return Boolean(cfg.xkiroApiKey);
+  }
+  return !cfg.geminiApiKey && Boolean(cfg.xkiroApiKey);
+}
+
+function hasAnyAiKey(cfg) {
+  return Boolean(cfg.xkiroApiKey || cfg.geminiApiKey);
+}
+
+async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = false } = {}) {
+  const xkiroTimeout = isBatch ? 12000 : 8500;
+  const geminiTimeout = isBatch ? 14000 : 10000;
+  if (isXkiroActive(cfg)) {
+    try {
+      const out = await callXkiroJson(
+        prompt,
+        cfg.xkiroApiKey,
+        cfg.xkiroModel,
+        cfg.xkiroBaseUrl,
+        temperature,
+        xkiroTimeout
+      );
+      return { ...out, providerLabel: `xkiro (${out.model})` };
+    } catch (xkErr) {
+      if (cfg.geminiApiKey) {
+        const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout);
+        return { ...out, providerLabel: `gemini (${out.model})` };
+      }
+      throw xkErr;
+    }
+  }
+  try {
+    const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout);
+    return { ...out, providerLabel: `gemini (${out.model})` };
+  } catch (gemErr) {
+    if (cfg.xkiroApiKey) {
+      const out = await callXkiroJson(
+        prompt,
+        cfg.xkiroApiKey,
+        cfg.xkiroModel,
+        cfg.xkiroBaseUrl,
+        temperature,
+        xkiroTimeout
+      );
+      return { ...out, providerLabel: `xkiro (${out.model})` };
+    }
+    throw gemErr;
+  }
+}
+
+async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext = "", opts = {}) {
   const targetName = LANG_NAMES[targetLang] || targetLang;
   const sourceName =
     sourceLang && sourceLang !== "auto" ? LANG_NAMES[sourceLang] || sourceLang : "auto-detected language";
   const toneDesc = TONE_PROMPTS[cfg.aiTone] || TONE_PROMPTS.friendly;
   const persona = cfg.aiPersona ? `User persona: ${cfg.aiPersona}\n` : "";
   const glossaryBlock = formatGlossaryBlock(cfg.glossary);
-  const ctxBlock = chatContext
-    ? `Recent conversation context (USE THIS to understand pronouns, pets/people/topics being talked about!):\n${chatContext}\n\n`
-    : "";
-
   const isToVietnamese = targetLang === "vi";
+  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, isToVietnamese);
+  const ctxBlock = chatContext
+    ? `Recent conversation context ([Them] = other person/customer, [Me] = Vietnamese user — USE THIS to resolve pronouns, topics, and speaker roles accurately!):\n${chatContext}\n\n`
+    : "";
 
   const prompt = isToVietnamese
     ? `You are an elite multilingual chat translator who specializes in natural spoken Vietnamese.\n` +
       `${glossaryBlock}` +
+      `${pronounBlock}` +
       `${ctxBlock}` +
       `Translate the foreign chat message below into natural, vivid spoken Vietnamese (NOT stiff Google-Translate Vietnamese).\n` +
       `Rules:\n` +
       `- Understand internet slang, abbreviations (lol, wyd, ngl, hmu, btw, wkwk, 555, jajajaja, etc.), sarcasm, and cultural nuance.\n` +
-      `- Use the conversation context to resolve pronouns & references accurately.\n` +
+      `- Use the conversation context and any locked pronoun rule above to resolve pronouns & references accurately.\n` +
       `- If the message contains slang or an idiom worth knowing, put a super short Vietnamese note in "nuanceNote" (otherwise "").\n` +
       `- Detect the original ISO 639-1 language code ("detectedLang", e.g. "en", "es", "th", "id", "ja", "ko", "zh-CN", "ar", "pt", "ru", "fr", "de", "tr", "tl", "ms", "vi").\n` +
       `Return strict JSON: {"translatedText": "...", "detectedLang": "...", "nuanceNote": "..."}\n\n` +
@@ -384,27 +738,28 @@ async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext
     : `You are an elite native-level bilingual chat localizer.\n` +
       `${persona}` +
       `${glossaryBlock}` +
+      `${pronounBlock}` +
       `${ctxBlock}` +
       `Translate and localize the message below from ${sourceName} into ${targetName}.\n` +
       `Style: ${toneDesc}.\n` +
       `Critical Localization Rules:\n` +
       `- Deeply understand Vietnamese slang, Southern/Northern dialect & Telex typos (e.g. "zạy/vậy", "nhóc con" -> could be a cute pet/baby/person depending on chat context!, "ko/không", "hong/không", "đc/được", "quá trời", "xỉu", "dễ thương quá zạy", "rảnh ko", "ngủ ngon nha").\n` +
-      `- Preserve Vietnamese warmth, politeness & relationship pronouns naturally in the target language (e.g., "em / anh + ạ" -> in Thai use warm polite particles "คะ/ค่ะ/นะคะ" and "พี่" for "anh", NEVER stiff "ฉัน/คุณ" or bureaucratic words like "ปฏิบัติหน้าที่"; in English use warm casual tone without stiff phrasing; in Indonesian use "kak/aku/kamu").\n` +
+      `- Preserve Vietnamese warmth, politeness & locked relationship pronouns naturally in the target language (e.g., "em / anh + ạ" -> in Thai use warm polite particles "คะ/ค่ะ/นะคะ" and "พี่" for "anh", NEVER stiff "ฉัน/คุณ"; in Korean use natural 해요체 / 오빠 when locked to Em-Anh; in English use warm casual tone without stiff phrasing; in Indonesian use "kak/aku/kamu").\n` +
       `- NEVER translate word-for-word awkwardly! Sound 100% like an authentic native speaker of ${targetName} texting.\n` +
       `- Keep emojis, @mentions, and emotional warmth intact.\n` +
       `- Provide:\n` +
       `  1. "translatedText": the BEST primary natural version in ${targetName}.\n` +
       `  2. "altText": a second alternative phrasing (slightly more expressive/playful or shorter) in ${targetName}.\n` +
-      `  3. "backVi": honest Vietnamese back-translation of "translatedText" so the Vietnamese sender can verify 100% what the foreign person will actually understand.\n` +
+      `  3. "backVi": honest Vietnamese back-translation of "translatedText" (respecting locked Vietnamese pronouns!) so the Vietnamese sender can verify 100% what the foreign person will actually understand.\n` +
       `  4. "detectedLang": ISO 639-1 code of the input text.\n` +
       `Return strict JSON: {"translatedText": "...", "altText": "...", "backVi": "...", "detectedLang": "..."}\n\n` +
       `Message:\n"""${text}"""`;
 
-  const { json, model } = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, 0.62);
+  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.62);
   const translatedText = String(json?.translatedText || "").trim();
   const detectedLang = String(json?.detectedLang || sourceLang || "auto").trim();
   if (!translatedText) {
-    throw new Error("Gemini dịch ra chuỗi rỗng.");
+    throw new Error("AI dịch ra chuỗi rỗng.");
   }
   return {
     translatedText,
@@ -412,14 +767,14 @@ async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext
     backVi: String(json?.backVi || "").trim(),
     nuanceNote: String(json?.nuanceNote || "").trim(),
     detectedLang,
-    provider: `gemini (${model})`
+    provider: providerLabel
   };
 }
 
 async function translateBatchViaGemini(items, cfg, chatContext = "") {
   const glossaryBlock = formatGlossaryBlock(cfg.glossary);
   const ctxBlock = chatContext
-    ? `Recent chat context:\n${chatContext}\n\n`
+    ? `Recent chat context ([Them] = incoming speaker, [Me] = Vietnamese user):\n${chatContext}\n\n`
     : "";
   const numbered = items.map((it, idx) => `${idx}: ${JSON.stringify(it.text)}`).join("\n");
   const prompt =
@@ -431,7 +786,7 @@ async function translateBatchViaGemini(items, cfg, chatContext = "") {
     `Return strict JSON: {"items": [{"idx": 0, "detectedLang": "en", "translatedText": "..."}]}\n\n` +
     `Messages:\n${numbered}`;
 
-  const { json, model } = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, 0.35);
+  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.35, { isBatch: true });
   const out = Array.isArray(json?.items) ? json.items : [];
   const map = new Map();
   for (const row of out) {
@@ -439,54 +794,65 @@ async function translateBatchViaGemini(items, cfg, chatContext = "") {
       map.set(row.idx, {
         translatedText: row.translatedText.trim(),
         detectedLang: String(row.detectedLang || "auto").trim(),
-        provider: `gemini (${model})`
+        provider: providerLabel
       });
     }
   }
   return map;
 }
 
-async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatContext = "") {
-  if (!cfg.geminiApiKey) {
+async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatContext = "", opts = {}) {
+  if (!hasAnyAiKey(cfg)) {
     return {
       ok: false,
-      error: "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
+      error:
+        cfg.aiProvider === "xkiro"
+          ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+          : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
     };
   }
-  const clean = String(clientMessage || "").trim();
+  const explicitMsg = String(clientMessage || "").trim();
+  const lastThemText = String(opts.lastThemText || "").trim();
+  const targetCustomerMsg = explicitMsg || lastThemText;
   const ctx = String(chatContext || "").trim();
-  if (!clean && !ctx) {
+
+  if (!targetCustomerMsg && !ctx) {
     return { ok: false, error: "Chưa có tin nhắn của khách trong khung chat để gợi ý." };
   }
 
   const targetName = LANG_NAMES[targetLang] || targetLang;
   const toneDesc = TONE_PROMPTS[cfg.aiTone] || TONE_PROMPTS.friendly;
-  const persona = cfg.aiPersona ? `Sender persona: ${cfg.aiPersona}\n` : "";
+  const persona = cfg.aiPersona ? `Sender ([Me]) persona: ${cfg.aiPersona}\n` : "";
   const glossaryBlock = formatGlossaryBlock(cfg.glossary);
-  const focusMsg = clean
-    ? `Latest message to reply to: """${clean}"""\n`
-    : `Read the latest message from the other person at the bottom of the chat history below and reply to it!\n`;
-  const ctxBlock = ctx ? `Recent chat history (oldest -> newest):\n${ctx}\n\n` : "";
+  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, false);
+
+  const focusMsg = targetCustomerMsg
+    ? `Customer's ([Them]) latest message that [Me] MUST reply to (IMPORTANT: reply to THIS message from [Them], NEVER reply to [Me]'s own messages even if [Me] spoke last!):\n"""${targetCustomerMsg}"""\n`
+    : `Find the latest message from [Them] (or [@viewer]) in the chat history below and craft [Me]'s reply to [Them] (NEVER reply to [Me]'s own message!).\n`;
+  const ctxBlock = ctx
+    ? `Recent chat history (oldest -> newest, where [Them]/[@viewer] = customer/viewer and [Me] = you):\n${ctx}\n\n`
+    : "";
 
   const prompt =
-    `You are an expert multilingual charm & conversation coach helping a Vietnamese user reply naturally to an international person.\n` +
+    `You are an expert multilingual charm & conversation coach helping a Vietnamese user ([Me]) reply naturally to an international person ([Them]).\n` +
     `${persona}` +
     `${glossaryBlock}` +
+    `${pronounBlock}` +
     `${ctxBlock}` +
     `${focusMsg}` +
     `Tasks:\n` +
-    `1. Detect the other person's language ISO code ("detectedLang") and translate their latest message into natural Vietnamese ("incomingVi").\n` +
-    `2. Decide reply language ("replyLang"): match the other person's language if non-Vietnamese; otherwise use ${targetName}.\n` +
-    `3. Craft 3 genuinely natural, human-sounding, context-aware reply options in "replyLang" using ${toneDesc}:\n` +
-    `   - Option 1: Warm & directly continues the exact topic they mentioned\n` +
+    `1. Detect [Them]'s language ISO code ("detectedLang") and translate [Them]'s latest message into natural Vietnamese ("incomingVi").\n` +
+    `2. Decide reply language ("replyLang"): match [Them]'s language if non-Vietnamese; otherwise use ${targetName}.\n` +
+    `3. Craft 3 genuinely natural, human-sounding, context-aware reply options from [Me] to [Them] in "replyLang" using ${toneDesc} (strictly honoring any locked pronoun/honorific rules above):\n` +
+    `   - Option 1: Warm & directly continues the exact topic [Them] mentioned\n` +
     `   - Option 2: Engaging open question that keeps the conversation flowing naturally\n` +
     `   - Option 3: Short, witty / playful / charming reaction\n` +
-    `4. For each reply, include a concise Vietnamese tag ("label") and natural Vietnamese meaning ("vi").\n` +
+    `4. For each reply, include a concise Vietnamese tag ("label") and natural Vietnamese meaning ("vi", strictly using the locked Vietnamese pronouns if specified).\n` +
     `Return strict JSON:\n` +
     `{"detectedLang": "...", "replyLang": "...", "incomingVi": "...", "suggestions": [{"label": "...", "reply": "...", "vi": "..."}]}`;
 
   try {
-    const { json, model } = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, 0.75);
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.75);
     const suggestions = Array.isArray(json?.suggestions)
       ? json.suggestions
           .filter((s) => s && typeof s.reply === "string" && s.reply.trim())
@@ -498,7 +864,7 @@ async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatConte
           }))
       : [];
     if (!suggestions.length) {
-      return { ok: false, error: "Gemini chưa tạo được gợi ý, thử lại nhé." };
+      return { ok: false, error: "AI chưa tạo được gợi ý, thử lại nhé." };
     }
     return {
       ok: true,
@@ -506,8 +872,244 @@ async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatConte
       replyLang: String(json?.replyLang || targetLang || "en").trim(),
       incomingVi: String(json?.incomingVi || "").trim(),
       suggestions,
-      provider: `gemini (${model})`
+      provider: providerLabel
     };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+async function suggestVipIcebreaker(dossier, targetLang, cfg, opts = {}) {
+  if (!hasAnyAiKey(cfg)) {
+    return {
+      ok: false,
+      error:
+        cfg.aiProvider === "xkiro"
+          ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+          : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
+    };
+  }
+  if (!dossier || typeof dossier !== "object") {
+    return { ok: false, error: "Chưa có dữ liệu Hồ sơ Đại Gia VIP." };
+  }
+
+  const targetName = LANG_NAMES[targetLang] || targetLang;
+  const toneDesc = TONE_PROMPTS[cfg.aiTone] || TONE_PROMPTS.warm;
+  const persona = cfg.aiPersona ? `Sender ([Me]) persona: ${cfg.aiPersona}\n` : "";
+  const glossaryBlock = formatGlossaryBlock(cfg.glossary);
+  const mergedNote = [opts.contactNote, dossier.note].map((s) => String(s || "").trim()).filter(Boolean).join(" | ");
+  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, mergedNote, false);
+
+  const aiInsight = dossier.aiInsight || dossier.ai_insight || null;
+  const profileLines = [
+    `- Username: @${dossier.u || ""}`,
+    dossier.n ? `- Display Name: ${dossier.n}` : "",
+    dossier.cc ? `- Country/Region: ${dossier.cc}` : "",
+    dossier.gender ? `- Gender: ${dossier.gender}` : "",
+    dossier.lv ? `- TikTok Wealth/Gifter Level: Lv.${dossier.lv}` : "",
+    dossier.idols ? `- Supported LIVE Creator / Idol(s): ${dossier.idols}` : "",
+    dossier.gift ? `- Notable Gift / Moment in Stream: ${dossier.gift}` : "",
+    dossier.bio ? `- Profile Bio / Vibe: ${dossier.bio}` : "",
+    aiInsight?.persona_tag ? `- Psychographic Archetype: ${aiInsight.persona_tag}` : "",
+    aiInsight?.vibe_summary ? `- Whale Taste & Personality: ${aiInsight.vibe_summary}` : "",
+    aiInsight?.best_approach ? `- Recommended Approach Strategy: ${aiInsight.best_approach}` : ""
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const prompt =
+    `You are an elite VIP relationship & social charisma coach for TikTok LIVE creators and talent managers.\n` +
+    `${persona}` +
+    `${glossaryBlock}` +
+    `${pronounBlock}` +
+    `VIP Supporter Dossier:\n${profileLines}\n\n` +
+    `Goal: Craft 3 irresistible, 100% authentic, non-robotic first-message / icebreaker DMs in ${targetName} (style: ${toneDesc}).\n` +
+    `CRITICAL VIP ETIQUETTE RULES:\n` +
+    `- Sound like a real, warm, high-EQ native speaker of ${targetName} — NEVER sound like a marketing template, bot, or beggar!\n` +
+    `- NEVER mention exact coin amounts or ask for gifts/money! If referencing their support or ${dossier.idols || "the LIVE stream"}, thank them gracefully for the awesome energy/vibe they brought to the LIVE.\n` +
+    `- Subtly personalize using their display name (if natural, not awkward full symbols), bio/interests, country culture, or the idol stream they visited.\n` +
+    `- Strictly honor any locked pronoun/honorific rule above (e.g. พี่/ค่ะ, 오빠, warm English, etc.).\n` +
+    `- Provide 3 distinct angles:\n` +
+    `  1. Warm & appreciative connection referencing the LIVE stream / @idol energy\n` +
+    `  2. Charming, natural icebreaker question inspired by their bio, vibe, or culture\n` +
+    `  3. Short, playful, high-status friendly greeting that feels effortless and easy to reply to\n` +
+    `- For each option, provide a short Vietnamese tag ("label") and natural Vietnamese translation ("vi").\n` +
+    `Return strict JSON:\n` +
+    `{"replyLang": "${targetLang}", "suggestions": [{"label": "...", "reply": "...", "vi": "..."}]}`;
+
+  try {
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.78);
+    const suggestions = Array.isArray(json?.suggestions)
+      ? json.suggestions
+          .filter((s) => s && typeof s.reply === "string" && s.reply.trim())
+          .slice(0, 3)
+          .map((s) => ({
+            label: String(s.label || "👑 Chào VIP").trim(),
+            reply: String(s.reply || "").trim(),
+            vi: String(s.vi || "").trim()
+          }))
+      : [];
+    if (!suggestions.length) {
+      return { ok: false, error: "AI chưa tạo được câu chào VIP, thử lại nhé." };
+    }
+    return {
+      ok: true,
+      replyLang: String(json?.replyLang || targetLang || "en").trim(),
+      suggestions,
+      provider: providerLabel
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+function inferReplyLangFromCountry(cc, textHint = "") {
+  const up = String(cc || "").trim().toUpperCase();
+  if (up === "TH") return "th";
+  if (up === "ID") return "id";
+  if (up === "KR") return "ko";
+  if (up === "JP") return "ja";
+  if (up === "CN" || up === "TW" || up === "CN/TW" || up === "HK") return "zh-CN";
+  if (["ES", "ES/LATAM", "MX", "CO", "AR", "CL", "PE"].includes(up)) return "es";
+  if (["BR", "BR/PT", "PT"].includes(up)) return "pt";
+  if (up === "FR") return "fr";
+  if (up === "DE") return "de";
+  if (["RU", "UA", "RU/UA", "KZ"].includes(up)) return "ru";
+  if (["ME/AR", "SA", "AE", "QA", "KW", "EG"].includes(up)) return "ar";
+  if (/[\u0E00-\u0E7F]/.test(textHint)) return "th";
+  if (/[\uAC00-\uD7AF]/.test(textHint)) return "ko";
+  if (/[\u3040-\u30FF]/.test(textHint)) return "ja";
+  if (/[\u4E00-\u9FFF]/.test(textHint)) return "zh-CN";
+  if (/[\u0600-\u06FF]/.test(textHint)) return "ar";
+  if (/[\u0400-\u04FF]/.test(textHint)) return "ru";
+  return "en";
+}
+
+async function analyzeWhaleProfileViaAi(rawDetail, cfg, fallbackLang = "") {
+  if (!hasAnyAiKey(cfg)) {
+    return {
+      ok: false,
+      error:
+        cfg.aiProvider === "xkiro"
+          ? "Chưa nhập xKiro API Key trong ChatTrans AI."
+          : "Chưa nhập Gemini API Key trong ChatTrans AI."
+    };
+  }
+  if (!rawDetail || typeof rawDetail !== "object") {
+    return { ok: false, error: "Thiếu dữ liệu hồ sơ Đại Gia." };
+  }
+
+  const username = String(rawDetail.username || rawDetail.u || "").replace(/^@+/, "").trim();
+  const nickname = String(rawDetail.nickname || rawDetail.n || username).trim();
+  const cc = String(rawDetail.detected_country || rawDetail.cc || "").trim().toUpperCase();
+  const gender = String(rawDetail.gender || "unknown").trim();
+  const lv = Number(rawDetail.gifter_level ?? rawDetail.lv ?? 0) || 0;
+  const totalCoins = Number(rawDetail.total_coins ?? rawDetail.coins ?? 0) || 0;
+  const totalDrops = Number(rawDetail.total_drops ?? rawDetail.drops ?? 0) || 0;
+  const totalGifts = Number(rawDetail.total_gifts ?? 0) || 0;
+  const activeDays = Number(rawDetail.active_days ?? rawDetail.activeDays ?? 0) || 0;
+  const followers = rawDetail.follower_count ?? rawDetail.followers ?? null;
+  const following = rawDetail.following_count ?? null;
+  const bio = String(rawDetail.bio || "").trim();
+  const contactInBio = String(rawDetail.contact_in_bio || "").trim();
+  const note = String(rawDetail.note || "").trim();
+
+  const byIdolList = Array.isArray(rawDetail.by_idol)
+    ? rawDetail.by_idol
+        .slice(0, 6)
+        .map((x) => `@${x.idol_username} (${x.total_coins} xu, ${x.drops} lượt)`)
+        .join(", ")
+    : String(rawDetail.idols || "").trim();
+
+  const byGiftList = Array.isArray(rawDetail.by_gift)
+    ? rawDetail.by_gift
+        .slice(0, 6)
+        .map((g) => `${g.gift_name} x${g.total_qty} (${g.total_coins} xu)`)
+        .join(", ")
+    : String(rawDetail.gift || "").trim();
+
+  const peakHoursStr = Array.isArray(rawDetail.peak_hours)
+    ? rawDetail.peak_hours.slice(0, 4).join(", ")
+    : String(rawDetail.peakHours || "").trim();
+
+  const inferredLang = inferReplyLangFromCountry(cc, `${nickname} ${bio}`) || fallbackLang || "en";
+  const targetLangName = LANG_NAMES[inferredLang] || inferredLang;
+  const avgDrop = totalDrops > 0 ? Math.round(totalCoins / totalDrops) : totalCoins;
+
+  const prompt =
+    `You are an elite TikTok LIVE Whale Behavioral Psychologist & VIP Relationship Strategist.\n` +
+    `Analyze this real TikTok LIVE supporter's behavioral dossier and produce a sharp, practical Vietnamese psychographic strategy card + 1 authentic native icebreaker DM.\n\n` +
+    `WHALE DOSSIER:\n` +
+    `- Username: @${username}\n` +
+    `- Display Name: ${nickname}\n` +
+    `- Country/Region: ${cc || "International"} | Target Language: ${targetLangName} (${inferredLang})\n` +
+    `- Estimated Gender: ${gender}\n` +
+    `- Gifter Wealth Level: ${lv ? `Lv.${lv}` : "Unknown"}\n` +
+    `- Observed Spend: ${totalCoins.toLocaleString("en-US")} coins across ${totalDrops || 1} drops (${totalGifts || 1} total gifts, avg ~${avgDrop} coins/drop, active ${activeDays || 1} days)\n` +
+    `- Followers / Following: ${followers ?? "unknown"} followers / ${following ?? "unknown"} following\n` +
+    `- Supported LIVE Idol Rooms: ${byIdolList || "N/A"}\n` +
+    `- Favorite Gifts Sent: ${byGiftList || "N/A"}\n` +
+    `- Peak Online Hours: ${peakHoursStr || "N/A"}\n` +
+    `- Bio: ${bio || "(empty)"}\n` +
+    `- External Contact in Bio: ${contactInBio || "(none)"}\n` +
+    (note ? `- Team CRM Note: ${note}\n` : "") +
+    `\nANALYSIS INSTRUCTIONS:\n` +
+    `1. "persona_tag": A punchy 1-line Vietnamese badge with 1 emoji summarizing their spender archetype & vibe (max 44 chars, e.g. "🦈 Cá Mập Đêm Khuya · Đập Dứt Khoát" or "🐋 Đại Gia Kín Tiếng · Gu Nhóm Nhảy").\n` +
+    `2. "vibe_summary": 2 concise, insightful Vietnamese sentences explaining their taste in LIVE rooms (@idols), gifting habit (big single drops vs combo spam, loyal vs multi-room explorer), and account profile (e.g. low-follower private spender = high DM reply chance vs creator).\n` +
+    `3. "best_approach": 1-2 actionable Vietnamese sentences on HOW to talk to them (tone, Vietnamese pronoun mapping, what topic/vibe to compliment, and NEVER mentioning exact coin counts or begging).\n` +
+    `4. "recommended_pronoun": Choose best fit from ["em-anh", "em-chi", "minh-ban", "anh-em"].\n` +
+    `5. "recommended_tone": Choose best fit from ["warm", "friendly", "professional", "casual"].\n` +
+    `6. "golden_timing": 1 short Vietnamese line pointing out the best hours/moment to message them based on Peak Online Hours & timezone.\n` +
+    `7. "opening_hook": 1 irresistible, 100% natural native-speaker first DM in ${targetLangName} (${inferredLang}) tailored to this exact person (subtle nod to @idol stream vibe or their bio/culture, warm & high-EQ, easy to reply to, ZERO mention of coins/money).\n` +
+    `8. "opening_hook_vi": Natural Vietnamese translation of opening_hook.\n\n` +
+    `Return strict JSON only:\n` +
+    `{"persona_tag":"...","vibe_summary":"...","best_approach":"...","recommended_pronoun":"em-anh","recommended_tone":"warm","golden_timing":"...","opening_hook":"...","opening_hook_vi":"...","reply_lang":"${inferredLang}"}`;
+
+  try {
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.65);
+    if (!json || typeof json !== "object" || !String(json.vibe_summary || "").trim()) {
+      return { ok: false, error: "AI chưa trả về đúng định dạng phân tích Gu Đại Gia." };
+    }
+    const validPronouns = new Set(["em-anh", "em-chi", "minh-ban", "anh-em"]);
+    const validTones = new Set(["warm", "friendly", "professional", "casual"]);
+    const recPronoun = String(json.recommended_pronoun || "").trim().toLowerCase();
+    const recTone = String(json.recommended_tone || "").trim().toLowerCase();
+
+    const insight = {
+      persona_tag: String(json.persona_tag || "👑 Đại Gia Quốc Tế · Tiềm Năng").trim(),
+      vibe_summary: String(json.vibe_summary || "").trim(),
+      best_approach: String(json.best_approach || "").trim(),
+      recommended_pronoun: validPronouns.has(recPronoun) ? recPronoun : "em-anh",
+      recommended_tone: validTones.has(recTone) ? recTone : "warm",
+      golden_timing: String(json.golden_timing || peakHoursStr || "Nhắn ngay khi khách vừa tương tác trên LIVE").trim(),
+      opening_hook: String(json.opening_hook || "").trim(),
+      opening_hook_vi: String(json.opening_hook_vi || "").trim(),
+      reply_lang: String(json.reply_lang || inferredLang).trim(),
+      provider: providerLabel,
+      updated_at: new Date().toISOString()
+    };
+
+    // Also cache inside local VIP dossier if username is present!
+    if (username) {
+      await handleSaveVipDossier({
+        uid: String(rawDetail.user_id || rawDetail.uid || "").trim(),
+        u: username,
+        n: nickname,
+        lv,
+        coins: totalCoins,
+        gift: byGiftList.split(",")[0] || "",
+        idols: Array.isArray(rawDetail.by_idol)
+          ? rawDetail.by_idol.map((x) => x.idol_username).slice(0, 4).join(", ")
+          : byIdolList,
+        cc,
+        gender,
+        bio,
+        note,
+        aiInsight: insight
+      }).catch(() => {});
+    }
+
+    return { ok: true, insight, provider: providerLabel };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }
@@ -520,7 +1122,7 @@ async function translateViaGoogle(text, sourceLang, targetLang) {
     "https://translate.googleapis.com/translate_a/single" +
     `?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
 
-  const res = await fetchWithTimeout(url, { method: "GET" }, 10000);
+  const res = await fetchWithTimeout(url, { method: "GET" }, 8000);
   if (!res.ok) {
     throw new Error(`Google HTTP ${res.status}`);
   }
@@ -548,7 +1150,7 @@ async function translateViaMyMemory(text, sourceLang, targetLang) {
   const url =
     "https://api.mymemory.translated.net/get" +
     `?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(sl)}|${encodeURIComponent(tl)}`;
-  const res = await fetchWithTimeout(url, { method: "GET" }, 10000);
+  const res = await fetchWithTimeout(url, { method: "GET" }, 8000);
   if (!res.ok) {
     throw new Error(`MyMemory HTTP ${res.status}`);
   }
@@ -572,38 +1174,75 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
 
   await ensureCacheLoaded();
   const cfg = await getAllConfig();
-  const shouldUseGemini =
+  const shouldUseAi =
     Boolean(cfg.useGemini) &&
-    Boolean(cfg.geminiApiKey) &&
+    hasAnyAiKey(cfg) &&
     opts.preferFast !== true;
 
-  const mode = shouldUseGemini ? `gemini:${cfg.geminiModel}` : "free";
-  const tone = shouldUseGemini ? cfg.aiTone : "std";
-  const ctx = shouldUseGemini ? String(opts.chatContext || "").trim() : "";
-  const glossHash = shouldUseGemini ? hashContext(cfg.glossary || "") : "";
-  const key = getCacheKey(clean, sourceLang, targetLang, mode, tone, `${hashContext(ctx)}:${glossHash}`);
+  const mode = shouldUseAi
+    ? isXkiroActive(cfg)
+      ? `xkiro:${cfg.xkiroModel}`
+      : `gemini:${cfg.geminiModel}`
+    : "free";
+  const tone = shouldUseAi ? cfg.aiTone : "std";
+  const ctx = shouldUseAi ? String(opts.chatContext || "").trim() : "";
+  const pronounStyle = shouldUseAi ? String(opts.pronounStyle || "auto").trim() : "auto";
+  const contactNote = shouldUseAi ? String(opts.contactNote || "").trim() : "";
+  const glossHash = shouldUseAi ? hashContext(cfg.glossary || "") : "";
+  const aiGlossHash = hashContext(cfg.glossary || "");
+  const extraHash = `${hashContext(ctx)}:${glossHash}:${pronounStyle}:${hashContext(contactNote)}`;
+  const key = getCacheKey(clean, sourceLang, targetLang, mode, tone, extraHash);
 
-  if (!opts.bypassCache && translationCache.has(key)) {
-    const hit = translationCache.get(key);
-    translationCache.delete(key);
-    translationCache.set(key, hit);
-    return { ok: true, cached: true, ...hit };
+  const isIncomingAutoVi = (!sourceLang || sourceLang === "auto") && targetLang === "vi";
+  const isDefaultPronoun = (!pronounStyle || pronounStyle === "auto") && !contactNote;
+
+  if (!opts.bypassCache) {
+    const exactHit = getCacheHit(key);
+    if (exactHit) {
+      return { ok: true, cached: true, ...exactHit };
+    }
+    // Unified incoming auto -> vi cache: shares results with batch auto-translate in 0ms!
+    if (isIncomingAutoVi && isDefaultPronoun) {
+      if (shouldUseAi) {
+        const sharedAiHit = getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash));
+        if (sharedAiHit) {
+          return { ok: true, cached: true, ...sharedAiHit };
+        }
+      } else {
+        const sharedAiHit = getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash));
+        if (sharedAiHit) {
+          return { ok: true, cached: true, ...sharedAiHit };
+        }
+        const sharedFreeHit = getCacheHit(getIncomingViSharedKey(clean, false, ""));
+        if (sharedFreeHit) {
+          return { ok: true, cached: true, ...sharedFreeHit };
+        }
+      }
+    }
   }
 
-  // Deduplicate simultaneous identical in-flight requests
   if (!opts.bypassCache && inFlightTranslations.has(key)) {
     return inFlightTranslations.get(key);
   }
 
   const runPromise = (async () => {
-    if (shouldUseGemini) {
+    if (shouldUseAi) {
       try {
-        const aiRes = await translateViaGemini(clean, sourceLang, targetLang, cfg, ctx);
+        const aiRes = await translateViaGemini(clean, sourceLang, targetLang, cfg, ctx, {
+          pronounStyle,
+          contactNote
+        });
         setCache(key, aiRes);
+        if (isIncomingAutoVi && isDefaultPronoun) {
+          setCache(getIncomingViSharedKey(clean, true, aiGlossHash), aiRes);
+        }
         return { ok: true, ...aiRes };
       } catch (aiErr) {
         try {
           const gRes = await translateViaGoogle(clean, sourceLang, targetLang);
+          if (isIncomingAutoVi) {
+            setCache(getIncomingViSharedKey(clean, false, ""), gRes);
+          }
           return {
             ok: true,
             ...gRes,
@@ -612,7 +1251,7 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
         } catch (gErr) {
           return {
             ok: false,
-            error: `Lỗi Gemini (${aiErr?.message}) & Google (${gErr?.message})`
+            error: `Lỗi AI (${aiErr?.message}) & Google (${gErr?.message})`
           };
         }
       }
@@ -621,11 +1260,17 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
     try {
       const result = await translateViaGoogle(clean, sourceLang, targetLang);
       setCache(key, result);
+      if (isIncomingAutoVi) {
+        setCache(getIncomingViSharedKey(clean, false, ""), result);
+      }
       return { ok: true, ...result };
     } catch (err1) {
       try {
         const fallback = await translateViaMyMemory(clean, sourceLang, targetLang);
         setCache(key, fallback);
+        if (isIncomingAutoVi) {
+          setCache(getIncomingViSharedKey(clean, false, ""), fallback);
+        }
         return { ok: true, ...fallback };
       } catch (err2) {
         return {
@@ -646,27 +1291,38 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
 async function handleBatchAutoTranslate(texts, chatContext = "") {
   await ensureCacheLoaded();
   const cfg = await getAllConfig();
-  const useAi = Boolean(cfg.useGemini && cfg.geminiApiKey && cfg.aiAutoChat !== false);
-  const mode = useAi ? `gemini-batch:${cfg.geminiModel}` : "free";
+  const useAi = Boolean(cfg.useGemini && hasAnyAiKey(cfg) && cfg.aiAutoChat !== false);
+  const mode = useAi
+    ? isXkiroActive(cfg)
+      ? `xkiro-batch:${cfg.xkiroModel}`
+      : `gemini-batch:${cfg.geminiModel}`
+    : "free";
   const glossHash = useAi ? hashContext(cfg.glossary || "") : "";
+  const aiGlossHash = hashContext(cfg.glossary || "");
   const results = new Array(texts.length).fill(null);
 
-  // Deduplicate identical messages inside the same batch!
   const uniqueMisses = [];
   const textToMiss = new Map();
 
   for (let i = 0; i < texts.length; i++) {
     const clean = String(texts[i] || "").trim();
     if (!clean) continue;
-    const key = getCacheKey(clean, "auto", "vi", mode, "std", glossHash);
-    if (translationCache.has(key)) {
-      results[i] = { ok: true, cached: true, ...translationCache.get(key) };
+
+    const sharedKey = getIncomingViSharedKey(clean, useAi, glossHash);
+    const legacyKey = getCacheKey(clean, "auto", "vi", mode, "std", glossHash);
+    const hit =
+      getCacheHit(sharedKey) ||
+      (!useAi ? getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash)) : null) ||
+      getCacheHit(legacyKey);
+
+    if (hit) {
+      results[i] = { ok: true, cached: true, ...hit };
       continue;
     }
     if (textToMiss.has(clean)) {
       textToMiss.get(clean).indices.push(i);
     } else {
-      const entry = { indices: [i], text: clean, key };
+      const entry = { indices: [i], text: clean, sharedKey, legacyKey };
       textToMiss.set(clean, entry);
       uniqueMisses.push(entry);
     }
@@ -687,7 +1343,8 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
         const m = uniqueMisses[j];
         const hit = batchMap.get(j);
         if (hit && hit.translatedText) {
-          setCache(m.key, hit);
+          setCache(m.sharedKey, hit);
+          setCache(m.legacyKey, hit);
           for (const idx of m.indices) {
             results[idx] = { ok: true, ...hit };
           }
@@ -702,8 +1359,8 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
     if (results[m.indices[0]]) continue;
     try {
       const gRes = await translateViaGoogle(m.text, "auto", "vi");
-      const gKey = getCacheKey(m.text, "auto", "vi", "free", "std", "");
-      setCache(gKey, gRes);
+      setCache(getIncomingViSharedKey(m.text, false, ""), gRes);
+      setCache(getCacheKey(m.text, "auto", "vi", "free", "std", ""), gRes);
       for (const idx of m.indices) {
         results[idx] = { ok: true, ...gRes };
       }
@@ -715,6 +1372,157 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
   }
 
   return { ok: true, results };
+}
+
+// ===== VIP Whale Dossier Storage & Studio CRM Relay =====
+function normalizeVipDossier(raw, existing = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const cleanU = String(raw.u || raw.username || raw.uniqueId || "")
+    .trim()
+    .replace(/^@+/, "")
+    .toLowerCase();
+  if (!cleanU) return null;
+
+  const key = `tiktok:@${cleanU}`;
+  const incomingNote = typeof raw.note === "string" ? raw.note.trim() : "";
+  const preservedNote =
+    incomingNote || (raw.clearNote === true ? "" : String(existing?.note || "").trim());
+  const idolsStr = Array.isArray(raw.idols)
+    ? raw.idols.map((s) => String(s).trim()).filter(Boolean).join(", ")
+    : String(raw.idols ?? existing?.idols ?? "").trim();
+
+  const incomingInsight =
+    raw.aiInsight && typeof raw.aiInsight === "object"
+      ? raw.aiInsight
+      : raw.ai_insight && typeof raw.ai_insight === "object"
+        ? raw.ai_insight
+        : existing?.aiInsight || null;
+
+  return {
+    key,
+    uid: String(raw.uid ?? existing?.uid ?? "").trim(),
+    u: cleanU,
+    n: String(raw.n || raw.nickname || existing?.n || cleanU).trim(),
+    lv: Number(raw.lv ?? existing?.lv ?? 0) || 0,
+    coins: Number(raw.coins ?? existing?.coins ?? 0) || 0,
+    gift: String(raw.gift ?? existing?.gift ?? "").trim(),
+    idols: idolsStr,
+    cc: String(raw.cc ?? existing?.cc ?? "").trim().toUpperCase(),
+    gender: String(raw.gender ?? existing?.gender ?? "").trim(),
+    bio: String(raw.bio ?? existing?.bio ?? "").trim(),
+    note: preservedNote,
+    aiInsight: incomingInsight,
+    contacted: raw.contacted !== undefined ? Boolean(raw.contacted) : Boolean(existing?.contacted),
+    ts: Number(raw.ts) || Date.now()
+  };
+}
+
+async function handleSaveVipDossier(payload) {
+  const items = Array.isArray(payload) ? payload : [payload];
+  return new Promise((resolve) => {
+    chrome.storage.local.get({ [VIP_DOSSIERS_KEY]: {} }, (data) => {
+      const store =
+        data?.[VIP_DOSSIERS_KEY] && typeof data[VIP_DOSSIERS_KEY] === "object"
+          ? { ...data[VIP_DOSSIERS_KEY] }
+          : {};
+
+      let lastSaved = null;
+      let savedCount = 0;
+      for (const item of items) {
+        const cleanU = String(item?.u || item?.username || item?.uniqueId || "")
+          .trim()
+          .replace(/^@+/, "")
+          .toLowerCase();
+        const existing = cleanU ? store[`tiktok:@${cleanU}`] : null;
+        const norm = normalizeVipDossier(item, existing);
+        if (!norm) continue;
+        store[norm.key] = norm;
+        lastSaved = norm;
+        savedCount++;
+      }
+
+      if (!savedCount) {
+        resolve({ ok: false, error: "Dossier thiếu username hợp lệ." });
+        return;
+      }
+
+      // Cap at MAX_VIP_DOSSIERS (300) most recent entries
+      const entries = Object.entries(store);
+      let trimmedStore = store;
+      if (entries.length > MAX_VIP_DOSSIERS) {
+        entries.sort((a, b) => (Number(a[1]?.ts) || 0) - (Number(b[1]?.ts) || 0));
+        trimmedStore = Object.fromEntries(entries.slice(-MAX_VIP_DOSSIERS));
+      }
+
+      chrome.storage.local.set({ [VIP_DOSSIERS_KEY]: trimmedStore }, () => {
+        resolve({
+          ok: true,
+          dossier: lastSaved,
+          savedCount,
+          total: Object.keys(trimmedStore).length
+        });
+      });
+    });
+  });
+}
+
+async function handleStudioUpdateCrm(payload) {
+  if (!payload || typeof payload !== "object") {
+    return { ok: false, error: "Thiếu dữ liệu CRM." };
+  }
+  const cleanU = String(payload.u || payload.username || "")
+    .trim()
+    .replace(/^@+/, "")
+    .toLowerCase();
+
+  if (cleanU) {
+    await new Promise((resolve) => {
+      chrome.storage.local.get({ [VIP_DOSSIERS_KEY]: {} }, (data) => {
+        const store =
+          data?.[VIP_DOSSIERS_KEY] && typeof data[VIP_DOSSIERS_KEY] === "object"
+            ? { ...data[VIP_DOSSIERS_KEY] }
+            : {};
+        const key = `tiktok:@${cleanU}`;
+        if (store[key]) {
+          const updated = { ...store[key], ts: Date.now() };
+          if (typeof payload.note === "string") updated.note = payload.note.trim();
+          if (payload.contacted !== undefined) updated.contacted = Boolean(payload.contacted);
+          store[key] = updated;
+          chrome.storage.local.set({ [VIP_DOSSIERS_KEY]: store }, resolve);
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
+  await ensureStudioTabsLoaded();
+  const outbound = {
+    uid: String(payload.uid || "").trim(),
+    u: cleanU,
+    username: cleanU,
+    note: typeof payload.note === "string" ? payload.note.trim() : undefined,
+    contacted: payload.contacted !== undefined ? Boolean(payload.contacted) : undefined,
+    updatedAt: Number(payload.updatedAt) || Date.now()
+  };
+
+  let relayedTo = 0;
+  let pruned = false;
+  for (const tabId of Array.from(studioTabIds)) {
+    try {
+      await chrome.tabs.sendMessage(tabId, {
+        type: "APPLY_CRM_UPDATE",
+        payload: outbound
+      });
+      relayedTo++;
+    } catch {
+      studioTabIds.delete(tabId);
+      pruned = true;
+    }
+  }
+  if (pruned) persistStudioTabs();
+
+  return { ok: true, relayedTo, payload: outbound };
 }
 
 async function handleTestGemini(apiKey, model) {
@@ -741,7 +1549,12 @@ async function handleTestGemini(apiKey, model) {
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.sync.get(DEFAULT_SETTINGS, (existing) => {
-    chrome.storage.sync.set({ ...DEFAULT_SETTINGS, ...existing });
+    const next = { ...DEFAULT_SETTINGS, ...existing };
+    if (!existing.v26ProviderMigrated) {
+      next.aiProvider = "xkiro";
+      next.v26ProviderMigrated = true;
+    }
+    chrome.storage.sync.set(next);
   });
 
   chrome.contextMenus.removeAll(() => {
@@ -763,16 +1576,66 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }).catch(() => {});
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
     sendResponse({ ok: false, error: "Yêu cầu không hợp lệ." });
     return false;
+  }
+
+  if (msg.type === "STUDIO_REGISTER") {
+    registerStudioTab(sender?.tab?.id)
+      .then(() => sendResponse({ ok: true, tabId: sender?.tab?.id || null }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg.type === "SAVE_VIP_DOSSIER") {
+    if (msg.fromStudio && sender?.tab?.id) {
+      registerStudioTab(sender.tab.id).catch(() => {});
+    }
+    handleSaveVipDossier(msg.payload)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "STUDIO_UPDATE_CRM") {
+    handleStudioUpdateCrm(msg.payload)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "ANALYZE_WHALE_PROFILE") {
+    if (msg.fromStudio && sender?.tab?.id) {
+      registerStudioTab(sender.tab.id).catch(() => {});
+    }
+    getAllConfig()
+      .then((cfg) => analyzeWhaleProfileViaAi(msg.detail, cfg, msg.targetLang || cfg.targetLang))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "SUGGEST_VIP_ICEBREAKER") {
+    getAllConfig()
+      .then((cfg) =>
+        suggestVipIcebreaker(msg.dossier, msg.targetLang || cfg.targetLang, cfg, {
+          pronounStyle: msg.pronounStyle || "auto",
+          contactNote: msg.contactNote || ""
+        })
+      )
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
   }
 
   if (msg.type === "TRANSLATE") {
     handleTranslate(msg.text, msg.sourceLang || "auto", msg.targetLang || "vi", {
       preferFast: Boolean(msg.preferFast),
       chatContext: msg.chatContext || "",
+      pronounStyle: msg.pronounStyle || "auto",
+      contactNote: msg.contactNote || "",
       bypassCache: Boolean(msg.bypassCache)
     })
       .then((res) => sendResponse(res))
@@ -790,7 +1653,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "SUGGEST_REPLIES") {
     getAllConfig()
       .then((cfg) =>
-        suggestRepliesViaGemini(msg.text, msg.targetLang || cfg.targetLang, cfg, msg.chatContext || "")
+        suggestRepliesViaGemini(msg.text, msg.targetLang || cfg.targetLang, cfg, msg.chatContext || "", {
+          lastThemText: msg.lastThemText || "",
+          pronounStyle: msg.pronounStyle || "auto",
+          contactNote: msg.contactNote || ""
+        })
       )
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));

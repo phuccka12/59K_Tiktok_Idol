@@ -4,6 +4,7 @@ import csv
 from datetime import datetime, timedelta
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -11,8 +12,53 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from src.extractor import extract_contacts_from_bio
-from src.foreign_filter import classify_user_nationality
+from src.foreign_filter import classify_user_nationality, estimate_user_gender
 from src.models import EXPORT_COLUMNS, UserProfile
+
+_STORAGE_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_PROFILE_DBS: set[str] = set()
+
+COUNTRY_GROUPS: dict[str, set[str]] = {
+    "WESTERN": {"US", "EU", "EU/US", "US/EU", "GB", "UK", "FR", "DE", "CA", "AU", "IT", "NO", "NL", "ES", "SE", "PL", "LT", "CH", "BE", "AT", "IE", "NZ", "EN/GLOBAL"},
+    "EAST_ASIA": {"JP", "KR", "CN", "TW", "CN/TW", "HK"},
+    "SEA": {"TH", "ID", "MY", "PH", "SG", "KH", "LA", "MM"},
+    "MIDDLE_EAST": {"ME/AR", "SA", "AE", "QA", "KW", "OM", "EG", "TR", "MA", "YE", "IL", "IQ", "JO", "LB", "BH"},
+    "LATAM": {"ES/LATAM", "BR", "BR/PT", "MX", "CL", "CO", "AR", "PE", "HN", "SV", "GT", "PR", "VE", "EC", "DO"},
+    "RU_CIS": {"RU/UA", "RU", "UA", "KZ", "BY", "UZ"},
+}
+
+
+def matches_country_code(detected: str, country_filter: Optional[str]) -> bool:
+    cf = (country_filter or "").strip().upper()
+    if not cf or cf == "ALL":
+        return True
+    val = (detected or "").strip().upper()
+    if not val:
+        return False
+    if cf in COUNTRY_GROUPS:
+        group = COUNTRY_GROUPS[cf]
+        if val in group:
+            return True
+        return any(part in group for part in val.split("/"))
+    if val == cf:
+        return True
+    return cf in val.split("/")
+
+
+def _build_country_sql_clause(col_expr: str, country_filter: Optional[str]) -> tuple[str, list[str]]:
+    cf = (country_filter or "").strip().upper()
+    if not cf or cf == "ALL":
+        return "", []
+    codes = sorted(COUNTRY_GROUPS[cf]) if cf in COUNTRY_GROUPS else [cf]
+    placeholders = ", ".join("?" for _ in codes)
+    sub_clauses = [f"UPPER({col_expr}) IN ({placeholders})"]
+    params: list[str] = list(codes)
+    # Hỗ trợ các mã ghép bằng dấu '/' như CN/TW, ES/LATAM, EU/US
+    for code in codes:
+        if "/" not in code:
+            sub_clauses.append(f"('/' || UPPER({col_expr}) || '/') LIKE ?")
+            params.append(f"%/{code}/%")
+    return f"({' OR '.join(sub_clauses)})", params
 
 
 def _merge_csv_tokens(existing: str, new_val: str) -> str:
@@ -43,13 +89,21 @@ def _resolve_time_bounds(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    since = _normalize_bound(date_from, is_end=False)
-    until = _normalize_bound(date_to, is_end=True)
+    raw_from = (date_from or "").strip()
+    raw_to = (date_to or "").strip()
+    if raw_from and raw_to and raw_from > raw_to:
+        raw_from, raw_to = raw_to, raw_from
+    since = _normalize_bound(raw_from or None, is_end=False)
+    until = _normalize_bound(raw_to or None, is_end=True)
     if since or until:
         return since, until
 
     p = (period or "all").strip().lower()
     now = datetime.now()
+    if p == "15m":
+        return (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%S"), None
+    if p == "30m":
+        return (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S"), None
     if p == "1h":
         return (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S"), None
     if p == "6h":
@@ -102,6 +156,11 @@ _MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("note", "TEXT DEFAULT ''"),
     ("gift_count", "INTEGER DEFAULT 0"),
     ("total_coins", "INTEGER DEFAULT 0"),
+    ("gender", "TEXT DEFAULT 'unknown'"),
+    ("dm_open", "TEXT DEFAULT 'unknown'"),
+    ("is_creator", "INTEGER DEFAULT 0"),
+    ("account_region", "TEXT DEFAULT ''"),
+    ("bio_link", "TEXT DEFAULT ''"),
 ]
 
 
@@ -111,13 +170,18 @@ class ProfileStorage:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, timeout=30.0)
+        self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=15000")
         self._conn.execute("PRAGMA temp_store=MEMORY")
-        self._init_schema()
+        resolved_key = str(self.db_path.resolve())
+        if resolved_key not in _INITIALIZED_PROFILE_DBS:
+            with _STORAGE_SCHEMA_LOCK:
+                if resolved_key not in _INITIALIZED_PROFILE_DBS:
+                    self._init_schema()
+                    _INITIALIZED_PROFILE_DBS.add(resolved_key)
 
     def _init_schema(self) -> None:
         self._conn.execute(
@@ -178,6 +242,21 @@ class ProfileStorage:
             "CREATE INDEX IF NOT EXISTS idx_users_nationality ON users(nationality_status)"
         )
         self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_first_seen ON users(first_seen_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_last_seen ON users(last_seen_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_filter_cover ON users(privacy_status, nationality_status, gifter_level DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_coins ON users(total_coins DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_gender ON users(gender)"
+        )
+        self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS gifts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -208,8 +287,19 @@ class ProfileStorage:
             self._conn.execute("ALTER TABLE gifts ADD COLUMN gift_icon_url TEXT DEFAULT ''")
         if "avatar_url" not in gift_cols:
             self._conn.execute("ALTER TABLE gifts ADD COLUMN avatar_url TEXT DEFAULT ''")
+        if "dedupe_key" not in gift_cols:
+            self._conn.execute("ALTER TABLE gifts ADD COLUMN dedupe_key TEXT DEFAULT ''")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gifts_sent_at ON gifts(sent_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_gifts_dedupe ON gifts(dedupe_key) WHERE dedupe_key != ''"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gifts_nat_sent ON gifts(nationality_status, sent_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gifts_country_sent ON gifts(detected_country, sent_at DESC)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gifts_user_id ON gifts(user_id)"
@@ -251,6 +341,12 @@ class ProfileStorage:
             "CREATE INDEX IF NOT EXISTS idx_supporters_score ON room_supporters(room_score DESC)"
         )
         self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_supporters_user_id ON room_supporters(user_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_supporters_updated_score ON room_supporters(updated_at DESC, room_score DESC)"
+        )
+        self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS gifter_profiles (
                 user_id TEXT PRIMARY KEY,
@@ -265,10 +361,29 @@ class ProfileStorage:
                 nationality_status TEXT DEFAULT 'unknown',
                 detected_country TEXT DEFAULT '',
                 avatar_url TEXT DEFAULT '',
+                gender TEXT DEFAULT 'unknown',
+                dm_open TEXT DEFAULT 'unknown',
+                is_creator INTEGER DEFAULT 0,
+                account_region TEXT DEFAULT '',
+                bio_link TEXT DEFAULT '',
+                gifter_level INTEGER,
                 updated_at TEXT NOT NULL
             )
             """
         )
+        gp_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(gifter_profiles)").fetchall()
+        }
+        for col_name, col_def in [
+            ("gender", "TEXT DEFAULT 'unknown'"),
+            ("dm_open", "TEXT DEFAULT 'unknown'"),
+            ("is_creator", "INTEGER DEFAULT 0"),
+            ("account_region", "TEXT DEFAULT ''"),
+            ("bio_link", "TEXT DEFAULT ''"),
+            ("gifter_level", "INTEGER"),
+        ]:
+            if col_name not in gp_cols:
+                self._conn.execute(f"ALTER TABLE gifter_profiles ADD COLUMN {col_name} {col_def}")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS crm_contacts (
@@ -303,7 +418,77 @@ class ProfileStorage:
             WHERE COALESCE(contacted, 0) = 1 OR COALESCE(note, '') != ''
             """
         )
+        self._ensure_whale_insights_table()
         self._conn.commit()
+
+    def _ensure_whale_insights_table(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS whale_insights (
+                user_id TEXT PRIMARY KEY,
+                insight_json TEXT NOT NULL,
+                provider TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+    def save_whale_ai_insight(self, user_id: str, insight: dict) -> dict:
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise ValueError("Missing user_id")
+        self._ensure_whale_insights_table()
+        now_iso = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        normalized = {
+            "persona_tag": str(insight.get("persona_tag") or "").strip(),
+            "vibe_summary": str(insight.get("vibe_summary") or "").strip(),
+            "best_approach": str(insight.get("best_approach") or "").strip(),
+            "recommended_pronoun": str(insight.get("recommended_pronoun") or "auto").strip(),
+            "recommended_tone": str(insight.get("recommended_tone") or "warm").strip(),
+            "golden_timing": str(insight.get("golden_timing") or "").strip(),
+            "opening_hook": str(insight.get("opening_hook") or "").strip(),
+            "opening_hook_vi": str(insight.get("opening_hook_vi") or "").strip(),
+            "reply_lang": str(insight.get("reply_lang") or "en").strip(),
+            "provider": str(insight.get("provider") or "ai").strip(),
+            "updated_at": str(insight.get("updated_at") or now_iso).strip(),
+        }
+        payload = json.dumps(normalized, ensure_ascii=False)
+        self._conn.execute(
+            """
+            INSERT INTO whale_insights (user_id, insight_json, provider, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                insight_json = excluded.insight_json,
+                provider = excluded.provider,
+                updated_at = excluded.updated_at
+            """,
+            (uid, payload, normalized["provider"], normalized["updated_at"]),
+        )
+        self._conn.commit()
+        return normalized
+
+    def get_whale_ai_insight(self, user_id: str) -> Optional[dict]:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return None
+        self._ensure_whale_insights_table()
+        row = self._conn.execute(
+            "SELECT insight_json, provider, updated_at FROM whale_insights WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["insight_json"])
+            if isinstance(parsed, dict):
+                if not parsed.get("updated_at") and row["updated_at"]:
+                    parsed["updated_at"] = row["updated_at"]
+                if not parsed.get("provider") and row["provider"]:
+                    parsed["provider"] = row["provider"]
+                return parsed
+        except Exception:
+            return None
+        return None
 
     def close(self) -> None:
         self._conn.close()
@@ -312,16 +497,74 @@ class ProfileStorage:
         rows = self._conn.execute("SELECT user_id FROM users").fetchall()
         return {str(r["user_id"]) for r in rows}
 
+    def _backpropagate_user_meta(
+        self,
+        user_id: str,
+        nationality_status: str,
+        detected_country: str,
+        gifter_level: Optional[int],
+        avatar_url: str = "",
+    ) -> None:
+        """Đồng bộ ngược quốc tịch, quốc gia, cấp độ từ enrich/upsert về bảng gifts & room_supporters."""
+        if not user_id:
+            return
+        if nationality_status == "unknown" and not detected_country and gifter_level is None and not avatar_url:
+            return
+        self._conn.execute(
+            """
+            UPDATE gifts
+            SET nationality_status = CASE WHEN ? != 'unknown' THEN ? ELSE nationality_status END,
+                detected_country = CASE WHEN ? != '' THEN ? ELSE detected_country END,
+                gifter_level = COALESCE(MAX(COALESCE(gifter_level, 0), COALESCE(?, 0)), gifter_level, ?),
+                avatar_url = CASE WHEN avatar_url = '' AND ? != '' THEN ? ELSE avatar_url END
+            WHERE user_id = ?
+            """,
+            (
+                nationality_status,
+                nationality_status,
+                detected_country,
+                detected_country,
+                gifter_level,
+                gifter_level,
+                avatar_url,
+                avatar_url,
+                user_id,
+            ),
+        )
+        self._conn.execute(
+            """
+            UPDATE room_supporters
+            SET nationality_status = CASE WHEN ? != 'unknown' THEN ? ELSE nationality_status END,
+                detected_country = CASE WHEN ? != '' THEN ? ELSE detected_country END,
+                gifter_level = COALESCE(MAX(COALESCE(gifter_level, 0), COALESCE(?, 0)), gifter_level, ?),
+                avatar_url = CASE WHEN avatar_url = '' AND ? != '' THEN ? ELSE avatar_url END
+            WHERE user_id = ?
+            """,
+            (
+                nationality_status,
+                nationality_status,
+                detected_country,
+                detected_country,
+                gifter_level,
+                gifter_level,
+                avatar_url,
+                avatar_url,
+                user_id,
+            ),
+        )
+
     def upsert_gifter_profile(self, profile: UserProfile, updated_at: str) -> None:
-        """Lưu cache kết quả enrich (bio, contact_in_bio, follower, công khai/riêng tư) cho mọi đại gia."""
+        """Lưu cache kết quả enrich (bio, contact_in_bio, follower, công khai/riêng tư, giới tính) cho mọi đại gia."""
         contact = profile.contact_in_bio or extract_contacts_from_bio(profile.bio)
+        gender = profile.gender if profile.gender != "unknown" else estimate_user_gender(profile.username, profile.nickname, profile.bio)
         self._conn.execute(
             """
             INSERT INTO gifter_profiles (
                 user_id, username, nickname, bio, contact_in_bio,
                 follower_count, following_count, is_private, privacy_status,
-                nationality_status, detected_country, avatar_url, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                nationality_status, detected_country, avatar_url,
+                gender, dm_open, is_creator, account_region, bio_link, gifter_level, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = CASE WHEN excluded.username != '' THEN excluded.username ELSE gifter_profiles.username END,
                 nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE gifter_profiles.nickname END,
@@ -343,6 +586,12 @@ class ProfileStorage:
                     ELSE gifter_profiles.detected_country
                 END,
                 avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE gifter_profiles.avatar_url END,
+                gender = CASE WHEN excluded.gender != 'unknown' THEN excluded.gender ELSE gifter_profiles.gender END,
+                dm_open = CASE WHEN excluded.dm_open != 'unknown' THEN excluded.dm_open ELSE gifter_profiles.dm_open END,
+                is_creator = MAX(COALESCE(gifter_profiles.is_creator, 0), COALESCE(excluded.is_creator, 0)),
+                account_region = CASE WHEN excluded.account_region != '' THEN excluded.account_region ELSE gifter_profiles.account_region END,
+                bio_link = CASE WHEN excluded.bio_link != '' THEN excluded.bio_link ELSE gifter_profiles.bio_link END,
+                gifter_level = COALESCE(excluded.gifter_level, gifter_profiles.gifter_level),
                 updated_at = excluded.updated_at
             """,
             (
@@ -358,8 +607,21 @@ class ProfileStorage:
                 profile.nationality_status,
                 profile.detected_country,
                 profile.avatar_url,
+                gender,
+                profile.dm_open,
+                int(profile.is_creator),
+                profile.account_region,
+                profile.bio_link,
+                profile.gifter_level,
                 updated_at,
             ),
+        )
+        self._backpropagate_user_meta(
+            profile.user_id,
+            profile.nationality_status,
+            profile.detected_country,
+            profile.gifter_level,
+            profile.avatar_url,
         )
         self._conn.commit()
 
@@ -709,6 +971,106 @@ class ProfileStorage:
             self._conn.commit()
         return updated
 
+    def reassess_all_records(self) -> dict[str, int]:
+        """
+        Đánh giá lại quốc tịch + giới tính + đồng bộ ngược từ users/gifter_profiles sang gifts & room_supporters.
+        Khôi phục tức thì các đại gia Tây Ban Nha/Mỹ Latinh/Dubai bị gắn sai trước đây và gỡ nhãn EU/US sai của maliva.
+        """
+        stats = {"users": 0, "gifter_profiles": 0, "gifts": 0, "supporters": 0}
+
+        for r in self._conn.execute(
+            "SELECT user_id, username, nickname, bio, sample_comment, detected_language, avatar_url, "
+            "account_region, nationality_status, nationality_reason, detected_country, gender, gifter_level FROM users"
+        ).fetchall():
+            a = classify_user_nationality(
+                username=r["username"] or "",
+                nickname=r["nickname"] or "",
+                bio=r["bio"] or "",
+                comment=r["sample_comment"] or "",
+                comment_language=r["detected_language"] or "",
+                avatar_url=r["avatar_url"] or "",
+                account_region=r["account_region"] or "",
+            )
+            g = r["gender"] if (r["gender"] and r["gender"] != "unknown") else estimate_user_gender(
+                username=r["username"] or "", nickname=r["nickname"] or "", bio=r["bio"] or ""
+            )
+            new_country = a.detected_country or ("" if a.status == "unknown" and r["nationality_reason"] == "cdn:tos-maliva" else (r["detected_country"] or ""))
+            if a.status != r["nationality_status"] or new_country != (r["detected_country"] or "") or g != (r["gender"] or "unknown"):
+                self._conn.execute(
+                    "UPDATE users SET nationality_status = ?, nationality_reason = ?, detected_country = ?, gender = ? WHERE user_id = ?",
+                    (a.status, a.reason, new_country, g, r["user_id"]),
+                )
+                stats["users"] += 1
+            if a.status != "unknown" or new_country or r["gifter_level"] is not None:
+                self._backpropagate_user_meta(r["user_id"], a.status, new_country, r["gifter_level"], r["avatar_url"] or "")
+
+        for r in self._conn.execute(
+            "SELECT user_id, username, nickname, bio, avatar_url, account_region, nationality_status, detected_country, gender, gifter_level FROM gifter_profiles"
+        ).fetchall():
+            a = classify_user_nationality(
+                username=r["username"] or "",
+                nickname=r["nickname"] or "",
+                bio=r["bio"] or "",
+                avatar_url=r["avatar_url"] or "",
+                account_region=r["account_region"] or "",
+            )
+            g = r["gender"] if (r["gender"] and r["gender"] != "unknown") else estimate_user_gender(
+                username=r["username"] or "", nickname=r["nickname"] or "", bio=r["bio"] or ""
+            )
+            new_country = a.detected_country or (r["detected_country"] or "")
+            if a.status != r["nationality_status"] or new_country != (r["detected_country"] or "") or g != (r["gender"] or "unknown"):
+                self._conn.execute(
+                    "UPDATE gifter_profiles SET nationality_status = ?, detected_country = ?, gender = ? WHERE user_id = ?",
+                    (a.status, new_country, g, r["user_id"]),
+                )
+                stats["gifter_profiles"] += 1
+            if a.status != "unknown" or new_country or r["gifter_level"] is not None:
+                self._backpropagate_user_meta(r["user_id"], a.status, new_country, r["gifter_level"], r["avatar_url"] or "")
+
+        # Đánh giá lại các user trong gifts chưa có trong users/gifter_profiles (hoặc bị gắn nhầm vietnamese/unknown)
+        for r in self._conn.execute(
+            """
+            SELECT user_id, MAX(username) AS username, MAX(nickname) AS nickname,
+                   MAX(COALESCE(avatar_url, '')) AS avatar_url, MAX(nationality_status) AS nat, MAX(detected_country) AS cc
+            FROM gifts
+            GROUP BY user_id
+            """
+        ).fetchall():
+            a = classify_user_nationality(
+                username=r["username"] or "",
+                nickname=r["nickname"] or "",
+                avatar_url=r["avatar_url"] or "",
+            )
+            if a.status != "unknown" and (a.status != r["nat"] or (a.detected_country and a.detected_country != r["cc"])):
+                self._conn.execute(
+                    "UPDATE gifts SET nationality_status = ?, detected_country = COALESCE(NULLIF(?, ''), detected_country) WHERE user_id = ?",
+                    (a.status, a.detected_country, r["user_id"]),
+                )
+                stats["gifts"] += 1
+
+        for r in self._conn.execute(
+            """
+            SELECT user_id, MAX(username) AS username, MAX(nickname) AS nickname,
+                   MAX(COALESCE(avatar_url, '')) AS avatar_url, MAX(nationality_status) AS nat, MAX(detected_country) AS cc
+            FROM room_supporters
+            GROUP BY user_id
+            """
+        ).fetchall():
+            a = classify_user_nationality(
+                username=r["username"] or "",
+                nickname=r["nickname"] or "",
+                avatar_url=r["avatar_url"] or "",
+            )
+            if a.status != "unknown" and (a.status != r["nat"] or (a.detected_country and a.detected_country != r["cc"])):
+                self._conn.execute(
+                    "UPDATE room_supporters SET nationality_status = ?, detected_country = COALESCE(NULLIF(?, ''), detected_country) WHERE user_id = ?",
+                    (a.status, a.detected_country, r["user_id"]),
+                )
+                stats["supporters"] += 1
+
+        self._conn.commit()
+        return stats
+
     def record_gift(
         self,
         *,
@@ -728,16 +1090,18 @@ class ProfileStorage:
         unit_coins: int,
         total_coins: int,
         sent_at: str,
-    ) -> None:
-        """Ghi nhận 1 lượt đập quà vào bảng gifts và cộng dồn vào bảng users (nếu đã có)."""
+        dedupe_key: str = "",
+    ) -> bool:
+        """Ghi nhận 1 lượt đập quà vào bảng gifts (chống trùng bằng dedupe_key) và cộng dồn vào bảng users."""
         est_usd = round(total_coins * 0.005, 3)
-        self._conn.execute(
+        clean_dedupe = (dedupe_key or "").strip()
+        cur = self._conn.execute(
             """
-            INSERT INTO gifts (
+            INSERT OR IGNORE INTO gifts (
                 user_id, username, nickname, profile_url, avatar_url, gifter_level,
                 nationality_status, detected_country, idol_username,
-                gift_id, gift_name, gift_icon_url, repeat_count, unit_coins, total_coins, est_usd, sent_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                gift_id, gift_name, gift_icon_url, repeat_count, unit_coins, total_coins, est_usd, sent_at, dedupe_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -757,8 +1121,11 @@ class ProfileStorage:
                 int(total_coins),
                 est_usd,
                 sent_at,
+                clean_dedupe,
             ),
         )
+        if cur.rowcount == 0:
+            return False
         self._conn.execute(
             """
             UPDATE users
@@ -769,6 +1136,7 @@ class ProfileStorage:
             (int(repeat_count), int(total_coins), user_id),
         )
         self._conn.commit()
+        return True
 
     def fetch_recent_gifts(
         self,
@@ -781,9 +1149,16 @@ class ProfileStorage:
         period: str = "all",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        country: Optional[str] = None,
+        gender: Optional[str] = None,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
+
+        eff_nat = "COALESCE(NULLIF(u.nationality_status, 'unknown'), NULLIF(gp.nationality_status, 'unknown'), g.nationality_status)"
+        eff_cc = "COALESCE(NULLIF(u.detected_country, ''), NULLIF(gp.detected_country, ''), g.detected_country)"
+        eff_lv = "COALESCE(g.gifter_level, u.gifter_level, gp.gifter_level)"
+        eff_gender = "COALESCE(NULLIF(u.gender, 'unknown'), NULLIF(gp.gender, 'unknown'), 'unknown')"
 
         since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         if since_iso:
@@ -799,25 +1174,45 @@ class ProfileStorage:
             clauses.append("g.total_coins >= ?")
             params.append(int(min_coins))
         if min_level is not None:
-            clauses.append("g.gifter_level >= ?")
+            clauses.append(f"{eff_lv} >= ?")
             params.append(min_level)
         if max_level is not None:
-            clauses.append("g.gifter_level <= ?")
+            clauses.append(f"{eff_lv} <= ?")
             params.append(max_level)
 
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("g.nationality_status != 'vietnamese'")
+            clauses.append(f"{eff_nat} != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("g.nationality_status = 'foreign_confirmed'")
+            clauses.append(f"{eff_nat} = 'foreign_confirmed'")
+
+        cc_sql, cc_params = _build_country_sql_clause(eff_cc, country)
+        if cc_sql:
+            clauses.append(cc_sql)
+            params.extend(cc_params)
+
+        g_filter = (gender or "all").strip().lower()
+        if g_filter in ("male", "female"):
+            clauses.append(f"{eff_gender} = ?")
+            params.append(g_filter)
+        elif g_filter == "not_female":
+            clauses.append(f"{eff_gender} != 'female'")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 1000)))
         rows = self._conn.execute(
             f"""
-            SELECT g.*, COALESCE(NULLIF(g.avatar_url, ''), NULLIF(u.avatar_url, ''), '') AS avatar_url
+            SELECT
+                g.*,
+                COALESCE(NULLIF(g.avatar_url, ''), NULLIF(u.avatar_url, ''), NULLIF(gp.avatar_url, ''), '') AS avatar_url,
+                {eff_lv} AS gifter_level,
+                {eff_nat} AS nationality_status,
+                {eff_cc} AS detected_country,
+                {eff_gender} AS gender,
+                ROUND(g.total_coins * 0.0106, 2) AS whale_spend_usd
             FROM gifts g
             LEFT JOIN users u ON u.user_id = g.user_id
+            LEFT JOIN gifter_profiles gp ON gp.user_id = g.user_id
             {where_sql}
             ORDER BY g.id DESC
             LIMIT ?
@@ -837,14 +1232,19 @@ class ProfileStorage:
         period: str = "all",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        country: Optional[str] = None,
+        gender: Optional[str] = None,
+        only_uncontacted: bool = False,
+        min_idols: int = 0,
     ) -> list[dict]:
-        """
-        Xếp hạng tổng xu & số quà của từng người đập trực tiếp.
-        period: 'all' | '1h' | '6h' | '24h' | 'today' | 'yesterday' | '3d' | 'week' | 'month'
-        date_from / date_to: mốc thời gian tùy chỉnh (YYYY-MM-DD hoặc YYYY-MM-DDTHH:MM)
-        """
+        """Xếp hạng tổng xu & số quà của từng người đập trực tiếp (lọc chuẩn trước LIMIT)."""
         clauses: list[str] = []
         params: list = []
+
+        eff_nat = "COALESCE(NULLIF(u.nationality_status, 'unknown'), NULLIF(gp.nationality_status, 'unknown'), g.nationality_status)"
+        eff_cc = "COALESCE(NULLIF(u.detected_country, ''), NULLIF(gp.detected_country, ''), g.detected_country)"
+        eff_lv = "COALESCE(g.gifter_level, u.gifter_level, gp.gifter_level)"
+        eff_gender = "COALESCE(NULLIF(u.gender, 'unknown'), NULLIF(gp.gender, 'unknown'), 'unknown')"
 
         since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         if since_iso:
@@ -857,40 +1257,65 @@ class ProfileStorage:
             clauses.append("LOWER(g.idol_username) LIKE ?")
             params.append(f"%{idol_username.lstrip('@').strip().lower()}%")
         if min_level is not None:
-            clauses.append("g.gifter_level >= ?")
+            clauses.append(f"{eff_lv} >= ?")
             params.append(min_level)
         if max_level is not None:
-            clauses.append("g.gifter_level <= ?")
+            clauses.append(f"{eff_lv} <= ?")
             params.append(max_level)
 
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("g.nationality_status != 'vietnamese'")
+            clauses.append(f"{eff_nat} != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("g.nationality_status = 'foreign_confirmed'")
+            clauses.append(f"{eff_nat} = 'foreign_confirmed'")
+
+        cc_sql, cc_params = _build_country_sql_clause(eff_cc, country)
+        if cc_sql:
+            clauses.append(cc_sql)
+            params.extend(cc_params)
+
+        g_filter = (gender or "all").strip().lower()
+        if g_filter in ("male", "female"):
+            clauses.append(f"{eff_gender} = ?")
+            params.append(g_filter)
+        elif g_filter == "not_female":
+            clauses.append(f"{eff_gender} != 'female'")
+
+        if only_uncontacted:
+            clauses.append("COALESCE(c.contacted, u.contacted, 0) = 0")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        having_sql = "HAVING SUM(g.total_coins) >= ?" if min_coins > 0 else ""
+        having_parts: list[str] = []
         if min_coins > 0:
+            having_parts.append("SUM(g.total_coins) >= ?")
             params.append(int(min_coins))
+        if min_idols > 0:
+            having_parts.append("COUNT(DISTINCT g.idol_username) >= ?")
+            params.append(int(min_idols))
+        having_sql = f"HAVING {' AND '.join(having_parts)}" if having_parts else ""
         params.append(max(1, min(limit, 500)))
 
         query = f"""
             SELECT
                 g.user_id,
                 MAX(g.username) AS username,
-                MAX(g.nickname) AS nickname,
+                MAX(COALESCE(NULLIF(u.nickname, ''), NULLIF(gp.nickname, ''), g.nickname)) AS nickname,
                 MAX(g.profile_url) AS profile_url,
-                COALESCE(NULLIF(MAX(g.avatar_url), ''), NULLIF(MAX(u.avatar_url), ''), '') AS avatar_url,
-                MAX(g.gifter_level) AS gifter_level,
-                MAX(g.nationality_status) AS nationality_status,
-                MAX(g.detected_country) AS detected_country,
+                COALESCE(NULLIF(MAX(g.avatar_url), ''), NULLIF(MAX(u.avatar_url), ''), NULLIF(MAX(gp.avatar_url), ''), '') AS avatar_url,
+                MAX({eff_lv}) AS gifter_level,
+                MAX({eff_nat}) AS nationality_status,
+                MAX({eff_cc}) AS detected_country,
+                MAX({eff_gender}) AS gender,
+                MAX(COALESCE(NULLIF(u.contact_in_bio, ''), NULLIF(gp.contact_in_bio, ''), '')) AS contact_in_bio,
+                MAX(COALESCE(NULLIF(u.bio, ''), NULLIF(gp.bio, ''), '')) AS bio,
                 GROUP_CONCAT(DISTINCT g.idol_username) AS idols,
+                COUNT(DISTINCT g.idol_username) AS idol_count,
                 COUNT(DISTINCT SUBSTR(g.sent_at, 1, 10)) AS active_days,
                 COUNT(*) AS drop_events,
                 SUM(g.repeat_count) AS total_gifts,
                 SUM(g.total_coins) AS total_coins,
                 ROUND(SUM(g.total_coins) * 0.005, 2) AS est_usd,
+                ROUND(SUM(g.total_coins) * 0.0106, 2) AS whale_spend_usd,
                 MAX(g.total_coins) AS biggest_drop_coins,
                 MAX(g.sent_at) AS last_gift_at,
                 MAX(COALESCE(c.contacted, u.contacted, 0)) AS contacted,
@@ -899,6 +1324,7 @@ class ProfileStorage:
                 MAX(COALESCE(c.note, u.note, '')) AS note
             FROM gifts g
             LEFT JOIN users u ON u.user_id = g.user_id
+            LEFT JOIN gifter_profiles gp ON gp.user_id = g.user_id
             LEFT JOIN crm_contacts c ON c.user_id = g.user_id
             {where_sql}
             GROUP BY g.user_id
@@ -914,6 +1340,7 @@ class ProfileStorage:
             until_iso=until_iso,
         )
         for item in result:
+            item["contacted"] = bool(item.get("contacted", 0))
             bd = breakdowns.get(item["user_id"])
             item["biggest_gift"] = bd["biggest_gift"] if bd else ""
             item["gifts_summary"] = bd["gifts_summary"] if bd else ""
@@ -1002,9 +1429,19 @@ class ProfileStorage:
         period: str = "all",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        country: Optional[str] = None,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
+        eff_nat = (
+            "CASE "
+            "WHEN rs.nationality_status != 'unknown' THEN rs.nationality_status "
+            "WHEN u.nationality_status IS NOT NULL AND u.nationality_status != 'unknown' THEN u.nationality_status "
+            "WHEN gp.nationality_status IS NOT NULL AND gp.nationality_status != 'unknown' THEN gp.nationality_status "
+            "ELSE rs.nationality_status END"
+        )
+        eff_cc = "COALESCE(NULLIF(rs.detected_country, ''), NULLIF(u.detected_country, ''), NULLIF(gp.detected_country, ''), '')"
+
         since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         if since_iso:
             clauses.append("rs.updated_at >= ?")
@@ -1020,9 +1457,14 @@ class ProfileStorage:
             params.append(int(min_score))
         mode = (region_mode or "all").strip().lower()
         if mode == "exclude_vn":
-            clauses.append("rs.nationality_status != 'vietnamese'")
+            clauses.append(f"({eff_nat}) != 'vietnamese'")
         elif mode == "foreign_strict":
-            clauses.append("rs.nationality_status = 'foreign_confirmed'")
+            clauses.append(f"({eff_nat}) = 'foreign_confirmed'")
+
+        cc_sql, cc_params = _build_country_sql_clause(eff_cc, country)
+        if cc_sql:
+            clauses.append(cc_sql)
+            params.extend(cc_params)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 500)))
@@ -1032,25 +1474,27 @@ class ProfileStorage:
                 rs.idol_username,
                 rs.user_id,
                 rs.username,
-                rs.nickname,
+                COALESCE(NULLIF(rs.nickname, ''), NULLIF(u.nickname, ''), NULLIF(gp.nickname, ''), '') AS nickname,
                 rs.profile_url,
-                COALESCE(NULLIF(rs.avatar_url, ''), NULLIF(u.avatar_url, ''), NULLIF(g.avatar_url, ''), '') AS avatar_url,
-                COALESCE(rs.gifter_level, u.gifter_level, g.max_lv) AS gifter_level,
-                CASE
-                    WHEN rs.nationality_status != 'unknown' THEN rs.nationality_status
-                    WHEN u.nationality_status IS NOT NULL AND u.nationality_status != 'unknown' THEN u.nationality_status
-                    WHEN g.nat IS NOT NULL AND g.nat != 'unknown' THEN g.nat
-                    ELSE rs.nationality_status
-                END AS nationality_status,
-                COALESCE(NULLIF(rs.detected_country, ''), NULLIF(u.detected_country, ''), NULLIF(g.country, ''), '') AS detected_country,
+                COALESCE(NULLIF(rs.avatar_url, ''), NULLIF(u.avatar_url, ''), NULLIF(gp.avatar_url, ''), NULLIF(g.avatar_url, ''), '') AS avatar_url,
+                COALESCE(rs.gifter_level, u.gifter_level, gp.gifter_level, g.max_lv) AS gifter_level,
+                {eff_nat} AS nationality_status,
+                COALESCE(NULLIF(rs.detected_country, ''), NULLIF(u.detected_country, ''), NULLIF(gp.detected_country, ''), NULLIF(g.country, ''), '') AS detected_country,
+                COALESCE(NULLIF(u.gender, 'unknown'), NULLIF(gp.gender, 'unknown'), 'unknown') AS gender,
+                COALESCE(c.contacted, u.contacted, 0) AS contacted,
+                COALESCE(c.contacted_by, '') AS contacted_by,
+                COALESCE(c.note, u.note, '') AS note,
                 rs.rank_pos,
                 rs.room_score,
                 ROUND(rs.room_score * 0.005, 2) AS est_usd,
+                ROUND(rs.room_score * 0.0106, 2) AS whale_spend_usd,
                 rs.updated_at
             FROM room_supporters rs
             LEFT JOIN users u ON u.user_id = rs.user_id
+            LEFT JOIN gifter_profiles gp ON gp.user_id = rs.user_id
+            LEFT JOIN crm_contacts c ON c.user_id = rs.user_id
             LEFT JOIN (
-                SELECT user_id, MAX(gifter_level) AS max_lv, MAX(nationality_status) AS nat,
+                SELECT user_id, MAX(gifter_level) AS max_lv,
                        MAX(detected_country) AS country, MAX(COALESCE(avatar_url, '')) AS avatar_url
                 FROM gifts GROUP BY user_id
             ) g ON g.user_id = rs.user_id
@@ -1179,8 +1623,12 @@ class ProfileStorage:
             "SELECT * FROM crm_contacts WHERE user_id = ?",
             (user_id,),
         ).fetchone()
+        sup_row = self._conn.execute(
+            "SELECT * FROM room_supporters WHERE user_id = ? ORDER BY room_score DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
 
-        if summary_row is None and user_row is None:
+        if summary_row is None and user_row is None and gp_row is None and sup_row is None:
             return None
 
         by_idol = [
@@ -1231,22 +1679,60 @@ class ProfileStorage:
         ).fetchall()
         peak_hours = [f"{r['hh']}h ({int(r['coins'] or 0):,} xu)" for r in hour_rows if r["hh"]]
 
-        base = dict(summary_row) if summary_row else {
-            "user_id": user_id,
-            "username": user_row["username"],
-            "nickname": user_row["nickname"],
-            "profile_url": user_row["profile_url"],
-            "avatar_url": user_row["avatar_url"] or "",
-            "gifter_level": user_row["gifter_level"],
-            "nationality_status": user_row["nationality_status"],
-            "detected_country": user_row["detected_country"],
-            "total_drops": 0,
-            "total_gifts": 0,
-            "total_coins": 0,
-            "est_usd": 0.0,
-            "first_gift_at": user_row["first_seen_at"],
-            "last_gift_at": user_row["last_seen_at"],
-        }
+        if summary_row is not None:
+            base = dict(summary_row)
+        elif user_row is not None:
+            base = {
+                "user_id": user_id,
+                "username": user_row["username"],
+                "nickname": user_row["nickname"],
+                "profile_url": user_row["profile_url"],
+                "avatar_url": user_row["avatar_url"] or "",
+                "gifter_level": user_row["gifter_level"],
+                "nationality_status": user_row["nationality_status"],
+                "detected_country": user_row["detected_country"],
+                "total_drops": 0,
+                "total_gifts": 0,
+                "total_coins": int(user_row["total_coins"] or 0),
+                "est_usd": round(int(user_row["total_coins"] or 0) * 0.005, 2),
+                "first_gift_at": user_row["first_seen_at"],
+                "last_gift_at": user_row["last_seen_at"],
+            }
+        elif gp_row is not None:
+            base = {
+                "user_id": user_id,
+                "username": gp_row["username"],
+                "nickname": gp_row["nickname"] or "",
+                "profile_url": f"https://www.tiktok.com/@{gp_row['username']}",
+                "avatar_url": gp_row["avatar_url"] or "",
+                "gifter_level": gp_row["gifter_level"],
+                "nationality_status": gp_row["nationality_status"] or "unknown",
+                "detected_country": gp_row["detected_country"] or "",
+                "total_drops": 0,
+                "total_gifts": 0,
+                "total_coins": 0,
+                "est_usd": 0.0,
+                "first_gift_at": gp_row["updated_at"],
+                "last_gift_at": gp_row["updated_at"],
+            }
+        else:
+            sup_coins = int(sup_row["room_score"] or 0) if sup_row else 0
+            base = {
+                "user_id": user_id,
+                "username": sup_row["username"] if sup_row else user_id,
+                "nickname": (sup_row["nickname"] if sup_row else "") or "",
+                "profile_url": (sup_row["profile_url"] if sup_row else "") or "",
+                "avatar_url": (sup_row["avatar_url"] if sup_row else "") or "",
+                "gifter_level": sup_row["gifter_level"] if sup_row else None,
+                "nationality_status": (sup_row["nationality_status"] if sup_row else "unknown") or "unknown",
+                "detected_country": (sup_row["detected_country"] if sup_row else "") or "",
+                "total_drops": 0,
+                "total_gifts": 0,
+                "total_coins": sup_coins,
+                "est_usd": round(sup_coins * 0.005, 2),
+                "first_gift_at": (sup_row["updated_at"] if sup_row else "") or "",
+                "last_gift_at": (sup_row["updated_at"] if sup_row else "") or "",
+            }
         if user_row is not None:
             if not base.get("avatar_url") and user_row["avatar_url"]:
                 base["avatar_url"] = user_row["avatar_url"]
@@ -1257,6 +1743,9 @@ class ProfileStorage:
             base["follower_count"] = user_row["follower_count"] if user_row["follower_count"] is not None else (gp_row["follower_count"] if gp_row else None)
             base["following_count"] = user_row["following_count"] if user_row["following_count"] is not None else (gp_row["following_count"] if gp_row else None)
             base["privacy_status"] = user_row["privacy_status"] or (gp_row["privacy_status"] if gp_row else "unverified")
+            base["gender"] = (user_row["gender"] if "gender" in user_row.keys() and user_row["gender"] and user_row["gender"] != "unknown" else (gp_row["gender"] if gp_row and "gender" in gp_row.keys() else "unknown")) or "unknown"
+            base["dm_open"] = (user_row["dm_open"] if "dm_open" in user_row.keys() and user_row["dm_open"] and user_row["dm_open"] != "unknown" else (gp_row["dm_open"] if gp_row and "dm_open" in gp_row.keys() else "unknown")) or "unknown"
+            base["is_creator"] = bool(user_row["is_creator"] if "is_creator" in user_row.keys() else (gp_row["is_creator"] if gp_row and "is_creator" in gp_row.keys() else 0))
             base["contacted"] = bool(user_row["contacted"])
             base["note"] = user_row["note"] or ""
         elif gp_row is not None:
@@ -1267,6 +1756,9 @@ class ProfileStorage:
             base["follower_count"] = gp_row["follower_count"]
             base["following_count"] = gp_row["following_count"]
             base["privacy_status"] = gp_row["privacy_status"] or "unverified"
+            base["gender"] = (gp_row["gender"] if "gender" in gp_row.keys() else "unknown") or "unknown"
+            base["dm_open"] = (gp_row["dm_open"] if "dm_open" in gp_row.keys() else "unknown") or "unknown"
+            base["is_creator"] = bool(gp_row["is_creator"] if "is_creator" in gp_row.keys() else 0)
             base["contacted"] = False
             base["note"] = ""
         else:
@@ -1275,6 +1767,9 @@ class ProfileStorage:
             base["follower_count"] = None
             base["following_count"] = None
             base["privacy_status"] = "unverified"
+            base["gender"] = "unknown"
+            base["dm_open"] = "unknown"
+            base["is_creator"] = False
             base["contacted"] = False
             base["note"] = ""
 
@@ -1405,6 +1900,16 @@ class ProfileStorage:
             "peak_day_date": peak_day["day_label"] if peak_day else "",
             "daily_series": daily_30d,
         }
+        distinct_days_row = self._conn.execute(
+            "SELECT COUNT(DISTINCT SUBSTR(sent_at, 1, 10)) AS d FROM gifts WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        base["active_days"] = max(
+            int(distinct_days_row["d"] or 0) if distinct_days_row else 0,
+            active_days_30d,
+            1 if int(base.get("total_coins") or 0) > 0 else 0,
+        )
+        base["ai_insight"] = self.get_whale_ai_insight(user_id)
         return base
 
     def fetch_potential_leads(
@@ -1427,6 +1932,9 @@ class ProfileStorage:
         tier: str = "all",
         only_uncontacted: bool = False,
         has_contact: bool = False,
+        country: Optional[str] = None,
+        gender: Optional[str] = None,
+        exclude_creators: bool = False,
         sort_by: str = "score",
         limit: int = 200,
     ) -> list[dict]:
@@ -1507,9 +2015,9 @@ class ProfileStorage:
         ).fetchall():
             sup_map[r["user_id"]] = dict(r)
 
-        # 3. Gom profile từ bảng users + gifter_profiles (cache enrich cho đại gia ngoài nhóm Lv.21-27)
+        # 3. Gom profile từ bảng users + gifter_profiles (không quét thừa gift_breakdowns ở đây!)
         user_map: dict[str, dict] = {}
-        for u in self.fetch_users():
+        for u in self.fetch_users(include_breakdowns=False):
             user_map[u["user_id"]] = u
 
         gp_map: dict[str, dict] = {}
@@ -1566,6 +2074,7 @@ class ProfileStorage:
 
             levels = [x for x in (
                 u["gifter_level"] if u else None,
+                gp.get("gifter_level") if gp else None,
                 g["gifter_level"] if g else None,
                 s["gifter_level"] if s else None,
             ) if x is not None]
@@ -1578,17 +2087,37 @@ class ProfileStorage:
                 or (s["nationality_status"] if s and s["nationality_status"] != "unknown" else "")
                 or "unknown"
             )
-            country = (
+            country_val = (
                 (u["detected_country"] if u else "")
                 or (gp["detected_country"] if gp else "")
                 or (g["detected_country"] if g else "")
                 or (s["detected_country"] if s else "")
             )
+            user_gender = (
+                (u.get("gender") if u and u.get("gender") not in (None, "", "unknown") else "")
+                or (gp.get("gender") if gp and gp.get("gender") not in (None, "", "unknown") else "")
+                or estimate_user_gender(username, nickname, ((u["bio"] if u else "") or (gp["bio"] if gp else "")))
+            )
+            dm_open = (
+                (u.get("dm_open") if u and u.get("dm_open") not in (None, "", "unknown") else "")
+                or (gp.get("dm_open") if gp and gp.get("dm_open") not in (None, "", "unknown") else "")
+                or "unknown"
+            )
+            is_creator = bool((u and u.get("is_creator")) or (gp and gp.get("is_creator")))
 
             mode = (region_mode or "all").strip().lower()
             if mode == "foreign_strict" and nat != "foreign_confirmed":
                 continue
             if mode == "exclude_vn" and nat == "vietnamese":
+                continue
+            if not matches_country_code(country_val, country):
+                continue
+            g_filter = (gender or "all").strip().lower()
+            if g_filter in ("male", "female") and user_gender != g_filter:
+                continue
+            if g_filter == "not_female" and user_gender == "female":
+                continue
+            if exclude_creators and is_creator:
                 continue
             if min_level is not None and (gifter_level is None or gifter_level < min_level):
                 continue
@@ -1724,6 +2253,15 @@ class ProfileStorage:
             ):
                 reply_score += 8
                 reply_reasons.append("Hay follow lại")
+            if dm_open == "open":
+                reply_score += 10
+                reply_reasons.append("Mở chat lạ")
+            elif dm_open == "restricted":
+                reply_score -= 25
+                reply_reasons.append("Hạn chế DM")
+            if is_creator:
+                reply_score -= 10
+                reply_reasons.append("Streamer/Shop")
             reply_score = max(0, min(100, reply_score))
 
             if min_reply_score > 0 and reply_score < min_reply_score:
@@ -1813,10 +2351,14 @@ class ProfileStorage:
                     "room_score": room_score,
                     "effective_coins": effective_coins,
                     "est_usd": round(effective_coins * 0.005, 2),
+                    "whale_spend_usd": round(effective_coins * 0.0106, 2),
                     "period_gifts": period_gifts,
                     "active_days": active_days,
                     "nationality_status": nat,
-                    "detected_country": country,
+                    "detected_country": country_val,
+                    "gender": user_gender,
+                    "dm_open": dm_open,
+                    "is_creator": is_creator,
                     "privacy_status": privacy_status,
                     "follower_count": follower_count,
                     "contact_in_bio": contact_in_bio,
@@ -1886,6 +2428,8 @@ class ProfileStorage:
             init_coins = max(int(profile.total_coins or 0), int(gift_agg["tc"] or 0))
             profile.gift_count = init_gifts
             profile.total_coins = init_coins
+            if profile.gender == "unknown":
+                profile.gender = estimate_user_gender(profile.username, profile.nickname, profile.bio)
             self._conn.execute(
                 """
                 INSERT INTO users (
@@ -1896,8 +2440,9 @@ class ProfileStorage:
                     bio, contact_in_bio, contacted, note, gift_count, total_coins, avatar_url,
                     follower_count, following_count, heart_count, video_count,
                     verified, is_private, privacy_status, is_moderator, is_top_gifter,
+                    gender, dm_open, is_creator, account_region, bio_link,
                     idol_username, event_type, first_seen_at, last_seen_at, seen_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     profile.user_id,
@@ -1929,12 +2474,24 @@ class ProfileStorage:
                     profile.privacy_status,
                     int(profile.is_moderator),
                     int(profile.is_top_gifter),
+                    profile.gender,
+                    profile.dm_open,
+                    int(profile.is_creator),
+                    profile.account_region,
+                    profile.bio_link,
                     profile.idol_username,
                     profile.event_type,
                     profile.first_seen_at,
                     profile.last_seen_at,
                     profile.seen_count,
                 ),
+            )
+            self._backpropagate_user_meta(
+                profile.user_id,
+                profile.nationality_status,
+                profile.detected_country,
+                profile.gifter_level,
+                profile.avatar_url,
             )
             self._conn.commit()
             return True, profile
@@ -1961,6 +2518,8 @@ class ProfileStorage:
         merged_comment = profile.sample_comment or row["sample_comment"]
         merged_lang = profile.detected_language or row["detected_language"]
         merged_avatar = profile.avatar_url or row["avatar_url"]
+        merged_acc_region = profile.account_region or (row["account_region"] if "account_region" in row.keys() else "")
+        merged_bio_link = profile.bio_link or (row["bio_link"] if "bio_link" in row.keys() else "")
 
         # Đánh giá lại quốc tịch trên dữ liệu đã gộp đầy đủ nhất
         reassessed = classify_user_nationality(
@@ -1970,7 +2529,17 @@ class ProfileStorage:
             comment=merged_comment,
             comment_language=merged_lang,
             avatar_url=merged_avatar,
+            account_region=merged_acc_region,
         )
+        existing_gender = row["gender"] if "gender" in row.keys() else "unknown"
+        merged_gender = (
+            profile.gender
+            if profile.gender != "unknown"
+            else (existing_gender if existing_gender and existing_gender != "unknown" else estimate_user_gender(merged_username, merged_nickname, merged_bio))
+        )
+        existing_dm = row["dm_open"] if "dm_open" in row.keys() else "unknown"
+        merged_dm = profile.dm_open if profile.dm_open != "unknown" else (existing_dm or "unknown")
+        merged_creator = bool(profile.is_creator or (row["is_creator"] if "is_creator" in row.keys() else 0))
 
         merged_private = bool(profile.is_private or row["is_private"])
         existing_priv = row["privacy_status"] or "unverified"
@@ -2017,6 +2586,11 @@ class ProfileStorage:
             privacy_status=merged_privacy_status,
             is_moderator=bool(profile.is_moderator or row["is_moderator"]),
             is_top_gifter=bool(profile.is_top_gifter or row["is_top_gifter"]),
+            gender=merged_gender,
+            dm_open=merged_dm,
+            is_creator=merged_creator,
+            account_region=merged_acc_region,
+            bio_link=merged_bio_link,
             idol_username=_merge_csv_tokens(row["idol_username"], profile.idol_username),
             event_type=_merge_csv_tokens(row["event_type"], profile.event_type),
             first_seen_at=row["first_seen_at"],
@@ -2034,6 +2608,7 @@ class ProfileStorage:
                 bio = ?, contact_in_bio = ?, contacted = ?, note = ?, avatar_url = ?,
                 follower_count = ?, following_count = ?, heart_count = ?, video_count = ?,
                 verified = ?, is_private = ?, privacy_status = ?, is_moderator = ?, is_top_gifter = ?,
+                gender = ?, dm_open = ?, is_creator = ?, account_region = ?, bio_link = ?,
                 idol_username = ?, event_type = ?, last_seen_at = ?, seen_count = ?
             WHERE user_id = ?
             """,
@@ -2064,12 +2639,24 @@ class ProfileStorage:
                 merged.privacy_status,
                 int(merged.is_moderator),
                 int(merged.is_top_gifter),
+                merged.gender,
+                merged.dm_open,
+                int(merged.is_creator),
+                merged.account_region,
+                merged.bio_link,
                 merged.idol_username,
                 merged.event_type,
                 merged.last_seen_at,
                 merged.seen_count,
                 merged.user_id,
             ),
+        )
+        self._backpropagate_user_meta(
+            merged.user_id,
+            merged.nationality_status,
+            merged.detected_country,
+            merged.gifter_level,
+            merged.avatar_url,
         )
         self._conn.commit()
         return False, merged
@@ -2089,7 +2676,13 @@ class ProfileStorage:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         search: Optional[str] = None,
+        country: Optional[str] = None,
+        gender: Optional[str] = None,
+        min_coins: int = 0,
         sort_by: str = "level",
+        limit: Optional[int] = None,
+        offset: int = 0,
+        include_breakdowns: bool = True,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
@@ -2100,10 +2693,13 @@ class ProfileStorage:
         if max_level is not None:
             clauses.append("u.gifter_level <= ?")
             params.append(max_level)
+        if min_coins > 0:
+            clauses.append("COALESCE(u.total_coins, 0) >= ?")
+            params.append(int(min_coins))
         if idol_username:
             cleaned = idol_username.lstrip("@").strip().lower()
-            clauses.append("LOWER(u.idol_username) LIKE ?")
-            params.append(f"%{cleaned}%")
+            clauses.append("(',' || REPLACE(LOWER(u.idol_username), ' ', '') || ',') LIKE ?")
+            params.append(f"%,{cleaned},%")
         if verified_public_only:
             clauses.append("u.privacy_status = 'public_confirmed'")
             clauses.append("COALESCE(u.is_private, 0) = 0")
@@ -2115,15 +2711,18 @@ class ProfileStorage:
         if has_contact:
             clauses.append("COALESCE(u.contact_in_bio, '') != ''")
         since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
-        if since_iso:
-            clauses.append("u.first_seen_at >= ?")
-            params.append(since_iso)
-        if until_iso:
-            clauses.append("u.first_seen_at <= ?")
-            params.append(until_iso)
+        if since_iso and until_iso:
+            clauses.append("((u.first_seen_at >= ? AND u.first_seen_at <= ?) OR (u.last_seen_at >= ? AND u.last_seen_at <= ?))")
+            params.extend([since_iso, until_iso, since_iso, until_iso])
+        elif since_iso:
+            clauses.append("(u.last_seen_at >= ? OR u.first_seen_at >= ?)")
+            params.extend([since_iso, since_iso])
+        elif until_iso:
+            clauses.append("(u.first_seen_at <= ? OR u.last_seen_at <= ?)")
+            params.extend([until_iso, until_iso])
         if date_prefix and not since_iso and not until_iso:
-            clauses.append("u.first_seen_at LIKE ?")
-            params.append(f"{date_prefix.strip()}%")
+            clauses.append("(u.first_seen_at LIKE ? OR u.last_seen_at LIKE ?)")
+            params.extend([f"{date_prefix.strip()}%", f"{date_prefix.strip()}%"])
         if search:
             q = f"%{search.strip().lower()}%"
             clauses.append(
@@ -2139,16 +2738,33 @@ class ProfileStorage:
         elif mode == "foreign_strict":
             clauses.append("u.nationality_status = 'foreign_confirmed'")
 
+        cc_sql, cc_params = _build_country_sql_clause("u.detected_country", country)
+        if cc_sql:
+            clauses.append(cc_sql)
+            params.extend(cc_params)
+
+        g_filter = (gender or "all").strip().lower()
+        if g_filter in ("male", "female"):
+            clauses.append("COALESCE(u.gender, 'unknown') = ?")
+            params.append(g_filter)
+        elif g_filter == "not_female":
+            clauses.append("COALESCE(u.gender, 'unknown') != 'female'")
+
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sb = (sort_by or "level").strip().lower()
         if sb == "newest":
-            order_sql = "u.first_seen_at DESC, u.last_seen_at DESC, u.gifter_level DESC"
+            order_sql = "u.last_seen_at DESC, u.first_seen_at DESC, u.gifter_level DESC"
         elif sb == "coins":
-            order_sql = "COALESCE(u.total_coins, 0) DESC, u.gifter_level DESC, u.first_seen_at DESC"
+            order_sql = "COALESCE(u.total_coins, 0) DESC, u.gifter_level DESC, u.last_seen_at DESC"
         elif sb == "followers":
             order_sql = "COALESCE(u.follower_count, 0) DESC, u.gifter_level DESC"
         else:
             order_sql = "u.gifter_level DESC, u.last_seen_at DESC, u.follower_count DESC"
+
+        limit_sql = ""
+        if limit is not None and limit > 0:
+            limit_sql = "LIMIT ? OFFSET ?"
+            params.extend([int(limit), max(0, int(offset))])
 
         query = f"""
             SELECT
@@ -2161,6 +2777,7 @@ class ProfileStorage:
             LEFT JOIN crm_contacts c ON c.user_id = u.user_id
             {where_sql}
             ORDER BY {order_sql}
+            {limit_sql}
         """
         rows = self._conn.execute(query, params).fetchall()
         result: list[dict] = []
@@ -2176,21 +2793,27 @@ class ProfileStorage:
             item["note"] = item.pop("crm_note", item.get("note") or "") or ""
             item["gift_count"] = int(item.get("gift_count") or 0)
             item["total_coins"] = int(item.get("total_coins") or 0)
+            item["est_usd"] = round(item["total_coins"] * 0.005, 2)
+            item["whale_spend_usd"] = round(item["total_coins"] * 0.0106, 2)
             item["is_moderator"] = bool(item["is_moderator"])
             item["is_top_gifter"] = bool(item["is_top_gifter"])
+            item["is_creator"] = bool(item.get("is_creator", 0))
+            item["gender"] = item.get("gender") or "unknown"
+            item["dm_open"] = item.get("dm_open") or "unknown"
             item["gifts_summary"] = ""
             item["biggest_gift"] = ""
             item["gifts_breakdown"] = []
             result.append(item)
-        gifted_ids = [item["user_id"] for item in result if item["total_coins"] > 0 or item["gift_count"] > 0]
-        if gifted_ids:
-            breakdowns = self._fetch_gift_breakdowns(gifted_ids)
-            for item in result:
-                bd = breakdowns.get(item["user_id"])
-                if bd:
-                    item["gifts_summary"] = bd["gifts_summary"]
-                    item["biggest_gift"] = bd["biggest_gift"]
-                    item["gifts_breakdown"] = bd["gifts_breakdown"]
+        if include_breakdowns:
+            gifted_ids = [item["user_id"] for item in result if item["total_coins"] > 0 or item["gift_count"] > 0]
+            if gifted_ids:
+                breakdowns = self._fetch_gift_breakdowns(gifted_ids)
+                for item in result:
+                    bd = breakdowns.get(item["user_id"])
+                    if bd:
+                        item["gifts_summary"] = bd["gifts_summary"]
+                        item["biggest_gift"] = bd["biggest_gift"]
+                        item["gifts_breakdown"] = bd["gifts_breakdown"]
         return result
 
     def get_stats(self) -> dict:
@@ -2236,15 +2859,18 @@ class ProfileStorage:
         region_mode: str = "all",
         public_only: bool = False,
         verified_public_only: bool = False,
+        rows: Optional[list[dict]] = None,
     ) -> int:
-        rows = self.fetch_users(
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
+        if rows is None:
+            rows = self.fetch_users(
+                min_level=min_level,
+                max_level=max_level,
+                idol_username=idol_username,
+                region_mode=region_mode,
+                public_only=public_only,
+                verified_public_only=verified_public_only,
+                include_breakdowns=False,
+            )
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8-sig", newline="") as f:
@@ -2262,15 +2888,18 @@ class ProfileStorage:
         region_mode: str = "all",
         public_only: bool = False,
         verified_public_only: bool = False,
+        rows: Optional[list[dict]] = None,
     ) -> int:
-        rows = self.fetch_users(
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
+        if rows is None:
+            rows = self.fetch_users(
+                min_level=min_level,
+                max_level=max_level,
+                idol_username=idol_username,
+                region_mode=region_mode,
+                public_only=public_only,
+                verified_public_only=verified_public_only,
+                include_breakdowns=False,
+            )
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8") as f:
@@ -2286,15 +2915,18 @@ class ProfileStorage:
         region_mode: str = "all",
         public_only: bool = False,
         verified_public_only: bool = False,
+        rows: Optional[list[dict]] = None,
     ) -> int:
-        rows = self.fetch_users(
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
+        if rows is None:
+            rows = self.fetch_users(
+                min_level=min_level,
+                max_level=max_level,
+                idol_username=idol_username,
+                region_mode=region_mode,
+                public_only=public_only,
+                verified_public_only=verified_public_only,
+                include_breakdowns=False,
+            )
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2306,6 +2938,7 @@ class ProfileStorage:
         header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
 
         ws.append(EXPORT_COLUMNS)
+        max_lens = [len(col) for col in EXPORT_COLUMNS]
         for col_idx in range(1, len(EXPORT_COLUMNS) + 1):
             cell = ws.cell(row=1, column=col_idx)
             cell.font = header_font
@@ -2315,7 +2948,12 @@ class ProfileStorage:
         link_font = Font(color="0563C1", underline="single")
 
         for row_idx, item in enumerate(rows, start=2):
-            ws.append([item.get(col, "") for col in EXPORT_COLUMNS])
+            vals = [item.get(col, "") for col in EXPORT_COLUMNS]
+            ws.append(vals)
+            for c_i, v in enumerate(vals):
+                v_len = len(str(v or ""))
+                if v_len > max_lens[c_i]:
+                    max_lens[c_i] = v_len
             url_val = item.get("profile_url")
             if url_val:
                 link_cell = ws.cell(row=row_idx, column=url_col_idx)
@@ -2325,15 +2963,13 @@ class ProfileStorage:
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
 
-        for col_cells in ws.columns:
-            col_letter = col_cells[0].column_letter
-            max_len = max((len(str(c.value or "")) for c in col_cells), default=10)
-            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 45)
+        for col_idx, m_len in enumerate(max_lens, start=1):
+            col_letter = ws.cell(row=1, column=col_idx).column_letter
+            ws.column_dimensions[col_letter].width = min(max(m_len + 3, 12), 45)
 
         try:
             wb.save(out_path)
         except PermissionError:
-            # Nếu file .xlsx đang mở trong Excel trên Windows, thử file dự phòng; nếu vẫn bị khóa thì bỏ qua để không gián đoạn crawl
             fallback = out_path.with_name(f"{out_path.stem}_latest{out_path.suffix}")
             try:
                 wb.save(fallback)
@@ -2350,15 +2986,18 @@ class ProfileStorage:
         region_mode: str = "all",
         public_only: bool = False,
         verified_public_only: bool = False,
+        rows: Optional[list[dict]] = None,
     ) -> int:
-        rows = self.fetch_users(
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
+        if rows is None:
+            rows = self.fetch_users(
+                min_level=min_level,
+                max_level=max_level,
+                idol_username=idol_username,
+                region_mode=region_mode,
+                public_only=public_only,
+                verified_public_only=verified_public_only,
+                include_breakdowns=False,
+            )
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2403,41 +3042,19 @@ class ProfileStorage:
         xlsx_path = out_dir / f"{prefix}.xlsx"
         md_path = out_dir / f"{prefix}.md"
 
-        self.export_csv(
-            csv_path,
+        # Chỉ quét SQLite ĐÚNG 1 LẦN duy nhất cho cả 4 định dạng xuất!
+        shared_rows = self.fetch_users(
             min_level=min_level,
             max_level=max_level,
             idol_username=idol_username,
             region_mode=region_mode,
             public_only=public_only,
             verified_public_only=verified_public_only,
+            include_breakdowns=False,
         )
-        self.export_json(
-            json_path,
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
-        self.export_excel(
-            xlsx_path,
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
-        self.export_markdown(
-            md_path,
-            min_level=min_level,
-            max_level=max_level,
-            idol_username=idol_username,
-            region_mode=region_mode,
-            public_only=public_only,
-            verified_public_only=verified_public_only,
-        )
+        self.export_csv(csv_path, rows=shared_rows)
+        self.export_json(json_path, rows=shared_rows)
+        self.export_excel(xlsx_path, rows=shared_rows)
+        self.export_markdown(md_path, rows=shared_rows)
 
         return {"csv": csv_path, "json": json_path, "xlsx": xlsx_path, "md": md_path}

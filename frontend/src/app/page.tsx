@@ -1,4 +1,4 @@
-w"use client";
+"use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, ApiError, formatNumber, playWhaleChime } from "@/lib/api";
+import { installChatTransStudioListener, launchVipOutreach } from "@/lib/chattransBridge";
 import type { AppState, RecentGift } from "@/lib/types";
 import { ControlPanel } from "@/components/ControlPanel";
 import { GiftsTab } from "@/components/GiftsTab";
@@ -126,6 +127,24 @@ export default function DashboardPage() {
 
   const [alertSound, setAlertSound] = useState(true);
   const [whaleThreshold, setWhaleThreshold] = useState(500);
+  useEffect(() => {
+    try {
+      const savedSound = localStorage.getItem("tt_whale_sound");
+      if (savedSound !== null) setAlertSound(savedSound === "1");
+      const savedThr = Number(localStorage.getItem("tt_whale_threshold"));
+      if (!Number.isNaN(savedThr) && savedThr >= 0) setWhaleThreshold(savedThr);
+    } catch {
+      // ignore
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem("tt_whale_sound", alertSound ? "1" : "0");
+      localStorage.setItem("tt_whale_threshold", String(whaleThreshold));
+    } catch {
+      // ignore
+    }
+  }, [alertSound, whaleThreshold]);
   const [whaleMenuOpen, setWhaleMenuOpen] = useState(false);
   const [whaleAlerts, setWhaleAlerts] = useState<WhaleToast[]>([]);
   const [ticker, setTicker] = useState<RecentGift[]>([]);
@@ -177,10 +196,15 @@ export default function DashboardPage() {
     [alertSound]
   );
 
-  const loadState = useCallback(async () => {
+  const loadState = useCallback(async (withLogsArg: boolean | unknown = true) => {
+    const withLogs = typeof withLogsArg === "boolean" ? withLogsArg : true;
     try {
-      const data = await apiFetch<AppState>("/api/state");
-      setState(data);
+      const url = withLogs || !initialLinksSet.current ? "/api/state" : "/api/state?include_logs=false";
+      const data = await apiFetch<AppState>(url);
+      setState((prev) => ({
+        ...data,
+        logs: withLogs || !prev ? data.logs : prev.logs,
+      }));
       setAuthChecked(true);
       setLastUpdated(new Date().toLocaleTimeString("vi-VN"));
       if (!initialLinksSet.current && data.idols_text) {
@@ -201,9 +225,18 @@ export default function DashboardPage() {
   }, [router]);
 
   useEffect(() => {
-    loadState();
-    const timer = setInterval(loadState, 5000);
+    loadState(true);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      loadState(false);
+    }, 6000);
     return () => clearInterval(timer);
+  }, [loadState]);
+
+  useEffect(() => {
+    return installChatTransStudioListener(() => {
+      loadState(false);
+    });
   }, [loadState]);
 
   const whaleThresholdRef = useRef(whaleThreshold);
@@ -751,7 +784,7 @@ export default function DashboardPage() {
               <div className="w-10 h-10 rounded-xl bg-amber-50 flex items-center justify-center text-lg">🪙</div>
             </div>
 
-            <div classNaj,me="rounded-2xl bg-white border border-slate-200/90 px-4 py-3 shadow-sm flex items-center justify-between">
+            <div className="rounded-2xl bg-white border border-slate-200/90 px-4 py-3 shadow-sm flex items-center justify-between">
               <div>
                 <div className="text-[11px] font-semibold text-slate-500">User công khai Lv.18–50</div>
                 <div className="text-xl font-extrabold font-mono text-emerald-600 mt-0.5">
@@ -853,6 +886,8 @@ export default function DashboardPage() {
         userId={selectedUserId}
         onClose={() => setSelectedUserId(null)}
         onCopy={copyText}
+        onNotify={notify}
+        onUpdated={() => loadState(false)}
       />
       <AdminModal
         open={adminOpen}
@@ -883,17 +918,46 @@ export default function DashboardPage() {
               <span>{gift.total_coins >= 2000 ? "👑 SIÊU ĐẠI GIA NỔ ĐƠN!" : "🔥 NỔ ĐƠN TO!"}</span>
               {isDemo && <span className="text-slate-400">DEMO</span>}
             </div>
-            <div className="flex items-center gap-3">
-              <UserAvatar username={gift.username} avatarUrl={gift.avatar_url} />
-              <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-900 truncate">@{gift.username}</div>
-                <div className="text-xs text-slate-600">
-                  {gift.gift_name} ×{gift.repeat_count} → @{gift.idol_username}
-                </div>
-                <div className="text-xs font-mono font-extrabold text-amber-600 mt-0.5">
-                  {formatNumber(gift.total_coins)} xu (~${Number(gift.est_usd || 0).toFixed(2)})
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <UserAvatar username={gift.username} avatarUrl={gift.avatar_url} />
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold text-slate-900 truncate">@{gift.username}</div>
+                  <div className="text-xs text-slate-600">
+                    {gift.gift_name} ×{gift.repeat_count} → @{gift.idol_username}
+                  </div>
+                  <div className="text-xs font-mono font-extrabold text-amber-600 mt-0.5">
+                    {formatNumber(gift.total_coins)} xu (~${Number(gift.est_usd || 0).toFixed(2)})
+                  </div>
                 </div>
               </div>
+              {!isDemo && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    launchVipOutreach(
+                      {
+                        uid: gift.user_id,
+                        u: gift.username,
+                        n: gift.nickname,
+                        lv: gift.gifter_level,
+                        coins: gift.total_coins,
+                        gift: `${gift.gift_name} x${gift.repeat_count}`,
+                        idols: gift.idol_username,
+                        cc: gift.detected_country,
+                        gender: gift.gender,
+                        bio: "",
+                        note: "",
+                      },
+                      { onNotify: notify, onMarked: () => loadState(false) }
+                    );
+                  }}
+                  className="shrink-0 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-[#fe2c55] to-purple-600 text-white text-[11px] font-extrabold shadow-sm hover:brightness-110 cursor-pointer"
+                >
+                  ⚡ Nhắn ngay
+                </button>
+              )}
             </div>
           </div>
         ))}

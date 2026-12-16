@@ -59,13 +59,28 @@ export function formatNumber(n: number | null | undefined): string {
   return Number(n).toLocaleString("en-US");
 }
 
+export const GENDER_FILTER_OPTIONS = [
+  { value: "all", label: "👥 Giới tính: Tất cả" },
+  { value: "male", label: "♂ Chỉ Nam" },
+  { value: "not_female", label: "♂ Loại Nữ (Nam + Chưa rõ)" },
+  { value: "female", label: "♀ Chỉ Nữ" },
+];
+
+let sharedAudioCtx: AudioContext | null = null;
+
 export function playWhaleChime(coins: number): void {
   try {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     const notes =
       coins >= 2000 ? [587.33, 880, 1174.66, 1567.98] : [659.25, 987.77, 1318.51];
     notes.forEach((freq, i) => {

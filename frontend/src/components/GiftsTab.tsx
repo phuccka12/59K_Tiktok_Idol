@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal, FileSpreadsheet } from "lucide-react";
-import { apiFetch, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { Download, Copy, ExternalLink, RotateCcw, ClipboardList, SlidersHorizontal, FileSpreadsheet, Zap, CheckCircle2 } from "lucide-react";
+import { apiFetch, COUNTRY_FILTER_OPTIONS, GENDER_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { launchVipOutreach } from "@/lib/chattransBridge";
 import type { RecentGift, TopGifter } from "@/lib/types";
 import {
   CountryBadge,
   CountryQuickChips,
+  GenderBadge,
   GiftChips,
   IdolPills,
   LevelBadge,
@@ -37,6 +39,8 @@ export function GiftsTab({
   const [minCoins, setMinCoins] = useState("0");
   const [regionMode, setRegionMode] = useState("all");
   const [country, setCountry] = useState("");
+  const [gender, setGender] = useState("all");
+  const [onlyUncontacted, setOnlyUncontacted] = useState(false);
   const [onlyLv2127, setOnlyLv2127] = useState(false);
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
@@ -48,6 +52,7 @@ export function GiftsTab({
   const activeExtraCount =
     (Number(minCoins) > 0 ? 1 : 0) +
     (regionMode !== "all" ? 1 : 0) +
+    (gender !== "all" ? 1 : 0) +
     (onlyLv2127 ? 1 : 0);
 
   const buildQuery = useCallback(() => {
@@ -59,12 +64,14 @@ export function GiftsTab({
     if (Number(minCoins) > 0) p.set("min_coins", minCoins);
     if (regionMode !== "all") p.set("region_mode", regionMode);
     if (country) p.set("country", country);
+    if (gender !== "all") p.set("gender", gender);
+    if (onlyUncontacted) p.set("only_uncontacted", "true");
     if (onlyLv2127) {
       p.set("min_level", "18");
       p.set("max_level", "50");
     }
     return p.toString();
-  }, [period, dateFrom, dateTo, idol, minCoins, regionMode, country, onlyLv2127]);
+  }, [period, dateFrom, dateTo, idol, minCoins, regionMode, country, gender, onlyUncontacted, onlyLv2127]);
 
   const loadData = useCallback(async () => {
     try {
@@ -90,8 +97,17 @@ export function GiftsTab({
   }, [loadData]);
 
   useEffect(() => {
-    const timer = setInterval(loadData, 7000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      loadData();
+    }, 9000);
     return () => clearInterval(timer);
+  }, [loadData]);
+
+  useEffect(() => {
+    const onCrmSync = () => loadData();
+    window.addEventListener("tt-studio-crm-updated", onCrmSync);
+    return () => window.removeEventListener("tt-studio-crm-updated", onCrmSync);
   }, [loadData]);
 
   useEffect(() => {
@@ -110,6 +126,8 @@ export function GiftsTab({
     setMinCoins("0");
     setRegionMode("all");
     setCountry("");
+    setGender("all");
+    setOnlyUncontacted(false);
     setOnlyLv2127(false);
   }
 
@@ -133,6 +151,28 @@ export function GiftsTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setOnlyUncontacted((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
+              onlyUncontacted
+                ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" /> Chưa nhắn
+          </button>
+          <select
+            value={gender}
+            onChange={(e) => setGender(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 font-bold outline-none cursor-pointer"
+          >
+            {GENDER_FILTER_OPTIONS.map((g) => (
+              <option key={g.value} value={g.value}>
+                {g.label}
+              </option>
+            ))}
+          </select>
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
@@ -281,7 +321,9 @@ export function GiftsTab({
                     <tr
                       key={g.user_id}
                       onClick={() => onSelectGifter(g.user_id)}
-                      className="hover:bg-sky-50/60 cursor-pointer transition"
+                      className={`hover:bg-sky-50/60 cursor-pointer transition ${
+                        g.contacted ? "bg-slate-50/70 opacity-75" : ""
+                      }`}
                     >
                       <td className="px-3 py-2.5 font-mono font-bold text-slate-500">
                         {idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : idx + 1}
@@ -291,15 +333,49 @@ export function GiftsTab({
                           <UserAvatar username={g.username} avatarUrl={g.avatar_url} />
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-bold text-slate-900 hover:text-sky-600 truncate max-w-[140px]">
+                              <span className="font-bold text-slate-900 hover:text-sky-600 truncate max-w-[130px]">
                                 @{g.username}
                               </span>
                               <LevelBadge level={g.gifter_level} />
                               <CountryBadge country={g.detected_country} />
+                              <GenderBadge gender={g.gender} />
+                              {Boolean(g.contacted) && (
+                                <span
+                                  title={`Đã nhắn${g.contacted_by ? ` bởi @${g.contacted_by}` : ""}`}
+                                  className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold"
+                                >
+                                  ✅ Đã nhắn
+                                </span>
+                              )}
                               <span
-                                className="inline-flex items-center gap-0.5"
+                                className="inline-flex items-center gap-1"
                                 onClick={(e) => e.stopPropagation()}
                               >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    launchVipOutreach(
+                                      {
+                                        uid: g.user_id,
+                                        u: g.username,
+                                        n: g.nickname,
+                                        lv: g.gifter_level,
+                                        coins: g.total_coins,
+                                        gift: g.biggest_gift,
+                                        idols: g.idols,
+                                        cc: g.detected_country,
+                                        gender: g.gender,
+                                        bio: g.bio || "",
+                                        note: g.note || "",
+                                      },
+                                      { onNotify, onMarked: loadData }
+                                    )
+                                  }
+                                  title="1-Click mở TikTok + đẩy hồ sơ Đại Gia sang ChatTrans AI (soạn 3 lời chào VIP) + đánh dấu Đã nhắn"
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#fe2c55] to-purple-600 text-white text-[10.5px] font-extrabold hover:brightness-110 cursor-pointer"
+                                >
+                                  <Zap className="w-2.5 h-2.5" /> Nhắn
+                                </button>
                                 <button
                                   onClick={() => onCopy(`@${g.username}`)}
                                   title="Copy @username"

@@ -11,11 +11,14 @@ import {
   Settings2,
   SlidersHorizontal,
   FileSpreadsheet,
+  Zap,
+  CheckCircle2,
 } from "lucide-react";
-import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, GENDER_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { launchVipOutreach } from "@/lib/chattransBridge";
 import { loadDmTemplate, renderDmMessage, saveDmTemplate } from "@/lib/dmTemplate";
 import type { EnrichStatus, PotentialLead } from "@/lib/types";
-import { CountryBadge, CountryQuickChips, IdolPills, LevelBadge, UserAvatar } from "./Badges";
+import { CountryBadge, CountryQuickChips, GenderBadge, IdolPills, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
 import { DateRangeBar } from "./DateRangeBar";
 
@@ -43,6 +46,8 @@ export function LeadsTab({
   const [minDays, setMinDays] = useState("0");
   const [regionMode, setRegionMode] = useState("foreign_strict");
   const [country, setCountry] = useState("");
+  const [gender, setGender] = useState("all");
+  const [excludeCreators, setExcludeCreators] = useState(false);
   const [minCoins, setMinCoins] = useState("0");
   const [maxFollowers, setMaxFollowers] = useState("0");
   const [activeWithinHours, setActiveWithinHours] = useState("0");
@@ -78,6 +83,8 @@ export function LeadsTab({
     (hasBio ? 1 : 0) +
     (onlyLv2127 ? 1 : 0) +
     (onlyPublic ? 1 : 0) +
+    (gender !== "all" ? 1 : 0) +
+    (excludeCreators ? 1 : 0) +
     (hasContact ? 1 : 0);
 
   const buildQuery = useCallback(() => {
@@ -89,6 +96,8 @@ export function LeadsTab({
     p.set("region_mode", regionMode);
     p.set("sort_by", sortBy);
     if (country) p.set("country", country);
+    if (gender !== "all") p.set("gender", gender);
+    if (excludeCreators) p.set("exclude_creators", "true");
     if (Number(minCoins) > 0) p.set("min_coins", minCoins);
     if (Number(minIdols) > 0) p.set("min_idols", minIdols);
     if (Number(minDays) > 0) p.set("min_days", minDays);
@@ -123,6 +132,8 @@ export function LeadsTab({
     onlyPublic,
     onlyUncontacted,
     hasContact,
+    gender,
+    excludeCreators,
   ]);
 
   const loadLeads = useCallback(async () => {
@@ -154,12 +165,22 @@ export function LeadsTab({
 
   useEffect(() => {
     pollEnrichStatus();
+  }, [pollEnrichStatus]);
+
+  useEffect(() => {
+    if (!enrichStatus?.running) return;
     const timer = setInterval(async () => {
       const st = await pollEnrichStatus();
-      if (st?.running) loadLeads();
-    }, 4000);
+      if (st?.running || st?.done) loadLeads();
+    }, 3500);
     return () => clearInterval(timer);
-  }, [pollEnrichStatus, loadLeads]);
+  }, [enrichStatus?.running, pollEnrichStatus, loadLeads]);
+
+  useEffect(() => {
+    const onCrmSync = () => loadLeads();
+    window.addEventListener("tt-studio-crm-updated", onCrmSync);
+    return () => window.removeEventListener("tt-studio-crm-updated", onCrmSync);
+  }, [loadLeads]);
 
   function applyPreset(name: string) {
     setPreset(name);
@@ -307,7 +328,29 @@ export function LeadsTab({
       {/* Row 2: Country Quick Chips + Collapsible Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
         <CountryQuickChips value={country} onChange={setCountry} />
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setOnlyUncontacted((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
+              onlyUncontacted
+                ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" /> Chưa nhắn
+          </button>
+          <select
+            value={gender}
+            onChange={(e) => setGender(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 font-bold outline-none cursor-pointer"
+          >
+            {GENDER_FILTER_OPTIONS.map((g) => (
+              <option key={g.value} value={g.value}>
+                {g.label}
+              </option>
+            ))}
+          </select>
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
@@ -537,6 +580,15 @@ export function LeadsTab({
           <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
             <input
               type="checkbox"
+              checked={excludeCreators}
+              onChange={(e) => setExcludeCreators(e.target.checked)}
+              className="accent-rose-600"
+            />
+            Loại Streamer/Shop
+          </label>
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 font-medium cursor-pointer">
+            <input
+              type="checkbox"
               checked={hasContact}
               onChange={(e) => setHasContact(e.target.checked)}
               className="accent-sky-600"
@@ -620,15 +672,45 @@ export function LeadsTab({
                         <div className="flex items-center gap-1 flex-wrap">
                           <span className="font-bold text-slate-900">@{l.username}</span>
                           <CountryBadge country={l.detected_country} />
+                          <GenderBadge gender={l.gender} />
                           {l.privacy_status === "public_confirmed" && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-bold">
                               🔓
                             </span>
                           )}
                           <span
-                            className="inline-flex items-center gap-0.5"
+                            className="inline-flex items-center gap-1"
                             onClick={(e) => e.stopPropagation()}
                           >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                launchVipOutreach(
+                                  {
+                                    uid: l.user_id,
+                                    u: l.username,
+                                    n: l.nickname,
+                                    lv: l.gifter_level,
+                                    coins: l.effective_coins,
+                                    gift: l.biggest_gift,
+                                    idols: l.idols,
+                                    cc: l.detected_country,
+                                    gender: l.gender,
+                                    bio: l.bio,
+                                    note: l.note,
+                                  },
+                                  {
+                                    greetingText: renderDmMessage(dmTemplate, l.username, l.nickname),
+                                    onNotify,
+                                    onMarked: loadLeads,
+                                  }
+                                )
+                              }
+                              title="1-Click mở TikTok + đẩy hồ sơ Đại Gia sang ChatTrans AI (soạn 3 lời chào VIP) + đánh dấu Đã nhắn"
+                              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#fe2c55] to-purple-600 text-white text-[10.5px] font-extrabold hover:brightness-110 cursor-pointer"
+                            >
+                              <Zap className="w-2.5 h-2.5" /> Nhắn ngay
+                            </button>
                             <button
                               onClick={() =>
                                 onCopy(renderDmMessage(dmTemplate, l.username, l.nickname))

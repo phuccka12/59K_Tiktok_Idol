@@ -1,4 +1,4 @@
-/* ChatTrans — In-Page 2-Way Multinational Chat Translator (Content Script) */
+/* ChatTrans AI v3.0.0 — In-Page 2-Way Multinational Chat Translator, Speaker Attribution & VIP Whale HUD */
 (() => {
   if (window.__CHATTRANS_LOADED__) return;
   window.__CHATTRANS_LOADED__ = true;
@@ -22,6 +22,15 @@
     { code: "vi", flag: "🇻🇳", label: "Tiếng Việt (VI)" }
   ];
 
+  const PRONOUN_OPTIONS = [
+    { id: "auto", label: "Tự động" },
+    { id: "em-anh", label: "Em-Anh" },
+    { id: "em-chi", label: "Em-Chị" },
+    { id: "minh-ban", label: "Mình-Bạn" },
+    { id: "anh-em", label: "Anh-Em" }
+  ];
+  const VALID_PRONOUNS = new Set(PRONOUN_OPTIONS.map((p) => p.id));
+
   const LANG_MAP = new Map(LANGUAGES.map((l) => [l.code.toLowerCase(), l]));
 
   function getLangInfo(code) {
@@ -32,6 +41,47 @@
     if (short === "zh") return LANG_MAP.get("zh-cn");
     if (LANG_MAP.has(short)) return LANG_MAP.get(short);
     return { code, flag: "🌐", label: String(code).toUpperCase() };
+  }
+
+  function mapCountryCodeToLang(cc, sampleText = "") {
+    const c = String(cc || "").trim().toUpperCase();
+    if (!c) return "en";
+    if (c === "JP") return "ja";
+    if (c === "KR") return "ko";
+    if (c === "TH") return "th";
+    if (c === "ID") return "id";
+    if (c === "MY") return "ms";
+    if (c === "PH") return "tl";
+    if (c === "CN" || c === "TW" || c === "HK" || c === "ZH") return "zh-CN";
+    if (c === "BR" || c === "PT") return "pt";
+    if (c === "AR") {
+      return /[\u0600-\u06FF]/.test(sampleText) ? "ar" : "es";
+    }
+    if (["ES", "LATAM", "MX", "CO", "CL", "PE", "VE", "EC", "UY"].includes(c)) return "es";
+    if (["SA", "AE", "QA", "KW", "ME", "MENA", "EG", "BH", "OM", "JO", "IQ", "LB", "MA", "ARAB"].includes(c)) {
+      return "ar";
+    }
+    if (["RU", "UA", "KZ", "BY"].includes(c)) return "ru";
+    if (c === "FR" || c === "BE") return "fr";
+    if (c === "DE" || c === "AT") return "de";
+    if (c === "TR") return "tr";
+    return "en";
+  }
+
+  function decodeBase64UrlUtf8Json(b64url) {
+    const norm = String(b64url || "")
+      .trim()
+      .replace(/-/g, "+")
+      .replace(/_/g, "/");
+    if (!norm) return null;
+    const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const jsonStr = new TextDecoder("utf-8").decode(bytes);
+    return JSON.parse(jsonStr);
   }
 
   let settings = {
@@ -45,13 +95,27 @@
     chatSitesOnly: true,
     autoAdaptLang: false,
     useGemini: true,
+    aiProvider: "xkiro",
+    xkiroModel: "qwen/qwen3.8-omni-flash:free",
     aiTone: "friendly",
     dockAnchor: "bottom-right",
     dockCustomPos: null,
     drawerCustomPos: null,
     keepDrawerOpen: false,
-    hasGeminiKey: false
+    hasGeminiKey: false,
+    hasXkiroKey: false
   };
+
+  function isStudioPage() {
+    const h = location.hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h.endsWith(".trycloudflare.com");
+  }
+
+  function isTikTokLivePage() {
+    const h = location.hostname.toLowerCase();
+    if (!h.includes("tiktok.com")) return false;
+    return /(^|\/)live(\/|$)/i.test(location.pathname);
+  }
 
   function isChatWebsite() {
     const h = location.hostname.toLowerCase();
@@ -61,6 +125,7 @@
       h.includes("telegram.org") ||
       h.includes("whatsapp.com") ||
       h.includes("messenger.com") ||
+      h.includes("facebook.com") ||
       h.includes("discord.com") ||
       h.includes("x.com") ||
       h.includes("twitter.com") ||
@@ -68,6 +133,89 @@
       h.includes("shopee.")
     );
   }
+
+  // ===== TikTok Studio Bridge (localhost / 127.0.0.1 / *.trycloudflare.com) =====
+  function setupStudioBridge() {
+    if (!isStudioPage()) return;
+    const registerTab = () => {
+      try {
+        chrome.runtime.sendMessage({ type: "STUDIO_REGISTER" }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch {
+        // ignore
+      }
+    };
+    registerTab();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") registerTab();
+    });
+
+    window.addEventListener("message", (e) => {
+      const d = e?.data;
+      if (!d || typeof d !== "object") return;
+      if (d.source === "OLYMPIC_TIKTOK_STUDIO" && d.type === "SYNC_VIP_WHALE" && d.payload) {
+        try {
+          chrome.runtime.sendMessage(
+            { type: "SAVE_VIP_DOSSIER", payload: d.payload, fromStudio: true },
+            (res) => {
+              void chrome.runtime?.lastError;
+              window.postMessage(
+                {
+                  source: "CHATTRANS_EXTENSION",
+                  type: "SYNC_VIP_WHALE_ACK",
+                  ok: Boolean(res?.ok),
+                  savedCount: res?.savedCount || 0,
+                  total: res?.total || 0
+                },
+                "*"
+              );
+            }
+          );
+        } catch {
+          // ignore
+        }
+      } else if (d.source === "OLYMPIC_TIKTOK_STUDIO" && d.type === "ANALYZE_WHALE_PROFILE" && d.detail) {
+        const reqId = String(d.requestId || "");
+        try {
+          window.postMessage(
+            {
+              source: "CHATTRANS_EXTENSION",
+              type: "ANALYZE_WHALE_PROFILE_ACK",
+              requestId: reqId
+            },
+            "*"
+          );
+          chrome.runtime.sendMessage(
+            { type: "ANALYZE_WHALE_PROFILE", detail: d.detail, fromStudio: true },
+            (res) => {
+              const errMsg = chrome.runtime?.lastError?.message;
+              window.postMessage(
+                {
+                  source: "CHATTRANS_EXTENSION",
+                  type: "WHALE_PROFILE_RESULT",
+                  requestId: reqId,
+                  result: errMsg ? { ok: false, error: errMsg } : res || { ok: false, error: "Empty AI response" }
+                },
+                "*"
+              );
+            }
+          );
+        } catch (err) {
+          window.postMessage(
+            {
+              source: "CHATTRANS_EXTENSION",
+              type: "WHALE_PROFILE_RESULT",
+              requestId: reqId,
+              result: { ok: false, error: String(err?.message || err) }
+            },
+            "*"
+          );
+        }
+      }
+    });
+  }
+  setupStudioBridge();
 
   let lastEditable = null;
   let drawerOpen = false;
@@ -79,10 +227,16 @@
   let visibleFlushTimer = null;
   let activeContactId = "";
   let contactLangMap = {};
+  let contactsMap = {}; // cid -> { lang, pronoun, note }
+  let vipDossiers = {}; // "tiktok:@username" -> dossier
+  let sessionPronoun = "auto";
   let lastUndoState = null; // { el, text }
   let scratchSeq = 0;
+  let tipReqSeq = 0;
 
   const CONTACT_LANG_KEY = "chattrans_contact_langs_v1";
+  const CONTACTS_V2_KEY = "chattrans_contacts_v2";
+  const VIP_DOSSIERS_KEY = "chattrans_vip_dossiers";
 
   function conversationKey() {
     return `chattrans_lang_${location.hostname}${location.pathname.slice(0, 60)}`;
@@ -97,28 +251,40 @@
         .slice(0, 60);
 
     if (h.includes("tiktok.com")) {
+      if (isTikTokLivePage()) {
+        const liveMatch = location.pathname.match(/\/@([^/?#]+)\/live/i);
+        if (liveMatch && liveMatch[1]) {
+          return `tiktok-live:@${cleanId(liveMatch[1]).replace(/^@+/, "")}`;
+        }
+        return "tiktok-live:stream";
+      }
       const uidEl =
         document.querySelector('[data-e2e="chat-uniqueid"]') ||
         document.querySelector('[class*="PUniqueId"]') ||
         document.querySelector('[class*="DivChatHeader"] a[href*="/@"]');
       if (uidEl) {
-        const txt = cleanId(uidEl.textContent || uidEl.getAttribute("href")?.match(/@([^/?#]+)/)?.[1]);
-        if (txt) return `tiktok:${txt.startsWith("@") ? txt : "@" + txt}`;
+        const hrefHandle = uidEl.getAttribute?.("href")?.match(/@([^/?#]+)/)?.[1];
+        const txt = cleanId(hrefHandle || uidEl.textContent);
+        if (txt) return `tiktok:@${txt.replace(/^@+/, "")}`;
       }
       const nickEl = document.querySelector('[data-e2e="chat-nickname"], [class*="DivChatHeader"] [class*="Nickname"]');
       if (nickEl) {
         const txt = cleanId(nickEl.textContent);
         if (txt) return `tiktok:${txt}`;
       }
+      const profMatch = location.pathname.match(/^\/@([^/?#]+)/);
+      if (profMatch && profMatch[1]) {
+        return `tiktok:@${cleanId(profMatch[1]).replace(/^@+/, "")}`;
+      }
     } else if (h.includes("instagram.com")) {
       const header = document.querySelector('main header a[href^="/"], main header h2, main header span[dir="auto"]');
       const txt = cleanId(header?.textContent);
       if (txt) return `ig:${txt}`;
-    } else if (h.includes("web.telegram.org")) {
+    } else if (h.includes("telegram.org")) {
       const title = document.querySelector(".ChatInfo .title, .top .peer-title, .chat-info .peer-title");
       const txt = cleanId(title?.textContent);
       if (txt) return `tg:${txt}`;
-    } else if (h.includes("web.whatsapp.com")) {
+    } else if (h.includes("whatsapp.com")) {
       const title = document.querySelector('#main header span[dir="auto"][title], #main header span[dir="auto"]');
       const txt = cleanId(title?.textContent);
       if (txt) return `wa:${txt}`;
@@ -126,6 +292,12 @@
       const title = document.querySelector('div[role="main"] h2 span, div[role="main"] a[role="link"] span');
       const txt = cleanId(title?.textContent);
       if (txt) return `fb:${txt}`;
+    } else if (h.includes("x.com") || h.includes("twitter.com")) {
+      const title = document.querySelector(
+        '[data-testid="DmScrollerContainer"] ~ div span, [data-testid="DM_Conversation_Avatar"], main h2[role="heading"] span'
+      );
+      const txt = cleanId(title?.textContent);
+      if (txt) return `x:${txt}`;
     } else if (h.includes("discord.com")) {
       const title = document.querySelector('h1[class*="title"], [class*="header"] h1');
       const txt = cleanId(title?.textContent);
@@ -134,29 +306,140 @@
     return "";
   }
 
-  function persistContactLangMap() {
+  function hydrateContactsStorage(v1Raw, v2Raw) {
+    const mergedV2 = {};
+    const mergedV1 = {};
+    if (v1Raw && typeof v1Raw === "object") {
+      for (const [cid, lang] of Object.entries(v1Raw)) {
+        if (typeof lang === "string" && lang) {
+          mergedV1[cid] = lang;
+          mergedV2[cid] = { lang, pronoun: "auto", note: "" };
+        }
+      }
+    }
+    if (v2Raw && typeof v2Raw === "object") {
+      for (const [cid, entry] of Object.entries(v2Raw)) {
+        if (!entry || typeof entry !== "object") continue;
+        const lang = String(entry.lang || mergedV1[cid] || "").trim();
+        const pronoun = VALID_PRONOUNS.has(entry.pronoun) ? entry.pronoun : "auto";
+        const note = String(entry.note || "").trim();
+        mergedV2[cid] = { lang, pronoun, note };
+        if (lang) mergedV1[cid] = lang;
+      }
+    }
+    contactLangMap = mergedV1;
+    contactsMap = mergedV2;
+  }
+
+  function persistContactsStorage() {
     try {
       if (!chrome?.runtime?.id) return;
-      const entries = Object.entries(contactLangMap);
-      if (entries.length > 500) {
-        contactLangMap = Object.fromEntries(entries.slice(-500));
+      const v2Entries = Object.entries(contactsMap);
+      if (v2Entries.length > 500) {
+        contactsMap = Object.fromEntries(v2Entries.slice(-500));
       }
-      chrome.storage.local.set({ [CONTACT_LANG_KEY]: contactLangMap }, () => {
-        void chrome.runtime?.lastError;
-      });
+      const v1Entries = Object.entries(contactLangMap);
+      if (v1Entries.length > 500) {
+        contactLangMap = Object.fromEntries(v1Entries.slice(-500));
+      }
+      chrome.storage.local.set(
+        {
+          [CONTACTS_V2_KEY]: contactsMap,
+          [CONTACT_LANG_KEY]: contactLangMap
+        },
+        () => {
+          void chrome.runtime?.lastError;
+        }
+      );
     } catch {
       // ignore
     }
   }
 
+  function findContactEntry(cid) {
+    if (!cid) return null;
+    if (contactsMap[cid]) return contactsMap[cid];
+    const low = cid.toLowerCase();
+    for (const [k, v] of Object.entries(contactsMap)) {
+      if (k.toLowerCase() === low) return v;
+    }
+    if (contactLangMap[cid]) {
+      return { lang: contactLangMap[cid], pronoun: "auto", note: "" };
+    }
+    return null;
+  }
+
+  function updateContactEntry(cid, patch) {
+    if (!cid) return;
+    const canonicalKey = cid.startsWith("tiktok:@") ? cid.toLowerCase() : cid;
+    const prev = findContactEntry(canonicalKey) || { lang: "", pronoun: "auto", note: "" };
+    const next = {
+      lang: patch.lang !== undefined ? String(patch.lang || "") : prev.lang,
+      pronoun:
+        patch.pronoun !== undefined && VALID_PRONOUNS.has(patch.pronoun)
+          ? patch.pronoun
+          : prev.pronoun || "auto",
+      note: patch.note !== undefined ? String(patch.note || "").trim() : prev.note || ""
+    };
+    contactsMap[canonicalKey] = next;
+    if (next.lang) {
+      contactLangMap[canonicalKey] = next.lang;
+    }
+    persistContactsStorage();
+  }
+
+  function getActivePronounStyle() {
+    const cid = activeContactId || detectActiveContact();
+    const entry = findContactEntry(cid);
+    if (entry && VALID_PRONOUNS.has(entry.pronoun)) {
+      return entry.pronoun;
+    }
+    return sessionPronoun || "auto";
+  }
+
+  function resolveActiveVipDossier() {
+    if (!location.hostname.toLowerCase().includes("tiktok.com")) return null;
+    if (isTikTokLivePage()) return null;
+
+    // 1. Check activeContactId (e.g. "tiktok:@username" or "tiktok:Nickname")
+    const cid = activeContactId || detectActiveContact();
+    if (cid) {
+      const lowCid = cid.toLowerCase();
+      if (vipDossiers[lowCid]) return vipDossiers[lowCid];
+      if (lowCid.startsWith("tiktok:") && !lowCid.startsWith("tiktok:@")) {
+        const rawName = lowCid.slice("tiktok:".length).trim();
+        if (vipDossiers[`tiktok:@${rawName}`]) return vipDossiers[`tiktok:@${rawName}`];
+        for (const d of Object.values(vipDossiers)) {
+          if (d && String(d.n || "").trim().toLowerCase() === rawName) {
+            return d;
+          }
+        }
+      }
+    }
+
+    // 2. Check profile URL /@username
+    const pm = location.pathname.match(/^\/@([^/?#]+)/);
+    if (pm && pm[1]) {
+      const key = `tiktok:@${pm[1].toLowerCase()}`;
+      if (vipDossiers[key]) return vipDossiers[key];
+    }
+    return null;
+  }
+
+  function getActiveContactNote() {
+    const vip = resolveActiveVipDossier();
+    if (vip?.note) return String(vip.note).trim();
+    const cid = activeContactId || detectActiveContact();
+    const entry = findContactEntry(cid);
+    return String(entry?.note || "").trim();
+  }
+
   function loadPerChatLang() {
     activeContactId = detectActiveContact();
-    if (settings.rememberContactLang && activeContactId && contactLangMap[activeContactId]) {
-      const saved = contactLangMap[activeContactId];
-      if (LANG_MAP.has(saved.toLowerCase())) {
-        settings.targetLang = saved;
-        return;
-      }
+    const entry = findContactEntry(activeContactId);
+    if (settings.rememberContactLang && entry?.lang && LANG_MAP.has(entry.lang.toLowerCase())) {
+      settings.targetLang = entry.lang;
+      return;
     }
     try {
       const saved = sessionStorage.getItem(conversationKey());
@@ -168,7 +451,7 @@
     }
   }
 
-  function savePerChatLang(code, { saveForContact = true } = {}) {
+  function savePerChatLang(code, { saveForContact = true, explicitContactId = "" } = {}) {
     settings.targetLang = code;
     try {
       sessionStorage.setItem(conversationKey(), code);
@@ -176,11 +459,10 @@
       // ignore
     }
     if (saveForContact && settings.rememberContactLang) {
-      const cid = detectActiveContact() || activeContactId;
+      const cid = explicitContactId || detectActiveContact() || activeContactId;
       if (cid) {
         activeContactId = cid;
-        contactLangMap[cid] = code;
-        persistContactLangMap();
+        updateContactEntry(cid, { lang: code });
       }
     }
     syncDockUI();
@@ -191,8 +473,9 @@
     const cid = detectActiveContact();
     if (!cid || cid === activeContactId) return;
     activeContactId = cid;
-    if (settings.rememberContactLang && contactLangMap[cid]) {
-      const saved = contactLangMap[cid];
+    const entry = findContactEntry(cid);
+    if (settings.rememberContactLang && entry?.lang) {
+      const saved = entry.lang;
       if (LANG_MAP.has(saved.toLowerCase()) && saved !== settings.targetLang) {
         settings.targetLang = saved;
         try {
@@ -209,6 +492,9 @@
     }
     syncDockUI();
     updateInputPill();
+    if (settings.autoTranslateChat) {
+      queueScan(80);
+    }
   }
 
   function friendlyRuntimeError(raw) {
@@ -231,6 +517,8 @@
   }
 
   function translateText(text, sourceLang, targetLang, preferFast = false, opts = {}) {
+    const pronounStyle = opts.pronounStyle || getActivePronounStyle();
+    const contactNote = opts.contactNote !== undefined ? opts.contactNote : getActiveContactNote();
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage(
@@ -241,6 +529,8 @@
             targetLang,
             preferFast,
             chatContext: opts.chatContext || "",
+            pronounStyle,
+            contactNote,
             bypassCache: Boolean(opts.bypassCache)
           },
           (res) => {
@@ -276,11 +566,21 @@
     });
   }
 
-  function suggestReplies(clientText, targetLang, chatContext = "") {
+  function suggestReplies(clientText, targetLang, chatContext = "", opts = {}) {
+    const pronounStyle = opts.pronounStyle || getActivePronounStyle();
+    const contactNote = opts.contactNote !== undefined ? opts.contactNote : getActiveContactNote();
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage(
-          { type: "SUGGEST_REPLIES", text: clientText, targetLang, chatContext },
+          {
+            type: "SUGGEST_REPLIES",
+            text: clientText,
+            lastThemText: opts.lastThemText || "",
+            targetLang,
+            chatContext,
+            pronounStyle,
+            contactNote
+          },
           (res) => {
             if (chrome.runtime.lastError) {
               resolve({ ok: false, error: friendlyRuntimeError(chrome.runtime.lastError.message) });
@@ -295,7 +595,99 @@
     });
   }
 
-  // ===== Editable Input Helpers (Works with TikTok/IG/WhatsApp/Telegram) =====
+  function requestVipIcebreakers(dossier, targetLang) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "SUGGEST_VIP_ICEBREAKER",
+            dossier,
+            targetLang,
+            pronounStyle: getActivePronounStyle(),
+            contactNote: getActiveContactNote()
+          },
+          (res) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: friendlyRuntimeError(chrome.runtime.lastError.message) });
+              return;
+            }
+            resolve(res || { ok: false, error: "Không nhận được câu chào VIP từ AI." });
+          }
+        );
+      } catch (err) {
+        resolve({ ok: false, error: friendlyRuntimeError(err?.message || err) });
+      }
+    });
+  }
+
+  function requestWhaleAnalysis(dossier, targetLang) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "ANALYZE_WHALE_PROFILE",
+            detail: dossier,
+            targetLang
+          },
+          (res) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: friendlyRuntimeError(chrome.runtime.lastError.message) });
+              return;
+            }
+            resolve(res || { ok: false, error: "Không nhận được phân tích Gu Đại Gia từ AI." });
+          }
+        );
+      } catch (err) {
+        resolve({ ok: false, error: friendlyRuntimeError(err?.message || err) });
+      }
+    });
+  }
+
+  function sendStudioCrmUpdate(dossier, patch = {}) {
+    if (!dossier || !dossier.u) return;
+    const cleanU = String(dossier.u).replace(/^@+/, "").toLowerCase();
+    const key = `tiktok:@${cleanU}`;
+    const updated = {
+      ...dossier,
+      ...patch,
+      u: cleanU,
+      key,
+      ts: Date.now()
+    };
+    vipDossiers[key] = updated;
+    if (patch.note !== undefined) {
+      updateContactEntry(key, { note: patch.note });
+    }
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "STUDIO_UPDATE_CRM",
+          payload: {
+            uid: updated.uid || "",
+            u: cleanU,
+            username: cleanU,
+            note: updated.note,
+            contacted: updated.contacted,
+            updatedAt: Date.now()
+          }
+        },
+        () => {
+          void chrome.runtime?.lastError;
+        }
+      );
+    } catch {
+      // ignore
+    }
+    renderVipHudCard();
+  }
+
+  function markActiveVipContactedIfAny() {
+    const vip = resolveActiveVipDossier();
+    if (!vip) return;
+    sendStudioCrmUpdate(vip, { contacted: true });
+  }
+
+  // ===== Editable Input Helpers (Works with TikTok DM & LIVE, IG, WhatsApp, Telegram, X, FB) =====
   function isEditableElement(el) {
     if (!el || el.nodeType !== 1) return false;
     if (el.closest && el.closest("#chattrans-shadow-host")) return false;
@@ -352,7 +744,6 @@
       return true;
     }
 
-    // ContentEditable (TikTok DM, Instagram DM, WhatsApp Web, Telegram Web, Messenger)
     try {
       const sel = window.getSelection();
       const range = document.createRange();
@@ -360,13 +751,11 @@
       sel.removeAllRanges();
       sel.addRange(range);
 
-      // Method 1: execCommand('insertText') — respected natively by Lexical, Draft.js, ProseMirror, WhatsApp
       const ok = document.execCommand("insertText", false, newText);
       if (ok && getEditableText(el).trim() === newText.trim()) {
         return true;
       }
 
-      // Method 2: Synthetic ClipboardEvent paste (very reliable for Lexical / TikTok / IG)
       const dt = new DataTransfer();
       dt.setData("text/plain", newText);
       const pasteEv = new ClipboardEvent("paste", {
@@ -380,7 +769,6 @@
         return true;
       }
 
-      // Method 3: Direct fallback
       el.textContent = newText;
       el.dispatchEvent(
         new InputEvent("input", {
@@ -401,9 +789,10 @@
     const active = resolveEditable(document.activeElement);
     if (active) return active;
 
-    // Common chat box selectors across TikTok, Instagram, Telegram, WhatsApp, Messenger
     const selectors = [
+      '[data-e2e="comment-input"] [contenteditable="true"]',
       '[data-e2e="message-input-area"] [contenteditable="true"]',
+      '[data-testid="dmComposerTextInput"]',
       'div[role="textbox"][contenteditable="true"]',
       'footer [contenteditable="true"]',
       '.input-message-input[contenteditable="true"]',
@@ -435,7 +824,6 @@
       ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
       .ct-pointer { pointer-events: auto; }
 
-      /* Ultra-compact Floating Bubble (ONLY 1 small circle when drawer is closed!) */
       .ct-dock {
         position: fixed;
         right: 18px;
@@ -466,6 +854,10 @@
         box-shadow: 0 8px 24px rgba(15, 23, 42, 0.45);
         transition: transform 0.15s ease, filter 0.15s ease;
       }
+      .ct-fab.vip-glow {
+        border: 1.5px solid #fbbf24;
+        box-shadow: 0 0 18px rgba(251, 191, 36, 0.55), 0 8px 24px rgba(15, 23, 42, 0.5);
+      }
       .ct-fab:hover { transform: scale(1.07); filter: brightness(1.08); }
       .ct-fab:active { transform: scale(0.95); }
       .ct-select {
@@ -493,6 +885,7 @@
       }
       .ct-btn:hover { filter: brightness(1.08); }
       .ct-btn:active { transform: scale(0.97); }
+      .ct-btn:disabled { opacity: 0.6; cursor: wait; }
       .ct-btn-primary {
         background: linear-gradient(135deg, #0ea5e9, #fe2c55);
         color: #ffffff;
@@ -505,12 +898,12 @@
         background: #059669;
         color: #ffffff;
       }
-      .ct-btn-active {
-        background: #0284c7;
+      .ct-btn-vip {
+        background: linear-gradient(135deg, #f59e0b, #a855f7, #ec4899);
         color: #ffffff;
+        box-shadow: 0 3px 12px rgba(245, 158, 11, 0.28);
       }
 
-      /* Quick Panel Drawer */
       @keyframes ctPopIn {
         from { opacity: 0; transform: translateY(8px) scale(0.97); }
         to { opacity: 1; transform: translateY(0) scale(1); }
@@ -523,7 +916,7 @@
         position: fixed;
         right: 18px;
         bottom: 134px;
-        width: 356px;
+        width: 366px;
         max-width: calc(100vw - 24px);
         background: rgba(15, 23, 42, 0.96);
         backdrop-filter: blur(14px);
@@ -538,7 +931,7 @@
       .ct-drawer.open { display: flex; animation: ctPopIn 0.16s ease-out; }
       .ct-contact-pill {
         display: none;
-        max-width: 110px;
+        max-width: 112px;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -551,7 +944,7 @@
         border: 1px solid rgba(16, 185, 129, 0.35);
       }
       .ct-contact-pill.show { display: inline-block; }
-      /* Inline Quick-Translate Floating Pill beside focused chat input */
+
       .ct-input-pill {
         position: fixed;
         display: none;
@@ -594,22 +987,6 @@
         align-items: center;
         gap: 3px;
       }
-      .ct-pos-btn {
-        border: 1px solid rgba(148, 163, 184, 0.25);
-        background: rgba(15, 23, 42, 0.6);
-        color: #94a3b8;
-        border-radius: 6px;
-        padding: 2px 5px;
-        font-size: 10px;
-        font-weight: 700;
-        cursor: pointer;
-        line-height: 1.2;
-      }
-      .ct-pos-btn:hover, .ct-pos-btn.active {
-        background: rgba(14, 165, 233, 0.25);
-        border-color: #38bdf8;
-        color: #ffffff;
-      }
       .ct-title {
         font-size: 13px;
         font-weight: 800;
@@ -627,11 +1004,160 @@
         color: #7dd3fc;
         white-space: nowrap;
       }
-      .ct-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; max-height: 70vh; overflow-y: auto; }
+      .ct-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; max-height: 78vh; overflow-y: auto; }
+      .ct-body > * { flex-shrink: 0; }
       .ct-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+      /* VIP Whale Dossier Card */
+      .ct-vip-card {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        padding: 9px 10px;
+        border-radius: 12px;
+        border: 1px solid rgba(251, 191, 36, 0.48);
+        background: linear-gradient(135deg, rgba(120, 53, 15, 0.34), rgba(88, 28, 135, 0.38), rgba(15, 23, 42, 0.9));
+        box-shadow: 0 6px 18px rgba(245, 158, 11, 0.12);
+      }
+      .ct-vip-card.show { display: flex; animation: ctPopIn 0.16s ease-out; }
+      .ct-vip-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .ct-vip-title {
+        font-size: 11.5px;
+        font-weight: 800;
+        color: #fde68a;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .ct-vip-pill {
+        font-size: 9.5px;
+        font-weight: 800;
+        padding: 1.5px 6px;
+        border-radius: 999px;
+        background: rgba(251, 191, 36, 0.2);
+        color: #fef08a;
+        border: 1px solid rgba(251, 191, 36, 0.38);
+      }
+      .ct-vip-pill.contacted {
+        background: rgba(16, 185, 129, 0.22);
+        color: #6ee7b7;
+        border-color: rgba(16, 185, 129, 0.42);
+      }
+      .ct-vip-meta {
+        font-size: 11px;
+        font-weight: 600;
+        color: #f8fafc;
+        line-height: 1.38;
+        word-break: break-word;
+      }
+      .ct-vip-bio {
+        font-size: 10.5px;
+        color: #cbd5e1;
+        font-style: italic;
+        line-height: 1.32;
+        max-height: 28px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .ct-vip-crm-row {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .ct-vip-input {
+        flex: 1;
+        border-radius: 8px;
+        border: 1px solid rgba(251, 191, 36, 0.32);
+        background: rgba(15, 23, 42, 0.78);
+        color: #f8fafc;
+        padding: 4px 8px;
+        font-size: 11px;
+        outline: none;
+      }
+      .ct-vip-input:focus { border-color: #fbbf24; }
+      .ct-vip-insight {
+        display: none;
+        flex-direction: column;
+        gap: 4px;
+        padding: 7px 8px;
+        border-radius: 9px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(192, 132, 252, 0.35);
+        font-size: 10.5px;
+        line-height: 1.38;
+        color: #e2e8f0;
+      }
+      .ct-vip-insight.show { display: flex; }
+      .ct-vip-persona {
+        font-size: 11px;
+        font-weight: 800;
+        color: #f0abfc;
+      }
+      .ct-vip-tip {
+        color: #fde68a;
+        font-weight: 600;
+      }
+      .ct-vip-time {
+        color: #7dd3fc;
+        font-size: 10px;
+        font-weight: 700;
+      }
+
+      /* Compact 1-Row Pronoun Bar */
+      .ct-pronoun-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 3px;
+        padding: 4px 6px;
+        border-radius: 10px;
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+      }
+      .ct-pronoun-lbl {
+        font-size: 10px;
+        font-weight: 800;
+        color: #94a3b8;
+        white-space: nowrap;
+        margin-right: 2px;
+      }
+      .ct-pronoun-pills {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        flex: 1;
+        justify-content: flex-end;
+      }
+      .ct-pronoun-btn {
+        border: 1px solid transparent;
+        background: transparent;
+        color: #cbd5e1;
+        border-radius: 999px;
+        padding: 2.5px 6px;
+        font-size: 10px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: all 0.14s ease;
+      }
+      .ct-pronoun-btn:hover {
+        background: rgba(255, 255, 255, 0.08);
+        color: #ffffff;
+      }
+      .ct-pronoun-btn.active {
+        background: linear-gradient(135deg, rgba(139, 92, 246, 0.42), rgba(14, 165, 233, 0.35));
+        border-color: rgba(192, 132, 252, 0.55);
+        color: #ffffff;
+      }
+
       .ct-textarea {
         width: 100%;
-        min-height: 64px;
+        min-height: 60px;
         resize: vertical;
         border-radius: 10px;
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -652,7 +1178,7 @@
         color: #e0f2fe;
         white-space: pre-wrap;
         word-break: break-word;
-        min-height: 40px;
+        min-height: 38px;
       }
       .ct-section-label {
         font-size: 10.5px;
@@ -696,7 +1222,7 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 7px 10px;
+        padding: 6px 10px;
         border-radius: 10px;
         background: #1e293b;
         font-size: 11.5px;
@@ -704,10 +1230,11 @@
       }
       .ct-switch input { accent-color: #0ea5e9; width: 15px; height: 15px; cursor: pointer; }
       .ct-hint {
-        font-size: 10.5px;
+        font-size: 10px;
         color: #94a3b8;
         text-align: center;
-        padding-top: 2px;
+        padding-top: 1px;
+        line-height: 1.4;
       }
 
       /* Selection Floating Tooltip */
@@ -716,8 +1243,8 @@
         display: none;
         flex-direction: column;
         gap: 6px;
-        max-width: 340px;
-        min-width: 210px;
+        max-width: 346px;
+        min-width: 215px;
         background: #0f172a;
         color: #f8fafc;
         border: 1px solid rgba(56, 189, 248, 0.45);
@@ -757,7 +1284,22 @@
         transition: background 0.15s ease, border-color 0.15s ease;
       }
       .ct-ai-card:hover { background: rgba(126, 34, 206, 0.35); border-color: #c084fc; }
+      .ct-ai-card-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
       .ct-ai-card-label { font-size: 10px; font-weight: 800; color: #d8b4fe; text-transform: uppercase; }
+      .ct-ai-card-key {
+        font-size: 9.5px;
+        font-weight: 700;
+        color: #94a3b8;
+        background: rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 5px;
+        padding: 0 5px;
+      }
       .ct-ai-card-reply { font-size: 12px; font-weight: 600; color: #ffffff; margin-top: 2px; }
       .ct-ai-card-vi { font-size: 10.5px; color: #cbd5e1; margin-top: 2px; }
       .ct-btn-ai {
@@ -765,7 +1307,6 @@
         color: #ffffff;
       }
 
-      /* Toast */
       .ct-toast {
         position: fixed;
         bottom: 24px;
@@ -806,22 +1347,42 @@
       </button>
     </div>
 
-    <!-- Clean Single-Row Header Quick Translate Drawer -->
+    <!-- Quick Translate & VIP CRM Drawer -->
     <div id="ct-drawer" class="ct-drawer ct-pointer">
       <div id="ct-drawer-head" class="ct-drawer-head" title="Giữ chuột trái vào thanh này để kéo di chuyển">
         <div class="ct-title">
           <span style="color:#94a3b8;font-size:13px;">✥</span>
           <span>ChatTrans</span>
-          <span id="ct-engine-badge" class="ct-badge">Gemini AI</span>
-          <span id="ct-contact-pill" class="ct-contact-pill" title="Đang nhớ ngôn ngữ riêng cho khách này"></span>
+          <span id="ct-engine-badge" class="ct-badge" style="cursor:pointer;" title="Bấm để chuyển nhanh giữa xKiro và Gemini">⚡ xKiro</span>
+          <span id="ct-contact-pill" class="ct-contact-pill" title="Đang nhớ hồ sơ riêng cho khách này"></span>
         </div>
         <div class="ct-pos-bar">
           <button id="ct-close-drawer" class="ct-btn ct-btn-ghost" style="padding:3px 8px;" title="Đóng bảng (Alt + Q)">✕</button>
         </div>
       </div>
       <div class="ct-body">
+        <!-- VIP Whale HUD Card (Auto-activates when viewing a synced TikTok Studio Whale!) -->
+        <div id="ct-vip-card" class="ct-vip-card">
+          <div class="ct-vip-top">
+            <span class="ct-vip-title">👑 Hồ sơ Đại Gia</span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <span id="ct-vip-cc" class="ct-vip-pill">VIP</span>
+              <span id="ct-vip-status" class="ct-vip-pill" style="display:none;">✓ Đã liên hệ</span>
+            </div>
+          </div>
+          <div id="ct-vip-meta" class="ct-vip-meta"></div>
+          <div id="ct-vip-bio" class="ct-vip-bio" style="display:none;"></div>
+          <div id="ct-vip-insight" class="ct-vip-insight"></div>
+          <div class="ct-vip-crm-row">
+            <input id="ct-vip-note" class="ct-vip-input" type="text" placeholder="Ghi chú CRM (đồng bộ TikTok Studio)..." autocomplete="off" />
+            <button id="ct-vip-save-note" class="ct-btn ct-btn-ghost" type="button" style="padding:4px 7px;font-size:11px;" title="Lưu Ghi chú CRM & đồng bộ về TikTok Studio">💾</button>
+            <button id="ct-vip-analyze" class="ct-btn ct-btn-ai" type="button" style="padding:4px 8px;font-size:10.5px;white-space:nowrap;" title="AI phân tích Gu, Tâm lý & cách bắt chuyện với Đại Gia này">🧠 Gu</button>
+            <button id="ct-vip-icebreaker" class="ct-btn ct-btn-vip" type="button" style="padding:4px 8px;font-size:10.5px;white-space:nowrap;" title="Tạo 3 câu chào làm quen chuẩn gu Đại Gia này">👑 3 câu</button>
+          </div>
+        </div>
+
         <label class="ct-switch">
-          <span>✨ Tự dịch tin nhắn khách trong khung chat</span>
+          <span>✨ Tự dịch tin nhắn khách (bỏ qua tin mình gửi)</span>
           <input id="ct-auto-chat" type="checkbox" />
         </label>
 
@@ -835,6 +1396,12 @@
           </select>
         </div>
 
+        <!-- Per-Customer 1-Row Pronoun Bar -->
+        <div class="ct-pronoun-bar">
+          <span class="ct-pronoun-lbl">Xưng hô:</span>
+          <div id="ct-pronoun-pills" class="ct-pronoun-pills"></div>
+        </div>
+
         <div class="ct-row">
           <select id="ct-dir" class="ct-select" style="padding:4px 8px;font-size:11px;flex:1;">
             <option value="out">🇻🇳 Việt → Ngôn ngữ khách</option>
@@ -843,7 +1410,7 @@
           <select id="ct-drawer-lang" class="ct-select" style="padding:4px 8px;font-size:11px;" title="Ngôn ngữ đích"></select>
         </div>
 
-        <textarea id="ct-scratch" class="ct-textarea" placeholder="Gõ tiếng Việt để dịch (tự đọc ngữ cảnh chat!), hoặc bấm luôn 🧠 Gợi ý 3 câu..."></textarea>
+        <textarea id="ct-scratch" class="ct-textarea" placeholder="Gõ tiếng Việt để dịch (tự đọc ngữ cảnh [Khách]/[Mình]!), hoặc bấm 🧠 Gợi ý 3 câu (Alt+S)..."></textarea>
         <div id="ct-detect-bar" class="ct-detect-bar"></div>
         <div id="ct-scratch-out" class="ct-result-box">Bản dịch sẽ hiện ở đây...</div>
         <div id="ct-back-check" style="display:none;font-size:11px;line-height:1.4;padding:6px 9px;border-radius:8px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.28);color:#a7f3d0;"></div>
@@ -856,7 +1423,7 @@
           <button id="ct-insert-scratch" class="ct-btn ct-btn-primary" style="flex:1;justify-content:center;">
             📩 Điền ô chat
           </button>
-          <button id="ct-ai-suggest" class="ct-btn ct-btn-ai" title="AI tự đọc khung chat đang mở & gợi ý 3 câu trả lời cực khéo">
+          <button id="ct-ai-suggest" class="ct-btn ct-btn-ai" title="AI tự trả lời đúng câu mới nhất của khách (Alt + S)">
             🧠 Gợi ý 3 câu
           </button>
           <button id="ct-retranslate" class="ct-btn ct-btn-ghost" title="Dịch lại bản mới mượt hơn">↻</button>
@@ -866,12 +1433,12 @@
         <div id="ct-ai-results" class="ct-ai-box" style="display:none;"></div>
 
         <div class="ct-hint">
-          <b>Alt + T</b> dịch ô chat · <b>Ctrl + Enter</b> điền nhanh · <b>Alt + Q</b> đóng/mở
+          <b>Alt+T</b> dịch ô chat · <b>Alt+S</b> gợi ý 3 câu · <b>Alt+1/2/3</b> chèn nhanh · <b>Alt+Q</b> đóng/mở
         </div>
       </div>
     </div>
 
-    <!-- Inline Quick-Translate Pill (docks gently above focused chat box) -->
+    <!-- Inline Quick-Translate Pill -->
     <button id="ct-input-pill" class="ct-input-pill ct-pointer" type="button" title="Dịch nhanh tin vừa gõ trong ô chat (Alt + T)">
       ⚡ Dịch ngay
     </button>
@@ -896,9 +1463,20 @@
   const $drawer = shadow.getElementById("ct-drawer");
   const $drawerHead = shadow.getElementById("ct-drawer-head");
   const $btnCloseDrawer = shadow.getElementById("ct-close-drawer");
+  const $vipCard = shadow.getElementById("ct-vip-card");
+  const $vipCc = shadow.getElementById("ct-vip-cc");
+  const $vipStatus = shadow.getElementById("ct-vip-status");
+  const $vipMeta = shadow.getElementById("ct-vip-meta");
+  const $vipBio = shadow.getElementById("ct-vip-bio");
+  const $vipInsight = shadow.getElementById("ct-vip-insight");
+  const $vipNote = shadow.getElementById("ct-vip-note");
+  const $btnVipSaveNote = shadow.getElementById("ct-vip-save-note");
+  const $btnVipAnalyze = shadow.getElementById("ct-vip-analyze");
+  const $btnVipIcebreaker = shadow.getElementById("ct-vip-icebreaker");
   const $autoChat = shadow.getElementById("ct-auto-chat");
   const $engineBadge = shadow.getElementById("ct-engine-badge");
   const $contactPill = shadow.getElementById("ct-contact-pill");
+  const $pronounPills = shadow.getElementById("ct-pronoun-pills");
   const $inputPill = shadow.getElementById("ct-input-pill");
   const $tone = shadow.getElementById("ct-tone");
   const $dir = shadow.getElementById("ct-dir");
@@ -922,6 +1500,186 @@
   const $tipAi = shadow.getElementById("ct-tip-ai");
   const $tipClose = shadow.getElementById("ct-tip-close");
   const $toast = shadow.getElementById("ct-toast");
+
+  // Render Pronoun Pills
+  const pronounButtons = [];
+  for (const opt of PRONOUN_OPTIONS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ct-pronoun-btn";
+    b.dataset.pronoun = opt.id;
+    b.textContent = opt.label;
+    b.addEventListener("click", () => {
+      sessionPronoun = opt.id;
+      const cid = activeContactId || detectActiveContact();
+      if (cid) {
+        activeContactId = cid;
+        updateContactEntry(cid, { pronoun: opt.id });
+      }
+      syncPronounUI();
+      showToast(`💬 Xưng hô khách này: ${opt.label}`);
+      if ($scratch.value.trim()) runScratchTranslate(true);
+    });
+    $pronounPills.appendChild(b);
+    pronounButtons.push(b);
+  }
+
+  function syncPronounUI() {
+    const activeP = getActivePronounStyle();
+    for (const b of pronounButtons) {
+      b.classList.toggle("active", b.dataset.pronoun === activeP);
+    }
+  }
+
+  function renderVipHudCard() {
+    const vip = resolveActiveVipDossier();
+    if (!vip) {
+      $vipCard.classList.remove("show");
+      $fabBtn.classList.remove("vip-glow");
+      return;
+    }
+    $vipCard.classList.add("show");
+    $fabBtn.classList.add("vip-glow");
+
+    const mappedLang = mapCountryCodeToLang(vip.cc, `${vip.n || ""} ${vip.bio || ""}`);
+    const langInfo = getLangInfo(mappedLang);
+    $vipCc.textContent = vip.cc ? `${vip.cc} · ${langInfo.flag}` : `${langInfo.flag} VIP`;
+    if (vip.contacted) {
+      $vipStatus.style.display = "inline-block";
+      $vipStatus.className = "ct-vip-pill contacted";
+      $vipStatus.textContent = "✓ Đã chào";
+    } else {
+      $vipStatus.style.display = "none";
+    }
+
+    const parts = [`@${vip.u}`];
+    if (vip.lv) parts.push(`Lv.${vip.lv}`);
+    if (vip.coins) parts.push(`${Number(vip.coins).toLocaleString("vi-VN")} xu`);
+    if (vip.gift) parts.push(`${vip.gift}`);
+    if (vip.idols) parts.push(`Idol: ${vip.idols}`);
+    $vipMeta.textContent = parts.join(" · ");
+
+    if (vip.bio) {
+      $vipBio.style.display = "block";
+      $vipBio.textContent = `“${vip.bio}”`;
+      $vipBio.title = vip.bio;
+    } else {
+      $vipBio.style.display = "none";
+    }
+
+    const ins = vip.aiInsight || vip.ai_insight || null;
+    if (ins && (ins.persona_tag || ins.vibe_summary)) {
+      $vipInsight.classList.add("show");
+      $vipInsight.innerHTML = "";
+      if (ins.persona_tag) {
+        const pEl = document.createElement("div");
+        pEl.className = "ct-vip-persona";
+        pEl.textContent = ins.persona_tag;
+        $vipInsight.appendChild(pEl);
+      }
+      if (ins.vibe_summary) {
+        const vEl = document.createElement("div");
+        vEl.textContent = ins.vibe_summary;
+        $vipInsight.appendChild(vEl);
+      }
+      if (ins.best_approach) {
+        const aEl = document.createElement("div");
+        aEl.className = "ct-vip-tip";
+        aEl.textContent = `💡 ${ins.best_approach}`;
+        $vipInsight.appendChild(aEl);
+      }
+      if (ins.golden_timing) {
+        const tEl = document.createElement("div");
+        tEl.className = "ct-vip-time";
+        tEl.textContent = `🕒 ${ins.golden_timing}`;
+        $vipInsight.appendChild(tEl);
+      }
+    } else {
+      $vipInsight.classList.remove("show");
+      $vipInsight.innerHTML = "";
+    }
+
+    if (shadow.activeElement !== $vipNote) {
+      $vipNote.value = vip.note || "";
+    }
+  }
+
+  function saveCurrentVipNote() {
+    const vip = resolveActiveVipDossier();
+    if (!vip) return;
+    const newNote = $vipNote.value.trim();
+    sendStudioCrmUpdate(vip, { note: newNote });
+    showToast("💾 Đã lưu Ghi chú CRM & đồng bộ về TikTok Studio!");
+  }
+
+  $btnVipSaveNote.addEventListener("click", saveCurrentVipNote);
+  $vipNote.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveCurrentVipNote();
+    }
+  });
+
+  $btnVipAnalyze.addEventListener("click", async () => {
+    const vip = resolveActiveVipDossier();
+    if (!vip) return;
+    $btnVipAnalyze.disabled = true;
+    const prevTxt = $btnVipAnalyze.textContent;
+    $btnVipAnalyze.textContent = "⏳...";
+    const res = await requestWhaleAnalysis(vip, settings.targetLang);
+    $btnVipAnalyze.disabled = false;
+    $btnVipAnalyze.textContent = prevTxt;
+    if (!res.ok || !res.insight) {
+      showToast(`❌ ${res.error || "Chưa phân tích được Gu Đại Gia"}`);
+      return;
+    }
+    const ins = res.insight;
+    const key = `tiktok:@${vip.u}`;
+    vipDossiers[key] = { ...vip, aiInsight: ins, ts: Date.now() };
+    if (ins.recommended_pronoun && VALID_PRONOUNS.has(ins.recommended_pronoun) && getActivePronounStyle() === "auto") {
+      sessionPronoun = ins.recommended_pronoun;
+      updateContactEntry(key, { pronoun: ins.recommended_pronoun });
+      syncPronounUI();
+    }
+    renderVipHudCard();
+    if (ins.opening_hook) {
+      renderAiSuggestions(
+        $aiResults,
+        {
+          ok: true,
+          replyLang: ins.reply_lang || settings.targetLang,
+          suggestions: [
+            {
+              label: "🧠 Câu mở lời chuẩn Gu AI",
+              reply: ins.opening_hook,
+              vi: ins.opening_hook_vi || ""
+            }
+          ]
+        },
+        false
+      );
+    }
+    showToast(`🧠 Đã phân tích Gu Đại Gia @${vip.u}!`);
+  });
+
+  $btnVipIcebreaker.addEventListener("click", async () => {
+    const vip = resolveActiveVipDossier();
+    if (!vip) return;
+    if ($vipNote.value.trim() !== (vip.note || "")) {
+      sendStudioCrmUpdate(vip, { note: $vipNote.value.trim() });
+    }
+    $btnVipIcebreaker.disabled = true;
+    const prevTxt = $btnVipIcebreaker.textContent;
+    $btnVipIcebreaker.textContent = "⏳ AI đang soạn...";
+    const res = await requestVipIcebreakers(vip, settings.targetLang);
+    $btnVipIcebreaker.disabled = false;
+    $btnVipIcebreaker.textContent = prevTxt;
+    if (res.ok) {
+      const info = getLangInfo(res.replyLang || settings.targetLang);
+      showDetectBar(`👑 AI soạn 3 câu chào Đại Gia @${vip.u} (${info.flag} ${info.label})`);
+    }
+    renderAiSuggestions($aiResults, res, false);
+  });
 
   let toastTimer = null;
   function showToast(msg, opts = {}) {
@@ -983,7 +1741,6 @@
   }
 
   $inputPill.addEventListener("mousedown", (e) => {
-    // Prevent stealing focus from chat input before translating
     e.preventDefault();
   });
   $inputPill.addEventListener("click", (e) => {
@@ -1043,7 +1800,7 @@
       $dock.style.bottom = "auto";
     }
     if (settings.drawerCustomPos && typeof settings.drawerCustomPos.x === "number") {
-      const wx = Math.max(8, Math.min(window.innerWidth - 360, settings.drawerCustomPos.x));
+      const wx = Math.max(8, Math.min(window.innerWidth - 370, settings.drawerCustomPos.x));
       const wy = Math.max(8, Math.min(window.innerHeight - 160, settings.drawerCustomPos.y));
       $drawer.style.left = `${wx}px`;
       $drawer.style.top = `${wy}px`;
@@ -1052,34 +1809,57 @@
     }
   }
 
+  function isAiProvider(providerStr) {
+    const s = String(providerStr || "").toLowerCase();
+    return s.startsWith("gemini") || s.startsWith("xkiro");
+  }
+
+  function isAiCurrentlyActive() {
+    const isXk =
+      settings.aiProvider === "xkiro" || (!settings.hasGeminiKey && settings.hasXkiroKey);
+    const hasKey = isXk ? settings.hasXkiroKey : settings.hasGeminiKey || settings.hasXkiroKey;
+    return Boolean(settings.useGemini && hasKey);
+  }
+
   function syncDockUI() {
-    // Show small floating bubble ONLY when drawer is closed (never 2 overlapping bars!)
     const shouldShowFab =
       !drawerOpen && Boolean(settings.showFloatingDock) && (!settings.chatSitesOnly || isChatWebsite());
     $dock.classList.toggle("hidden", !shouldShowFab);
     $drawerLang.value = settings.targetLang;
     $autoChat.checked = Boolean(settings.autoTranslateChat);
     $tone.value = settings.aiTone || "friendly";
-    const aiOn = Boolean(settings.useGemini && settings.hasGeminiKey);
-    $engineBadge.textContent = aiOn ? "🧠 Gemini AI" : "⚡ Free";
+    const isXk =
+      settings.aiProvider === "xkiro" || (!settings.hasGeminiKey && settings.hasXkiroKey);
+    const hasKey = isXk ? settings.hasXkiroKey : settings.hasGeminiKey || settings.hasXkiroKey;
+    const aiOn = Boolean(settings.useGemini && hasKey);
+    const shortXk = String(settings.xkiroModel || "xKiro")
+      .split("/")
+      .pop()
+      .replace(/:free$/i, "")
+      .slice(0, 16);
+    $engineBadge.textContent = aiOn ? (isXk ? `⚡ ${shortXk}` : "🧠 Gemini AI") : "⚡ Free";
     $engineBadge.style.background = aiOn ? "rgba(168,85,247,0.28)" : "rgba(14,165,233,0.2)";
     $engineBadge.style.color = aiOn ? "#e9d5ff" : "#7dd3fc";
     $engineBadge.title = aiOn
-      ? "Đang chạy bộ não Gemini AI"
-      : !settings.hasGeminiKey
-        ? "Chưa lưu thấy Gemini API Key — bấm icon Extension trên thanh Chrome để dán lại Key"
-        : "Đang tắt công tắc Gemini AI trong Popup";
+      ? isXk
+        ? `Đang chạy xKiro (${settings.xkiroModel})`
+        : "Đang chạy bộ não Gemini AI"
+      : !hasKey
+        ? `Chưa lưu thấy ${isXk ? "xKiro" : "Gemini"} API Key — bấm icon Extension trên thanh Chrome để dán Key`
+        : "Đang tắt công tắc AI trong Popup";
     if (activeContactId && settings.rememberContactLang) {
       const shortName = activeContactId.includes(":")
         ? activeContactId.split(":").slice(1).join(":")
         : activeContactId;
       $contactPill.textContent = shortName;
       $contactPill.classList.add("show");
-      $fabBtn.title = `ChatTrans AI (${shortName}) · Alt + Q mở bảng · Giữ kéo di chuyển`;
+      $fabBtn.title = `ChatTrans AI (${shortName}) · Alt + Q mở bảng · Alt + S gợi ý 3 câu`;
     } else {
       $contactPill.classList.remove("show");
-      $fabBtn.title = "Bấm mở bảng ChatTrans AI (Alt + Q) · Giữ kéo để di chuyển";
+      $fabBtn.title = "Bấm mở bảng ChatTrans AI (Alt + Q) · Alt + S gợi ý 3 câu";
     }
+    syncPronounUI();
+    renderVipHudCard();
     applyAnchorPosition(settings.dockAnchor);
     updateInputPill();
   }
@@ -1097,24 +1877,28 @@
     if (res.replyLang && LANG_MAP.has(res.replyLang.toLowerCase()) && res.replyLang !== "vi") {
       savePerChatLang(res.replyLang);
     }
-    (res.suggestions || []).forEach((item) => {
+    (res.suggestions || []).forEach((item, idx) => {
       const card = document.createElement("button");
+      card.type = "button";
       card.className = "ct-ai-card";
+      card.dataset.sugIdx = String(idx);
+      const shortcutBadge = idx < 3 ? `<span class="ct-ai-card-key">Alt+${idx + 1}</span>` : "";
       card.innerHTML =
-        `<div class="ct-ai-card-label">✨ ${escapeHtml(item.label)}</div>` +
+        `<div class="ct-ai-card-top"><span class="ct-ai-card-label">✨ ${escapeHtml(item.label)}</span>${shortcutBadge}</div>` +
         `<div class="ct-ai-card-reply">${escapeHtml(item.reply)}</div>` +
         (item.vi ? `<div class="ct-ai-card-vi">🇻🇳 ${escapeHtml(item.vi)}</div>` : "");
       card.addEventListener("click", async () => {
+        markActiveVipContactedIfAny();
         const targetInput = findBestChatInput();
         if (targetInput && (await replaceEditableText(targetInput, item.reply))) {
-          showToast("🧠 Đã điền câu trả lời AI vào ô chat — bấm Enter gửi ngay!");
+          showToast(`🧠 Đã điền câu #${idx + 1} vào ô chat — bấm Enter gửi ngay!`);
           if (closeOnPick) {
             hideTip();
             toggleDrawer(false);
           }
         } else {
           navigator.clipboard?.writeText(item.reply).catch(() => {});
-          showToast("📋 Đã copy câu trả lời AI — bấm Ctrl+V vào ô chat nhé!");
+          showToast(`📋 Đã copy câu #${idx + 1} — bấm Ctrl+V vào ô chat nhé!`);
         }
       });
       container.appendChild(card);
@@ -1129,8 +1913,8 @@
       .replaceAll('"', "&quot;");
   }
 
-  // ===== Zero-Stick Hold-to-Drag Movement (Pointer Capture + Buttons Safety Guard) =====
-  let dragTarget = null; // "dock" | "drawer" | null
+  // ===== Zero-Stick Hold-to-Drag Movement =====
+  let dragTarget = null;
   let dragCaptureEl = null;
   let dragPointerId = null;
   let dragOffsetX = 0;
@@ -1201,7 +1985,6 @@
     e.preventDefault();
   }
 
-  // Single floating bubble: click = open drawer, hold-drag = move bubble!
   $fabBtn.addEventListener("pointerdown", (e) => {
     fabDragged = false;
     startHoldDrag("dock", $fabBtn, e);
@@ -1214,7 +1997,6 @@
     toggleDrawer(true);
   });
 
-  // Hold-drag anywhere on Drawer header bar (except close button)
   $drawerHead.addEventListener("pointerdown", (e) => {
     if (e.target && e.target.closest?.("button")) return;
     startHoldDrag("drawer", $drawerHead, e);
@@ -1222,7 +2004,6 @@
 
   function onPointerMoveDrag(e) {
     if (!dragTarget) return;
-    // Safety guard: if left mouse button is no longer pressed, release IMMEDIATELY!
     if ((e.buttons & 1) === 0) {
       finishMove(dragMoved);
       return;
@@ -1251,7 +2032,6 @@
   window.addEventListener("pointerup", onPointerEndDrag, true);
   window.addEventListener("pointercancel", onPointerEndDrag, true);
   window.addEventListener("blur", () => finishMove(dragMoved));
-
   window.addEventListener("resize", () => applyAnchorPosition(settings.dockAnchor));
 
   // ===== Translate Active Chat Box (Alt + T) =====
@@ -1271,7 +2051,7 @@
     updateInputPill();
     showToast("⏳ Đang dịch theo ngữ cảnh chat...");
     try {
-      const ctx = extractRecentChatContext(6);
+      const { formatted: ctx } = extractRecentChatContext(6);
       const res = await translateText(raw, "auto", settings.targetLang, false, { chatContext: ctx });
       if (!res.ok) {
         showToast("❌ " + res.error);
@@ -1281,8 +2061,13 @@
       const ok = await replaceEditableText(el, res.translatedText);
       const info = getLangInfo(settings.targetLang);
       const detInfo = getLangInfo(res.detectedLang || "vi");
-      const via = String(res.provider || "").startsWith("gemini") ? "🧠 Gemini" : "⚡ Free";
+      const via = String(res.provider || "").startsWith("xkiro")
+        ? "⚡ xKiro"
+        : isAiProvider(res.provider)
+          ? "🧠 Gemini"
+          : "⚡ Free";
       if (ok) {
+        markActiveVipContactedIfAny();
         showToast(`${via} · ${detInfo.flag} → ${info.flag} ${info.label}`, {
           duration: 5000,
           actionLabel: "↩ Hoàn tác",
@@ -1320,12 +2105,22 @@
   }
   $btnCloseDrawer.addEventListener("click", () => toggleDrawer(false));
 
+  $engineBadge.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const next = settings.aiProvider === "xkiro" ? "gemini" : "xkiro";
+    settings.aiProvider = next;
+    safeStorageSet({ aiProvider: next, v26ProviderMigrated: true });
+    syncDockUI();
+    showToast(next === "xkiro" ? `⚡ Đã chuyển sang xKiro (${settings.xkiroModel})` : "🧠 Đã chuyển sang Gemini AI");
+    if ($scratch.value.trim()) runScratchTranslate(true);
+  });
+
   $autoChat.addEventListener("change", () => {
     settings.autoTranslateChat = $autoChat.checked;
     safeStorageSet({ autoTranslateChat: settings.autoTranslateChat });
     if (settings.autoTranslateChat) {
       startAutoChatObserver();
-      showToast("✨ Đã BẬT tự dịch tin nhắn khách trong khung chat!");
+      showToast("✨ Đã BẬT tự dịch tin nhắn khách (tự bỏ qua tin mình gửi)!");
     } else {
       stopAutoChatObserver();
       showToast("Đã TẮT tự dịch khung chat.");
@@ -1367,7 +2162,7 @@
     }
     const isOut = $dir.value === "out";
     const targetInfo = getLangInfo(settings.targetLang);
-    const ctx = extractRecentChatContext(6);
+    const { formatted: ctx } = extractRecentChatContext(6);
     showDetectBar(
       isOut
         ? `⏳ Đang dịch sang ${targetInfo.flag} ${targetInfo.label}${ctx ? " (có ngữ cảnh chat)" : ""}...`
@@ -1381,7 +2176,6 @@
       chatContext: ctx,
       bypassCache
     });
-    // Ignore stale response if user kept typing!
     if (seq !== scratchSeq) return;
     if (!res.ok) {
       showDetectBar("⚠ Lỗi dịch", { warn: true });
@@ -1390,14 +2184,18 @@
     }
     lastScratchTranslated = res.translatedText;
     lastAltTranslated = res.altText || "";
-    const isGemini = String(res.provider || "").startsWith("gemini");
-    const via = isGemini ? "🧠 Gemini" : "⚡ Google";
+    const isGemini = isAiProvider(res.provider);
+    const via = String(res.provider || "").startsWith("xkiro")
+      ? "⚡ xKiro"
+      : isGemini
+        ? "🧠 Gemini"
+        : "⚡ Google";
     const ctxTag = ctx && isGemini ? " · 📖 Ngữ cảnh" : "";
     const detCode = String(res.detectedLang || "auto").toLowerCase();
     const detInfo = getLangInfo(detCode);
 
     if (res.fallbackReason && !isGemini) {
-      showToast(`⚠ Gemini rớt về Google: ${String(res.fallbackReason).slice(0, 90)}`);
+      showToast(`⚠ AI tạm chuyển qua Google: ${String(res.fallbackReason).slice(0, 90)}`);
     }
 
     if (isOut) {
@@ -1416,7 +2214,7 @@
         );
       } else if (res.fallbackReason && !isGemini) {
         showDetectBar(
-          `⚠ Đang dùng Google (Gemini lỗi: ${String(res.fallbackReason).slice(0, 65)})`,
+          `⚠ Đang dùng Google (AI lỗi: ${String(res.fallbackReason).slice(0, 65)})`,
           { warn: true }
         );
       } else {
@@ -1490,6 +2288,7 @@
       await runScratchTranslate();
     }
     if (!lastScratchTranslated) return;
+    markActiveVipContactedIfAny();
     const targetInput = findBestChatInput();
     if (targetInput && (await replaceEditableText(targetInput, lastScratchTranslated))) {
       showToast("📩 Đã điền thẳng bản dịch vào ô chat!");
@@ -1507,26 +2306,37 @@
     if ($scratch.value.trim()) runScratchTranslate();
   });
 
-  $btnAiSuggest.addEventListener("click", async () => {
+  async function runDrawerAiSuggest() {
+    if ($btnAiSuggest.disabled) return;
     const txt = $scratch.value.trim();
-    const ctx = extractRecentChatContext(8);
-    if (!txt && !ctx) {
-      showToast("⚠ Chưa thấy tin nhắn trong khung chat — hãy dán tin khách vào ô trên nhé!");
+    const { formatted: ctx, lastThemText } = extractRecentChatContext(8);
+    if (!txt && !lastThemText && !ctx) {
+      // If viewing a VIP whale with empty chat history, offer VIP Icebreakers automatically!
+      const vip = resolveActiveVipDossier();
+      if (vip) {
+        $btnVipIcebreaker.click();
+        return;
+      }
+      showToast("⚠ Chưa thấy tin nhắn của khách — hãy dán tin khách vào ô trên nhé!");
       return;
     }
     $btnAiSuggest.disabled = true;
     const oldTxt = $btnAiSuggest.textContent;
     $btnAiSuggest.textContent = "⏳ Đang đọc chat...";
-    const res = await suggestReplies(txt, settings.targetLang, ctx);
+    const res = await suggestReplies(txt || lastThemText, settings.targetLang, ctx, {
+      lastThemText
+    });
     $btnAiSuggest.disabled = false;
     $btnAiSuggest.textContent = oldTxt;
     if (res.ok && res.incomingVi) {
       const detInfo = getLangInfo(res.detectedLang);
-      showDetectBar(`🧠 AI đọc khung chat · Phát hiện: ${detInfo.flag} ${detInfo.label}`);
+      showDetectBar(`🧠 AI đọc tin khách · Phát hiện: ${detInfo.flag} ${detInfo.label}`);
       $scratchOut.textContent = `🇻🇳 Khách nói: ${res.incomingVi}`;
     }
     renderAiSuggestions($aiResults, res, true);
-  });
+  }
+
+  $btnAiSuggest.addEventListener("click", runDrawerAiSuggest);
 
   $btnCopyScratch.addEventListener("click", () => {
     if (!lastScratchTranslated) return;
@@ -1576,7 +2386,6 @@
     true
   );
 
-  // Detect switching between chat partners (e.g. clicking another user in TikTok Messages sidebar)
   document.addEventListener(
     "click",
     () => {
@@ -1584,7 +2393,7 @@
       setTimeout(() => {
         syncActiveContact(true);
         if (settings.autoTranslateChat) queueScan(160);
-      }, 280);
+      }, 260);
     },
     true
   );
@@ -1592,20 +2401,59 @@
     if ($inputPill.classList.contains("show")) updateInputPill();
   }, true);
 
-  // ===== Keyboard Shortcuts: Alt+T (translate input) & Alt+Q (toggle drawer) =====
+  // ===== Keyboard Shortcuts: Alt+T, Alt+Q, Alt+S, Alt+1/2/3 =====
+  function pickVisibleSuggestionByIndex(idx) {
+    if ($tip.classList.contains("open") && $tipAi.style.display !== "none") {
+      const tipCards = $tipAi.querySelectorAll(".ct-ai-card");
+      if (tipCards[idx]) {
+        tipCards[idx].click();
+        return true;
+      }
+    }
+    if (drawerOpen && $aiResults.style.display !== "none") {
+      const drawerCards = $aiResults.querySelectorAll(".ct-ai-card");
+      if (drawerCards[idx]) {
+        drawerCards[idx].click();
+        return true;
+      }
+    }
+    return false;
+  }
+
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const k = e.key.toLowerCase();
-        if (k === "t") {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const k = String(e.key || "").toLowerCase();
+        const c = String(e.code || "");
+        if (k === "t" || c === "KeyT") {
           e.preventDefault();
           e.stopPropagation();
           translateCurrentChatBox();
-        } else if (k === "q") {
+        } else if (k === "q" || c === "KeyQ") {
           e.preventDefault();
           e.stopPropagation();
           toggleDrawer();
+        } else if (k === "s" || c === "KeyS") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!drawerOpen) toggleDrawer(true);
+          runDrawerAiSuggest();
+        } else if (k === "1" || c === "Digit1" || c === "Numpad1") {
+          if (pickVisibleSuggestionByIndex(0)) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        } else if (k === "2" || c === "Digit2" || c === "Numpad2") {
+          if (pickVisibleSuggestionByIndex(1)) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        } else if (k === "3" || c === "Digit3" || c === "Numpad3") {
+          if (pickVisibleSuggestionByIndex(2)) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
         }
       } else if (e.key === "Escape") {
         if (dragTarget) {
@@ -1619,7 +2467,7 @@
     true
   );
 
-  // ===== Selection Tooltip (Highlight Client Message -> Instant Vietnamese) =====
+  // ===== Selection Tooltip with Dual-Stage Instant Preview =====
   function hideTip() {
     $tip.classList.remove("open");
   }
@@ -1627,8 +2475,8 @@
 
   function positionTip(rect) {
     const pad = 10;
-    const tipW = 330;
-    const tipH = 140;
+    const tipW = 336;
+    const tipH = 145;
     let left = rect.left;
     let top = rect.bottom + 8;
     if (left + tipW > window.innerWidth - pad) {
@@ -1641,7 +2489,7 @@
     $tip.style.top = `${Math.max(pad, top)}px`;
   }
 
-  function showTranslationTip(rect, original, res) {
+  function showTranslationTip(rect, original, res, { isPreview = false } = {}) {
     positionTip(rect);
     $tip.classList.add("open");
     $tipActions.innerHTML = "";
@@ -1656,19 +2504,31 @@
 
     const detCode = (res.detectedLang || "").toLowerCase();
     const detInfo = getLangInfo(detCode);
-    const viaTag = String(res.provider || "").startsWith("gemini") ? "🧠 " : "⚡ ";
-    $tipLang.textContent = `${viaTag}Phát hiện: ${detInfo.flag} ${detInfo.label} → 🇻🇳 Tiếng Việt`;
-    $tipText.textContent = res.nuanceNote
-      ? `${res.translatedText}\n\n💡 ${res.nuanceNote}`
-      : res.translatedText;
+    const aiUsed = isAiProvider(res.provider);
+
+    if (isPreview) {
+      $tipLang.textContent = `⚡ Tạm dịch (${detInfo.flag} ${detInfo.label}) · 🧠 AI đang trau chuốt...`;
+      $tipText.textContent = `⚡ Tạm dịch: ${res.translatedText}`;
+    } else {
+      const viaLabel = aiUsed ? "🧠 AI" : "⚡ Nhanh";
+      $tipLang.textContent = `${viaLabel} · ${detInfo.flag} ${detInfo.label} → 🇻🇳 Tiếng Việt`;
+      const prefix = aiUsed ? "🧠 AI: " : "";
+      $tipText.textContent = res.nuanceNote
+        ? `${prefix}${res.translatedText}\n\n💡 ${res.nuanceNote}`
+        : `${prefix}${res.translatedText}`;
+    }
 
     const btnAi = document.createElement("button");
+    btnAi.type = "button";
     btnAi.className = "ct-btn ct-btn-ai";
     btnAi.textContent = "🧠 Gợi ý 3 câu trả lời";
     btnAi.addEventListener("click", async () => {
       btnAi.disabled = true;
-      btnAi.textContent = "⏳ Gemini đang nghĩ...";
-      const sugRes = await suggestReplies(original, settings.targetLang, extractRecentChatContext(8));
+      btnAi.textContent = "⏳ AI đang nghĩ...";
+      const { formatted: ctx } = extractRecentChatContext(8);
+      const sugRes = await suggestReplies(original, settings.targetLang, ctx, {
+        lastThemText: original
+      });
       btnAi.disabled = false;
       btnAi.textContent = "🧠 Gợi ý 3 câu trả lời";
       renderAiSuggestions($tipAi, sugRes, true);
@@ -1676,6 +2536,7 @@
     $tipActions.appendChild(btnAi);
 
     const btnCopy = document.createElement("button");
+    btnCopy.type = "button";
     btnCopy.className = "ct-btn ct-btn-ghost";
     btnCopy.textContent = "📋 Copy";
     btnCopy.addEventListener("click", () => {
@@ -1684,11 +2545,11 @@
     });
     $tipActions.appendChild(btnCopy);
 
-    // 1-click switch outgoing language to match client's detected language
     if (detCode && detCode !== "vi" && detCode !== "auto") {
       const normalized = detCode.startsWith("zh") ? "zh-CN" : detCode.split("-")[0];
       if (LANG_MAP.has(normalized.toLowerCase())) {
         const btnUse = document.createElement("button");
+        btnUse.type = "button";
         btnUse.className = "ct-btn ct-btn-green";
         btnUse.textContent = `🎯 Trả lời bằng ${detInfo.flag} ${normalized.toUpperCase()}`;
         btnUse.addEventListener("click", () => {
@@ -1701,9 +2562,35 @@
     }
   }
 
+  function renderVietnameseOutgoingTip(rect, res, { isPreview = false } = {}) {
+    positionTip(rect);
+    $tip.classList.add("open");
+    const tInfo = getLangInfo(settings.targetLang);
+    const aiUsed = isAiProvider(res.provider);
+    if (isPreview) {
+      $tipLang.textContent = `⚡ Tạm dịch (🇻🇳 → ${tInfo.flag} ${tInfo.label}) · 🧠 AI đang dịch...`;
+      $tipText.textContent = `⚡ Tạm dịch: ${res.translatedText}`;
+    } else {
+      $tipLang.textContent = `${aiUsed ? "🧠 AI" : "⚡"} 🇻🇳 Tiếng Việt → ${tInfo.flag} ${tInfo.label}`;
+      $tipText.textContent = aiUsed ? `🧠 AI: ${res.translatedText}` : res.translatedText;
+    }
+    $tipActions.innerHTML = "";
+    const bCopy = document.createElement("button");
+    bCopy.type = "button";
+    bCopy.className = "ct-btn ct-btn-primary";
+    bCopy.textContent = "📋 Copy bản dịch";
+    bCopy.addEventListener("click", () => {
+      navigator.clipboard?.writeText(res.translatedText).catch(() => {});
+      showToast("📋 Đã copy!");
+      hideTip();
+    });
+    $tipActions.appendChild(bCopy);
+  }
+
   let selTimer = null;
   document.addEventListener("mouseup", (e) => {
     if (!settings.selectionPopup) return;
+    if (isStudioPage() && settings.chatSitesOnly) return;
     if (e.target && e.target.closest?.("#chattrans-shadow-host")) return;
     if (isEditableElement(e.target)) return;
 
@@ -1719,35 +2606,50 @@
       const rect = sel.getRangeAt(0).getBoundingClientRect();
       if (!rect || (rect.width === 0 && rect.height === 0)) return;
 
+      const reqId = ++tipReqSeq;
       $tipLang.textContent = "⏳ Đang dịch...";
       $tipText.textContent = text.slice(0, 120) + (text.length > 120 ? "..." : "");
       $tipActions.innerHTML = "";
+      $tipAi.style.display = "none";
+      $tipAi.innerHTML = "";
       positionTip(rect);
       $tip.classList.add("open");
 
-      // If selected text looks Vietnamese -> translate to client's targetLang; else -> Vietnamese
       const isVi = looksVietnamese(text);
-      const res = await translateText(text, isVi ? "vi" : "auto", isVi ? settings.targetLang : "vi", false, {
-        chatContext: extractRecentChatContext(6)
-      });
-      if (isVi && res.ok) {
-        const tInfo = getLangInfo(settings.targetLang);
-        $tipLang.textContent = `🇻🇳 Tiếng Việt → ${tInfo.flag} ${tInfo.label}`;
-        $tipText.textContent = res.translatedText;
-        $tipActions.innerHTML = "";
-        const bCopy = document.createElement("button");
-        bCopy.className = "ct-btn ct-btn-primary";
-        bCopy.textContent = "📋 Copy bản dịch";
-        bCopy.addEventListener("click", () => {
-          navigator.clipboard?.writeText(res.translatedText).catch(() => {});
-          showToast("📋 Đã copy!");
-          hideTip();
-        });
-        $tipActions.appendChild(bCopy);
-      } else {
-        showTranslationTip(rect, text, res);
+      const sl = isVi ? "vi" : "auto";
+      const tl = isVi ? settings.targetLang : "vi";
+      const { formatted: ctx } = extractRecentChatContext(6);
+      const aiActive = isAiCurrentlyActive();
+
+      let aiSettled = false;
+      const aiPromise = translateText(text, sl, tl, false, { chatContext: ctx });
+
+      // Dual-Stage Instant Preview: if AI doesn't resolve from 0ms cache within 25ms, fire fast preview concurrently!
+      if (aiActive) {
+        setTimeout(() => {
+          if (aiSettled || reqId !== tipReqSeq || !$tip.classList.contains("open")) return;
+          translateText(text, sl, tl, true).then((fastRes) => {
+            if (aiSettled || reqId !== tipReqSeq || !$tip.classList.contains("open")) return;
+            if (!fastRes?.ok) return;
+            if (isVi) {
+              renderVietnameseOutgoingTip(rect, fastRes, { isPreview: true });
+            } else {
+              showTranslationTip(rect, text, fastRes, { isPreview: true });
+            }
+          });
+        }, 25);
       }
-    }, 180);
+
+      const res = await aiPromise;
+      aiSettled = true;
+      if (reqId !== tipReqSeq || !$tip.classList.contains("open")) return;
+
+      if (isVi && res.ok) {
+        renderVietnameseOutgoingTip(rect, res, { isPreview: false });
+      } else {
+        showTranslationTip(rect, text, res, { isPreview: false });
+      }
+    }, 150);
   });
 
   document.addEventListener("mousedown", (e) => {
@@ -1755,16 +2657,24 @@
     hideTip();
   });
 
-  // Receive context menu translations from background.js
+  // Receive messages from background.js (context menu & Studio CRM sync)
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === "SHOW_CONTEXT_TRANSLATION") {
       const rect = { left: window.innerWidth / 2 - 160, bottom: 80, top: 80, width: 100, height: 20 };
       showTranslationTip(rect, msg.original, msg.result);
+    } else if (msg?.type === "APPLY_CRM_UPDATE" && isStudioPage()) {
+      window.postMessage(
+        {
+          source: "CHATTRANS_EXTENSION",
+          type: "APPLY_CRM_UPDATE",
+          payload: msg.payload
+        },
+        "*"
+      );
     }
   });
 
-  // ===== Accurate Vietnamese Detector (NEVER confuses Spanish/French/Portuguese accents á é í ó ú!) =====
-  // Characters strictly unique to Vietnamese (never used in ES / FR / PT / IT / DE / TR)
+  // ===== Accurate Vietnamese Detector =====
   const STRICT_VI_CHAR_RE = /[ăđơưạảằắặẳẵầấậẩẫẹẻẽềếệểễịỉĩọỏồốộổỗờớợởỡụủũừứựửữỳỵỷỹ]/i;
   const VI_WORD_RE =
     /\b(không|của|những|được|người|nhưng|cũng|mình|nhiều|rất|quá|lắm|với|rồi|chưa|nhé|nha|vậy|zạy|luôn|hôm|cảm ơn|xin chào|bạn|anh|em|chị|ơi|thế|sao|gì|đâu|nào)\b/i;
@@ -1781,8 +2691,14 @@
   }
 
   function getChatBubbleSelectors() {
-    const h = location.hostname;
+    const h = location.hostname.toLowerCase();
     if (h.includes("tiktok.com")) {
+      if (isTikTokLivePage()) {
+        return [
+          '[data-e2e="chat-message"] [data-e2e="comment-text"]',
+          '[data-e2e="chat-message"] span[class*="SpanComment"]'
+        ];
+      }
       return [
         '[data-e2e="chat-item"] p',
         '[data-e2e="message-item"] p',
@@ -1790,17 +2706,17 @@
         '[class*="PText"]'
       ];
     }
-    if (h.includes("instagram.com")) {
+    if (h.includes("instagram.com") || h.includes("messenger.com") || h.includes("facebook.com")) {
       return ['div[role="row"] div[dir="auto"]'];
     }
-    if (h.includes("web.telegram.org")) {
+    if (h.includes("x.com") || h.includes("twitter.com")) {
+      return ['[data-testid="messageEntry"] [data-testid="tweetText"]'];
+    }
+    if (h.includes("telegram.org")) {
       return [".message .translatable-message", ".text-content .translatable-message", ".Message .text-content"];
     }
-    if (h.includes("web.whatsapp.com")) {
-      return ['span.selectable-text.copyable-text'];
-    }
-    if (h.includes("messenger.com") || h.includes("facebook.com")) {
-      return ['div[role="row"] div[dir="auto"]'];
+    if (h.includes("whatsapp.com")) {
+      return ["span.selectable-text.copyable-text"];
     }
     if (h.includes("discord.com")) {
       return ['[id^="message-content-"]'];
@@ -1809,6 +2725,134 @@
       return [".text-message__container .text", ".card--text .text"];
     }
     return [];
+  }
+
+  function shouldSkipDuplicateWrapperNode(node) {
+    if (!node || node.nodeType !== 1) return true;
+    // IG & Messenger & Facebook: skip outer div[dir="auto"] wrappers that contain a nested child div[dir="auto"]
+    if (node.matches?.('div[dir="auto"]') && node.querySelector('div[dir="auto"]')) {
+      return true;
+    }
+    // TikTok LIVE: skip outer comment node if it contains an inner comment-text / SpanComment node
+    if (
+      isTikTokLivePage() &&
+      node.querySelector?.('[data-e2e="comment-text"], span[class*="SpanComment"]')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // ===== Speaker Attribution ([Them] vs [Me]) =====
+  function findChatScrollContainer(node, row) {
+    let el = (row || node)?.parentElement;
+    let fallbackWide = null;
+    if (row) {
+      const rr = row.getBoundingClientRect();
+      if (rr.width >= 200) fallbackWide = row;
+    }
+    while (el && el !== document.body && el !== document.documentElement) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 200) {
+        if (!fallbackWide) fallbackWide = el;
+        try {
+          const oy = window.getComputedStyle(el).overflowY;
+          if (
+            oy === "auto" ||
+            oy === "scroll" ||
+            oy === "overlay" ||
+            el.matches?.('[data-e2e="chat-list"], [role="grid"], [role="log"], [data-testid="DmScrollerContainer"]')
+          ) {
+            return el;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      el = el.parentElement;
+    }
+    return fallbackWide;
+  }
+
+  function classifyBubbleSpeaker(node) {
+    if (!node || node.nodeType !== 1) return "unknown";
+    const h = location.hostname.toLowerCase();
+
+    // 1. TikTok LIVE stream chat: always incoming viewers ("them")
+    if (isTikTokLivePage()) {
+      return "them";
+    }
+
+    // 2. WhatsApp Web
+    if (node.closest(".message-out")) return "me";
+    if (node.closest(".message-in")) return "them";
+
+    // 3. Telegram Web
+    if (node.closest(".is-out, .own")) return "me";
+    if (node.closest(".is-in")) return "them";
+
+    // 4. Zalo Web
+    if (h.includes("zalo.me") && node.closest(".chat-message.me, .me")) return "me";
+
+    // 5. Discord aligns all messages on the left regardless of speaker
+    if (h.includes("discord.com")) return "unknown";
+
+    // 6. TikTok DM / Instagram / Messenger / Facebook / X (Twitter)
+    const row = node.closest(
+      '[data-e2e="chat-item"], [data-e2e="message-item"], div[role="row"], [data-testid="messageEntry"]'
+    );
+
+    let cur = node.parentElement;
+    for (let depth = 0; cur && depth < 7; depth++) {
+      try {
+        if (window.getComputedStyle(cur).flexDirection === "row-reverse") {
+          return "me";
+        }
+      } catch {
+        // ignore
+      }
+      if (cur === row) break;
+      cur = cur.parentElement;
+    }
+    if (row) {
+      try {
+        if (window.getComputedStyle(row).flexDirection === "row-reverse") {
+          return "me";
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const container = findChatScrollContainer(node, row);
+    if (container) {
+      const bubbleRect = node.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      if (bubbleRect.width > 0 && containerRect.width > 0) {
+        const bubbleCenter = bubbleRect.left + bubbleRect.width / 2;
+        const containerCenter = containerRect.left + containerRect.width / 2;
+        if (bubbleCenter > containerCenter + 22) return "me";
+        if (bubbleCenter < containerCenter - 10) return "them";
+      }
+    }
+
+    return "unknown";
+  }
+
+  function extractTikTokLiveAuthor(node) {
+    const wrap = node.closest?.('[data-e2e="chat-message"]');
+    if (!wrap) return "";
+    const authorEl = wrap.querySelector(
+      '[data-e2e="message-owner-name"], [class*="SpanNickName"], [class*="NickName"], a[href*="/@"]'
+    );
+    if (!authorEl || authorEl === node || node.contains(authorEl)) return "";
+    const raw = (authorEl.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^@+/, "")
+      .replace(/:$/, "")
+      .trim();
+    return raw.slice(0, 32);
   }
 
   function ensureInlineSubStyles() {
@@ -1882,18 +2926,41 @@
 
   function extractRecentChatContext(maxLines = 8) {
     const selectors = getChatBubbleSelectors();
-    if (!selectors.length) return "";
+    if (!selectors.length) return { formatted: "", lastThemText: "" };
+    const isLive = isTikTokLivePage();
     const nodes = Array.from(document.querySelectorAll(selectors.join(",")));
     const lines = [];
+    let lastThemText = "";
+    let lastNonMeFallback = "";
+
     for (const node of nodes) {
       if (node.closest("#chattrans-shadow-host") || isEditableElement(node)) continue;
+      if (shouldSkipDuplicateWrapperNode(node)) continue;
       const t = getRawNodeTextWithoutSub(node);
-      if (t.length < 2 || t.length > 300) continue;
+      if (t.length < 2 || t.length > 320) continue;
       if (/^[\d\s:.,/+-]+$/.test(t)) continue;
-      lines.push(t.replace(/\s+/g, " "));
+      const clean = t.replace(/\s+/g, " ").trim();
+      const speaker = classifyBubbleSpeaker(node);
+      let prefix = "[Them]";
+      if (speaker === "me") {
+        prefix = "[Me]";
+      } else if (isLive) {
+        const viewer = extractTikTokLiveAuthor(node);
+        prefix = viewer ? `[@${viewer}]` : "[Them]";
+      }
+      lines.push(`${prefix}: ${clean}`);
+      if (speaker === "them") {
+        lastThemText = clean;
+      } else if (speaker !== "me" && !looksVietnamese(clean)) {
+        lastNonMeFallback = clean;
+      }
     }
+
     const tail = lines.slice(-maxLines);
-    return tail.map((l, i) => `${i + 1}. ${l}`).join("\n");
+    return {
+      formatted: tail.join("\n"),
+      lastThemText: lastThemText || lastNonMeFallback
+    };
   }
 
   let autoScanning = false;
@@ -1903,12 +2970,14 @@
     ensureInlineSubStyles();
     const dark = isDarkPage();
 
-    // Take up to 10 visible items at a time
-    const batchItems = visibleQueue.splice(0, 10).filter((it) => document.contains(it.node));
+    const batchItems = visibleQueue.splice(0, 10).filter((it) => {
+      if (!document.contains(it.node)) return false;
+      // Verify node wasn't recycled before flush
+      return getRawNodeTextWithoutSub(it.node) === it.text;
+    });
     if (!batchItems.length) return;
 
     autoScanning = true;
-    // Show sleek shimmer loading placeholders immediately for zero-lag feel!
     for (const it of batchItems) {
       if (it.node.querySelector(".chattrans-inline-sub")) continue;
       const ph = document.createElement("div");
@@ -1919,7 +2988,7 @@
     }
 
     try {
-      const ctx = extractRecentChatContext(8);
+      const { formatted: ctx } = extractRecentChatContext(8);
       const batch = await batchAutoTranslate(
         batchItems.map((p) => p.text),
         ctx
@@ -1927,13 +2996,24 @@
       if (!batch?.ok || !Array.isArray(batch.results)) {
         for (const it of batchItems) {
           it.placeholder?.remove();
-          delete it.node.dataset.chattransDone;
+          delete it.node.dataset.chattransSrc;
+          delete it.node.dataset.chattransObserved;
         }
         return;
       }
 
+      let needsRescanForRecycled = false;
       for (let i = 0; i < batchItems.length; i++) {
         const it = batchItems[i];
+        // Guard against SPA node recycling mid-network request
+        if (!document.contains(it.node) || getRawNodeTextWithoutSub(it.node) !== it.text) {
+          it.placeholder?.remove();
+          delete it.node.dataset.chattransSrc;
+          delete it.node.dataset.chattransObserved;
+          needsRescanForRecycled = true;
+          continue;
+        }
+
         const res = batch.results[i];
         const invalid =
           !res?.ok ||
@@ -1946,16 +3026,22 @@
           continue;
         }
 
-        // Auto-detect & lock language for a NEW contact if enabled
         const norm = res.detectedLang
           ? res.detectedLang.startsWith("zh")
             ? "zh-CN"
             : res.detectedLang.split("-")[0]
           : "";
-        if (norm && norm !== "vi" && LANG_MAP.has(norm.toLowerCase()) && it.text.length >= 12) {
+        if (
+          !isTikTokLivePage() &&
+          norm &&
+          norm !== "vi" &&
+          LANG_MAP.has(norm.toLowerCase()) &&
+          it.text.length >= 12
+        ) {
           const cid = detectActiveContact() || activeContactId;
+          const existingProfile = findContactEntry(cid);
           const shouldAutoLockNewContact =
-            settings.rememberContactLang && cid && !contactLangMap[cid];
+            settings.rememberContactLang && cid && !existingProfile?.lang;
           if (shouldAutoLockNewContact || (settings.autoAdaptLang && it.text.length >= 20)) {
             if (norm !== settings.targetLang || shouldAutoLockNewContact) {
               savePerChatLang(norm);
@@ -1966,11 +3052,15 @@
         const sub = it.placeholder || document.createElement("div");
         sub.className = `chattrans-inline-sub${dark ? " ct-dark" : ""}`;
         const info = getLangInfo(res.detectedLang);
-        const viaIcon = String(res.provider || "").startsWith("gemini") ? "🧠" : "⚡";
+        const viaIcon = isAiProvider(res.provider) ? "🧠" : "⚡";
         sub.textContent = `${viaIcon} [${info.flag} ${info.label}] ${res.translatedText}`;
         if (!sub.parentNode && document.contains(it.node)) {
           it.node.appendChild(sub);
         }
+      }
+
+      if (needsRescanForRecycled) {
+        queueScan(80);
       }
     } finally {
       autoScanning = false;
@@ -1983,13 +3073,22 @@
 
   function enqueueBubbleForTranslation(node) {
     if (!node || !document.contains(node)) return;
-    if (node.dataset.chattransDone === "1") return;
     if (node.closest("#chattrans-shadow-host") || isEditableElement(node)) return;
+    if (shouldSkipDuplicateWrapperNode(node)) return;
 
     const text = getRawNodeTextWithoutSub(node);
-    node.dataset.chattransDone = "1";
+    // NEVER mark a node done when text.length < 3!
+    if (text.length < 3) {
+      delete node.dataset.chattransObserved;
+      return;
+    }
+    if (node.dataset.chattransSrc === text) return;
+    node.dataset.chattransSrc = text;
 
-    if (text.length < 3 || text.length > 600) return;
+    // Skip auto-translating our own outgoing messages!
+    if (classifyBubbleSpeaker(node) === "me") return;
+
+    if (text.length > 600) return;
     if (/^[\d\s:.,/+-]+$/.test(text)) return;
     if (/^https?:\/\//i.test(text)) return;
     if (looksVietnamese(text)) return;
@@ -2007,8 +3106,22 @@
     syncActiveContact(false);
     const nodes = document.querySelectorAll(selectors.join(","));
     for (const node of nodes) {
-      if (node.dataset.chattransObserved === "1" || node.dataset.chattransDone === "1") continue;
       if (node.closest("#chattrans-shadow-host") || isEditableElement(node)) continue;
+      if (shouldSkipDuplicateWrapperNode(node)) continue;
+
+      const currentRawText = getRawNodeTextWithoutSub(node);
+
+      // SPA virtualized DOM recycling fix: if node text changed since last translation, reset & re-translate!
+      if (node.dataset.chattransSrc !== undefined && currentRawText !== node.dataset.chattransSrc) {
+        node.querySelectorAll(".chattrans-inline-sub").forEach((el) => el.remove());
+        delete node.dataset.chattransSrc;
+        delete node.dataset.chattransObserved;
+        bubbleIntersectObserver?.unobserve(node);
+      }
+
+      if (currentRawText.length < 3) continue;
+      if (node.dataset.chattransObserved === "1" || node.dataset.chattransSrc === currentRawText) continue;
+
       node.dataset.chattransObserved = "1";
       if (bubbleIntersectObserver) {
         bubbleIntersectObserver.observe(node);
@@ -2046,20 +3159,27 @@
     }
     scanChatMessages();
     autoObserver = new MutationObserver((mutations) => {
-      let hasNewNodes = false;
+      let shouldRescan = false;
       for (const m of mutations) {
-        if (!m.addedNodes || !m.addedNodes.length) continue;
-        for (const n of m.addedNodes) {
-          if (n.nodeType !== 1) continue;
-          if (n.id === "chattrans-shadow-host" || n.classList?.contains("chattrans-inline-sub")) continue;
-          hasNewNodes = true;
-          break;
+        if (m.type === "characterData") {
+          const p = m.target?.parentElement;
+          if (p && !p.closest("#chattrans-shadow-host") && !p.closest(".chattrans-inline-sub")) {
+            shouldRescan = true;
+            break;
+          }
+        } else if (m.addedNodes && m.addedNodes.length) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType !== 1) continue;
+            if (n.id === "chattrans-shadow-host" || n.classList?.contains("chattrans-inline-sub")) continue;
+            shouldRescan = true;
+            break;
+          }
+          if (shouldRescan) break;
         }
-        if (hasNewNodes) break;
       }
-      if (hasNewNodes) queueScan(220);
+      if (shouldRescan) queueScan(180);
     });
-    autoObserver.observe(document.body, { childList: true, subtree: true });
+    autoObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
   }
 
   function stopAutoChatObserver() {
@@ -2082,26 +3202,126 @@
     visibleQueue = [];
   }
 
+  // ===== TikTok URL Hash `#ct_vip=...` Ingestion =====
+  function ingestVipHashFromUrl() {
+    if (!location.hostname.toLowerCase().includes("tiktok.com")) return false;
+    const hash = String(location.hash || "");
+    const match = hash.match(/(?:^|[#&])ct_vip=([A-Za-z0-9_-]+)/);
+    if (!match || !match[1]) return false;
+
+    let rawDossier = null;
+    try {
+      rawDossier = decodeBase64UrlUtf8Json(match[1]);
+    } catch {
+      return false;
+    }
+    if (!rawDossier || typeof rawDossier !== "object") return false;
+
+    const cleanU = String(rawDossier.u || rawDossier.username || "")
+      .trim()
+      .replace(/^@+/, "")
+      .toLowerCase();
+    if (!cleanU) return false;
+
+    const vipKey = `tiktok:@${cleanU}`;
+    const existing = vipDossiers[vipKey];
+    const normalized = {
+      key: vipKey,
+      uid: String(rawDossier.uid || existing?.uid || "").trim(),
+      u: cleanU,
+      n: String(rawDossier.n || existing?.n || cleanU).trim(),
+      lv: Number(rawDossier.lv ?? existing?.lv ?? 0) || 0,
+      coins: Number(rawDossier.coins ?? existing?.coins ?? 0) || 0,
+      gift: String(rawDossier.gift ?? existing?.gift ?? "").trim(),
+      idols: Array.isArray(rawDossier.idols)
+        ? rawDossier.idols.join(", ")
+        : String(rawDossier.idols ?? existing?.idols ?? "").trim(),
+      cc: String(rawDossier.cc ?? existing?.cc ?? "").trim().toUpperCase(),
+      gender: String(rawDossier.gender ?? existing?.gender ?? "").trim(),
+      bio: String(rawDossier.bio ?? existing?.bio ?? "").trim(),
+      note: String(rawDossier.note || existing?.note || "").trim(),
+      aiInsight:
+        rawDossier.aiInsight && typeof rawDossier.aiInsight === "object"
+          ? rawDossier.aiInsight
+          : rawDossier.ai_insight && typeof rawDossier.ai_insight === "object"
+            ? rawDossier.ai_insight
+            : existing?.aiInsight || null,
+      contacted: Boolean(existing?.contacted),
+      ts: Number(rawDossier.ts) || Date.now()
+    };
+
+    vipDossiers[vipKey] = normalized;
+    if (normalized.note) {
+      updateContactEntry(vipKey, { note: normalized.note });
+    }
+
+    // Persist to background storage
+    try {
+      chrome.runtime.sendMessage({ type: "SAVE_VIP_DOSSIER", payload: normalized }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch {
+      // ignore
+    }
+
+    // Cleanly strip #ct_vip=... from URL without page reload
+    try {
+      const strippedHash = hash
+        .replace(/([#&])ct_vip=[A-Za-z0-9_-]+/, (_m, sep) => (sep === "#" ? "#" : ""))
+        .replace(/^#&/, "#")
+        .replace(/^#$/, "");
+      const cleanUrl = location.pathname + location.search + strippedHash;
+      history.replaceState(history.state, "", cleanUrl);
+    } catch {
+      // ignore
+    }
+
+    // Auto-map country code -> target language & open Drawer showing VIP HUD Card!
+    const mappedLang = mapCountryCodeToLang(normalized.cc, `${normalized.n} ${normalized.bio}`);
+    activeContactId = vipKey;
+    savePerChatLang(mappedLang, { saveForContact: true, explicitContactId: vipKey });
+    toggleDrawer(true);
+    const info = getLangInfo(mappedLang);
+    showToast(`👑 Đã nạp Hồ sơ Đại Gia @${cleanU} · ${info.flag} ${info.label}`);
+    return true;
+  }
+
+  window.addEventListener("hashchange", () => {
+    ingestVipHashFromUrl();
+  });
+
   // ===== Load Settings & Watch Changes =====
   chrome.storage.sync.get(settings, (stored) => {
-    chrome.storage.local.get({ geminiApiKey: "", [CONTACT_LANG_KEY]: {} }, (localCfg) => {
-      if (localCfg?.[CONTACT_LANG_KEY] && typeof localCfg[CONTACT_LANG_KEY] === "object") {
-        contactLangMap = localCfg[CONTACT_LANG_KEY];
+    chrome.storage.local.get(
+      {
+        geminiApiKey: "",
+        xkiroApiKey: "",
+        [CONTACT_LANG_KEY]: {},
+        [CONTACTS_V2_KEY]: {},
+        [VIP_DOSSIERS_KEY]: {}
+      },
+      (localCfg) => {
+        hydrateContactsStorage(localCfg?.[CONTACT_LANG_KEY], localCfg?.[CONTACTS_V2_KEY]);
+        if (localCfg?.[VIP_DOSSIERS_KEY] && typeof localCfg[VIP_DOSSIERS_KEY] === "object") {
+          vipDossiers = localCfg[VIP_DOSSIERS_KEY];
+        }
+        settings = {
+          ...settings,
+          ...stored,
+          hasGeminiKey: Boolean(String(localCfg.geminiApiKey || "").trim()),
+          hasXkiroKey: Boolean(String(localCfg.xkiroApiKey || "").trim())
+        };
+        loadPerChatLang();
+        const openedByVipHash = ingestVipHashFromUrl();
+        syncDockUI();
+        if (!openedByVipHash && settings.keepDrawerOpen && !isStudioPage() && (!settings.chatSitesOnly || isChatWebsite())) {
+          toggleDrawer(true);
+        }
+        if (settings.autoTranslateChat && isChatWebsite()) {
+          startAutoChatObserver();
+        }
       }
-      settings = {
-        ...settings,
-        ...stored,
-        hasGeminiKey: Boolean(String(localCfg.geminiApiKey || "").trim())
-      };
-      loadPerChatLang();
-      syncDockUI();
-      if (settings.keepDrawerOpen && (!settings.chatSitesOnly || isChatWebsite())) {
-        toggleDrawer(true);
-      }
-      if (settings.autoTranslateChat) {
-        startAutoChatObserver();
-      }
-    });
+    );
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -2110,21 +3330,35 @@
         settings.hasGeminiKey = Boolean(String(changes.geminiApiKey.newValue || "").trim());
         syncDockUI();
       }
-      if (changes[CONTACT_LANG_KEY]?.newValue && typeof changes[CONTACT_LANG_KEY].newValue === "object") {
-        contactLangMap = changes[CONTACT_LANG_KEY].newValue;
+      if (changes.xkiroApiKey) {
+        settings.hasXkiroKey = Boolean(String(changes.xkiroApiKey.newValue || "").trim());
+        syncDockUI();
+      }
+      if (changes[CONTACTS_V2_KEY]?.newValue || changes[CONTACT_LANG_KEY]?.newValue) {
+        hydrateContactsStorage(
+          changes[CONTACT_LANG_KEY]?.newValue || contactLangMap,
+          changes[CONTACTS_V2_KEY]?.newValue || contactsMap
+        );
+        syncDockUI();
+      }
+      if (changes[VIP_DOSSIERS_KEY]?.newValue && typeof changes[VIP_DOSSIERS_KEY].newValue === "object") {
+        vipDossiers = changes[VIP_DOSSIERS_KEY].newValue;
+        renderVipHudCard();
       }
       return;
     }
     if (area !== "sync") return;
     for (const [k, v] of Object.entries(changes)) {
-      // Preserve this tab's chosen conversation language when syncing other settings
-      if (k === "targetLang" && (sessionStorage.getItem(conversationKey()) || (activeContactId && contactLangMap[activeContactId]))) {
+      if (
+        k === "targetLang" &&
+        (sessionStorage.getItem(conversationKey()) || findContactEntry(activeContactId)?.lang)
+      ) {
         continue;
       }
       settings[k] = v.newValue;
     }
     syncDockUI();
-    if (settings.autoTranslateChat) {
+    if (settings.autoTranslateChat && isChatWebsite()) {
       startAutoChatObserver();
     } else {
       stopAutoChatObserver();

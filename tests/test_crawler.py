@@ -1018,3 +1018,158 @@ def test_date_and_time_range_filtering(tmp_path: Path) -> None:
         assert [l["username"] for l in leads_09] == ["dec09_user"]
     finally:
         st.close()
+
+
+def test_v3_nationality_gender_dedupe_and_backpropagation(tmp_path: Path) -> None:
+    from src.foreign_filter import estimate_user_gender
+
+    # 1. Spanish / LatAm / French / Brazilian / Dubai whales must NOT be misclassified as Vietnamese!
+    es1 = classify_user_nationality(username="jos.pineda920", nickname="José Pineda")
+    assert es1.status == "foreign_confirmed"
+    assert es1.detected_country == "ES/LatAm"
+
+    ec1 = classify_user_nationality(username="sebastianrivas469", nickname="Sebastián 🇪🇨")
+    assert ec1.status == "foreign_confirmed"
+    assert ec1.detected_country == "EC"
+
+    br1 = classify_user_nationality(username="paulinho_99", nickname="Paulinho", bio="Obrigado")
+    assert br1.status != "vietnamese"
+
+    dubai = classify_user_nationality(username="dubai_ninja", nickname="ᗪᑌᗷᗩI")
+    assert dubai.status == "foreign_confirmed"
+    assert dubai.detected_country == "AE"
+
+    # 2. Vietnamese account on global maliva CDN must STILL be blocked as Vietnamese!
+    vn_maliva = classify_user_nationality(
+        username="long.pham8369",
+        nickname="Long",
+        avatar_url="https://p16-sign-va.tiktokcdn.com/tos-maliva-avt-0068/abc.webp",
+    )
+    assert vn_maliva.status == "vietnamese"
+
+    # 3. Gender estimation
+    assert estimate_user_gender(username="carlos_88", nickname="Carlos") == "male"
+    assert estimate_user_gender(username="sofia_99", nickname="Sofia") == "female"
+
+    # 4. Gift dedupe_key & enrichment back-propagation
+    st = ProfileStorage(tmp_path / "v3_test.db")
+    try:
+        ok1 = st.record_gift(
+            user_id="w1",
+            username="silent_whale",
+            nickname="Silent",
+            profile_url="https://www.tiktok.com/@silent_whale",
+            gifter_level=None,
+            nationality_status="unknown",
+            detected_country="",
+            idol_username="idol_x",
+            gift_id=10,
+            gift_name="Universe",
+            repeat_count=1,
+            unit_coins=44999,
+            total_coins=44999,
+            sent_at="2026-12-16T10:00:00+07:00",
+            dedupe_key="grp:idol_x:w1:10:999",
+        )
+        assert ok1 is True
+        # Duplicate replay with same dedupe_key must be ignored
+        ok2 = st.record_gift(
+            user_id="w1",
+            username="silent_whale",
+            nickname="Silent",
+            profile_url="https://www.tiktok.com/@silent_whale",
+            gifter_level=None,
+            nationality_status="unknown",
+            detected_country="",
+            idol_username="idol_x",
+            gift_id=10,
+            gift_name="Universe",
+            repeat_count=1,
+            unit_coins=44999,
+            total_coins=44999,
+            sent_at="2026-12-16T10:00:01+07:00",
+            dedupe_key="grp:idol_x:w1:10:999",
+        )
+        assert ok2 is False
+        assert st.get_gift_summary()["total_coins"] == 44999
+
+        # Initially excluded under foreign_strict because nationality_status == 'unknown'
+        assert st.fetch_top_gifters(region_mode="foreign_strict") == []
+
+        # Enriching gifter_profiles back-propagates nationality, country, level & gender!
+        st.upsert_gifter_profile(
+            UserProfile(
+                user_id="w1",
+                username="silent_whale",
+                nickname="Carlos",
+                gifter_level=38,
+                nationality_status="foreign_confirmed",
+                detected_country="MX",
+                gender="male",
+            ),
+            updated_at="2026-12-16T10:05:00+07:00",
+        )
+        top = st.fetch_top_gifters(region_mode="foreign_strict", country="LATAM", gender="male")
+        assert len(top) == 1
+        assert top[0]["user_id"] == "w1"
+        assert top[0]["gifter_level"] == 38
+        assert top[0]["detected_country"] == "MX"
+    finally:
+        st.close()
+
+
+def test_whale_ai_insight_storage_and_behavioral_profiler(tmp_path: Path) -> None:
+    from web_app import _build_behavioral_whale_insight
+
+    db_path = tmp_path / "whale_insight_test.db"
+    st = ProfileStorage(db_path)
+    try:
+        st.record_gift(
+            user_id="whale_th_1",
+            username="somchai_vip",
+            nickname="Somchai",
+            profile_url="https://www.tiktok.com/@somchai_vip",
+            gifter_level=36,
+            nationality_status="foreign_confirmed",
+            detected_country="TH",
+            idol_username="xd_elixa",
+            gift_id=99,
+            gift_name="Leon the Kitten",
+            repeat_count=2,
+            unit_coins=4888,
+            total_coins=9776,
+            sent_at="2026-12-16T22:30:00+07:00",
+        )
+        st.upsert_gifter_profile(
+            UserProfile(
+                user_id="whale_th_1",
+                username="somchai_vip",
+                nickname="Somchai",
+                gifter_level=36,
+                nationality_status="foreign_confirmed",
+                detected_country="TH",
+                gender="male",
+                follower_count=240,
+                bio="Bangkok nightlife & music",
+            ),
+            updated_at="2026-12-16T22:35:00+07:00",
+        )
+
+        detail = st.fetch_gifter_detail("whale_th_1")
+        assert detail is not None
+        assert detail["gender"] == "male"
+        assert detail["ai_insight"] is None
+
+        generated = _build_behavioral_whale_insight(detail)
+        assert generated["reply_lang"] == "th"
+        assert "@xd_elixa" in generated["opening_hook"]
+        assert generated["recommended_pronoun"] == "em-anh"
+
+        st.save_whale_ai_insight("whale_th_1", generated)
+        reloaded = st.fetch_gifter_detail("whale_th_1")
+        assert reloaded is not None
+        assert reloaded["ai_insight"] is not None
+        assert reloaded["ai_insight"]["persona_tag"] == generated["persona_tag"]
+        assert reloaded["ai_insight"]["opening_hook"] == generated["opening_hook"]
+    finally:
+        st.close()

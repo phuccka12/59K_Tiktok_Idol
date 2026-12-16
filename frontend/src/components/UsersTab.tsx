@@ -11,11 +11,13 @@ import {
   RotateCcw,
   SlidersHorizontal,
   FileSpreadsheet,
+  Zap,
 } from "lucide-react";
-import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, GENDER_FILTER_OPTIONS, formatNumber } from "@/lib/api";
+import { launchVipOutreach } from "@/lib/chattransBridge";
 import { loadDmTemplate, renderDmMessage } from "@/lib/dmTemplate";
 import type { CrawledUser } from "@/lib/types";
-import { CountryBadge, CountryQuickChips, LevelBadge, UserAvatar } from "./Badges";
+import { CountryBadge, CountryQuickChips, GenderBadge, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
 import { DateRangeBar } from "./DateRangeBar";
 
@@ -41,13 +43,16 @@ export function UsersTab({
   const [dateTo, setDateTo] = useState("");
   const [hasContact, setHasContact] = useState(false);
   const [country, setCountry] = useState("");
+  const [gender, setGender] = useState("all");
+  const [sortBy, setSortBy] = useState("newest");
+  const [limit, setLimit] = useState(150);
   const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [users, setUsers] = useState<CrawledUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const activeExtraCount =
-    (contacted !== "all" ? 1 : 0) + (hasContact ? 1 : 0);
+    (contacted !== "all" ? 1 : 0) + (hasContact ? 1 : 0) + (gender !== "all" ? 1 : 0);
 
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
@@ -58,8 +63,11 @@ export function UsersTab({
     if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
     if (hasContact) p.set("has_contact", "true");
     if (country) p.set("country", country);
+    if (gender !== "all") p.set("gender", gender);
+    p.set("sort_by", sortBy);
+    p.set("limit", String(limit));
     return p.toString();
-  }, [search, contacted, period, dateFrom, dateTo, hasContact, country]);
+  }, [search, contacted, period, dateFrom, dateTo, hasContact, country, gender, sortBy, limit]);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -79,6 +87,12 @@ export function UsersTab({
   useEffect(() => {
     const t = setTimeout(loadUsers, 180);
     return () => clearTimeout(t);
+  }, [loadUsers]);
+
+  useEffect(() => {
+    const onCrmSync = () => loadUsers();
+    window.addEventListener("tt-studio-crm-updated", onCrmSync);
+    return () => window.removeEventListener("tt-studio-crm-updated", onCrmSync);
   }, [loadUsers]);
 
   async function updateCrm(userId: string, c: boolean | null, note: string | null) {
@@ -120,6 +134,9 @@ export function UsersTab({
     setDateTo("");
     setHasContact(false);
     setCountry("");
+    setGender("all");
+    setSortBy("newest");
+    setLimit(150);
   }
 
   return (
@@ -137,6 +154,27 @@ export function UsersTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <select
+            value={gender}
+            onChange={(e) => setGender(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 font-bold outline-none cursor-pointer"
+          >
+            {GENDER_FILTER_OPTIONS.map((g) => (
+              <option key={g.value} value={g.value}>
+                {g.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 font-bold outline-none cursor-pointer"
+          >
+            <option value="newest">⚡ Mới thấy nhất</option>
+            <option value="coins">🪙 Nhiều xu nhất</option>
+            <option value="level">👑 Cấp cao nhất</option>
+            <option value="followers">👥 Nhiều follower</option>
+          </select>
           <button
             onClick={() => setShowMoreFilters((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${showMoreFilters || activeExtraCount > 0
@@ -283,14 +321,44 @@ export function UsersTab({
                     <div className="flex items-center gap-2.5">
                       <UserAvatar username={u.username} avatarUrl={u.avatar_url} />
                       <div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 flex-wrap">
                           <span className="font-bold text-slate-900 hover:text-sky-600">
                             @{u.username}
                           </span>
+                          <GenderBadge gender={u.gender} />
                           <span
-                            className="inline-flex items-center gap-0.5"
+                            className="inline-flex items-center gap-1"
                             onClick={(e) => e.stopPropagation()}
                           >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                launchVipOutreach(
+                                  {
+                                    uid: u.user_id,
+                                    u: u.username,
+                                    n: u.nickname,
+                                    lv: u.gifter_level,
+                                    coins: u.total_coins,
+                                    gift: u.gifts_summary,
+                                    idols: u.idol_username,
+                                    cc: u.detected_country,
+                                    gender: u.gender,
+                                    bio: u.bio,
+                                    note: u.note,
+                                  },
+                                  {
+                                    greetingText: renderDmMessage(loadDmTemplate(), u.username, u.nickname),
+                                    onNotify,
+                                    onMarked: loadUsers,
+                                  }
+                                )
+                              }
+                              title="1-Click mở TikTok + đẩy hồ sơ Đại Gia sang ChatTrans AI + đánh dấu Đã nhắn"
+                              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#fe2c55] to-purple-600 text-white text-[10.5px] font-extrabold hover:brightness-110 cursor-pointer"
+                            >
+                              <Zap className="w-2.5 h-2.5" /> Nhắn
+                            </button>
                             <button
                               onClick={() =>
                                 onCopy(renderDmMessage(loadDmTemplate(), u.username, u.nickname))
@@ -363,6 +431,7 @@ export function UsersTab({
                   </td>
                   <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                     <input
+                      key={`${u.user_id}:${u.note || ""}`}
                       defaultValue={u.note || ""}
                       onBlur={(e) => {
                         if (e.target.value !== (u.note || "")) {
@@ -390,6 +459,17 @@ export function UsersTab({
           </tbody>
         </table>
       </div>
+      {users.length >= limit && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={() => setLimit((prev) => prev + 150)}
+            className="px-4 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+          >
+            Tải thêm 150 user (đang hiện {users.length})
+          </button>
+        </div>
+      )}
       <GoogleSheetModal
         open={sheetOpen}
         onClose={() => setSheetOpen(false)}

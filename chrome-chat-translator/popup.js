@@ -11,7 +11,10 @@ const DEFAULTS = {
   chatSitesOnly: true,
   autoAdaptLang: false,
   useGemini: true,
+  aiProvider: "xkiro",
   geminiModel: "auto",
+  xkiroBaseUrl: "https://api.xkiro.com/v1",
+  xkiroModel: "qwen/qwen3.8-omni-flash:free",
   aiTone: "friendly",
   dockAnchor: "bottom-right",
   keepDrawerOpen: false,
@@ -33,11 +36,26 @@ const $engineBadge = document.getElementById("engineBadge");
 const $savedPill = document.getElementById("savedPill");
 
 const $useGemini = document.getElementById("useGemini");
+const $providerBtns = Array.from(document.querySelectorAll(".prov-btn[data-provider]"));
+const $providerKeyLink = document.getElementById("providerKeyLink");
+const $geminiBox = document.getElementById("geminiBox");
+const $xkiroBox = document.getElementById("xkiroBox");
+const $geminiModelField = document.getElementById("geminiModelField");
 const $geminiApiKey = document.getElementById("geminiApiKey");
 const $toggleEye = document.getElementById("toggleEye");
 const $testKeyBtn = document.getElementById("testKeyBtn");
 const $testStatus = document.getElementById("testStatus");
 const $geminiModel = document.getElementById("geminiModel");
+
+const $xkiroApiKey = document.getElementById("xkiroApiKey");
+const $toggleXkiroEye = document.getElementById("toggleXkiroEye");
+const $testXkiroBtn = document.getElementById("testXkiroBtn");
+const $xkiroStatus = document.getElementById("xkiroStatus");
+const $xkiroModelSelect = document.getElementById("xkiroModelSelect");
+const $xkiroModel = document.getElementById("xkiroModel");
+const $xkiroBaseUrl = document.getElementById("xkiroBaseUrl");
+
+let currentProvider = "xkiro";
 const $aiTone = document.getElementById("aiTone");
 const $aiPersona = document.getElementById("aiPersona");
 const $glossary = document.getElementById("glossary");
@@ -59,9 +77,14 @@ const $anchorBtns = Array.from(document.querySelectorAll(".anchor-btn[data-ancho
 let currentAnchor = "bottom-right";
 
 function refreshCacheStats() {
-  chrome.storage.local.get({ chattrans_disk_cache_v2: [] }, (data) => {
+  chrome.storage.local.get({ chattrans_disk_cache_v2: [], chattrans_vip_dossiers: {} }, (data) => {
     const cnt = Array.isArray(data?.chattrans_disk_cache_v2) ? data.chattrans_disk_cache_v2.length : 0;
-    $cacheInfo.textContent = `Đã lưu ${cnt.toLocaleString("vi-VN")} / 2,500 câu đã dịch (F5 hay mở lại Chrome không cần dịch lại!)`;
+    const vipCnt =
+      data?.chattrans_vip_dossiers && typeof data.chattrans_vip_dossiers === "object"
+        ? Object.keys(data.chattrans_vip_dossiers).length
+        : 0;
+    const vipTag = vipCnt > 0 ? ` · 👑 ${vipCnt} Hồ sơ Đại Gia VIP đã đồng bộ` : "";
+    $cacheInfo.textContent = `Đã lưu ${cnt.toLocaleString("vi-VN")} / 2,500 câu đã dịch${vipTag}`;
   });
 }
 
@@ -128,11 +151,43 @@ $toggleEye.addEventListener("click", () => {
   $geminiApiKey.type = isPw ? "text" : "password";
   $toggleEye.textContent = isPw ? "🙈" : "👁";
 });
+$toggleXkiroEye.addEventListener("click", () => {
+  const isPw = $xkiroApiKey.type === "password";
+  $xkiroApiKey.type = isPw ? "text" : "password";
+  $toggleXkiroEye.textContent = isPw ? "🙈" : "👁";
+});
+
+function switchProviderUI(prov) {
+  currentProvider = prov === "xkiro" ? "xkiro" : "gemini";
+  $providerBtns.forEach((b) => b.classList.toggle("active", b.dataset.provider === currentProvider));
+  const isXk = currentProvider === "xkiro";
+  $geminiBox.style.display = isXk ? "none" : "flex";
+  $geminiModelField.style.display = isXk ? "none" : "flex";
+  $xkiroBox.style.display = isXk ? "flex" : "none";
+  $providerKeyLink.href = isXk ? "https://xkiro.com" : "https://aistudio.google.com/apikey";
+  $providerKeyLink.textContent = isXk ? "Lấy Key xKiro ↗" : "Lấy Key miễn phí ↗";
+  updateBadge();
+}
+
+$providerBtns.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchProviderUI(btn.dataset.provider);
+    persistSync();
+  });
+});
 
 function updateBadge() {
-  const active = $useGemini.checked && Boolean($geminiApiKey.value.trim());
+  const activeKey = currentProvider === "xkiro" ? $xkiroApiKey.value.trim() : $geminiApiKey.value.trim();
+  const active = $useGemini.checked && Boolean(activeKey);
   $engineBadge.className = `badge ${active ? "badge-ai" : "badge-free"}`;
-  $engineBadge.textContent = active ? "● Gemini AI" : "● Free Mode";
+  if (!active) {
+    $engineBadge.textContent = "● Free Mode";
+  } else if (currentProvider === "xkiro") {
+    const shortM = ($xkiroModel.value.trim() || "xKiro").split("/").pop().slice(0, 16);
+    $engineBadge.textContent = `⚡ ${shortM}`;
+  } else {
+    $engineBadge.textContent = "● Gemini AI";
+  }
 }
 
 function flashSaved() {
@@ -145,7 +200,10 @@ function persistSync() {
   chrome.storage.sync.set(
     {
       useGemini: $useGemini.checked,
+      aiProvider: currentProvider,
       geminiModel: $geminiModel.value,
+      xkiroBaseUrl: $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl,
+      xkiroModel: $xkiroModel.value.trim() || DEFAULTS.xkiroModel,
       aiTone: $aiTone.value,
       aiPersona: $aiPersona.value.trim() || DEFAULTS.aiPersona,
       glossary: $glossary.value.trim(),
@@ -169,7 +227,7 @@ function persistSync() {
 
 function persistKey() {
   const cleanKey = $geminiApiKey.value.trim();
-  // Auto-enable Gemini AI when user pastes a valid-looking key so it never stays stuck in Free mode
+  // Auto-enable AI when user pastes a valid-looking key so it never stays stuck in Free mode
   if (cleanKey && !$useGemini.checked) {
     $useGemini.checked = true;
     persistSync();
@@ -179,6 +237,153 @@ function persistKey() {
     flashSaved();
   });
 }
+
+function persistXkiroKey() {
+  const cleanKey = $xkiroApiKey.value.trim();
+  if (cleanKey && (!$useGemini.checked || currentProvider !== "xkiro")) {
+    $useGemini.checked = true;
+    switchProviderUI("xkiro");
+    persistSync();
+  }
+  chrome.storage.local.set({ xkiroApiKey: cleanKey }, () => {
+    updateBadge();
+    flashSaved();
+  });
+}
+
+// ===== xKiro Model Loader & Direct Test (Supports ANY vendor/model!) =====
+function showXkiroStatus(kind, msg) {
+  $xkiroStatus.className = `status-box ${kind}`;
+  $xkiroStatus.textContent = msg;
+}
+
+function populateXkiroSelect(models, currentVal) {
+  if (!Array.isArray(models) || !models.length) return;
+  const existingSet = new Set(Array.from($xkiroModelSelect.options).map((o) => o.value));
+  const extra = Array.from(new Set(models)).filter((id) => id && !existingSet.has(id)).sort();
+  if (extra.length) {
+    let extraGroup = $xkiroModelSelect.querySelector('optgroup[data-extra="1"]');
+    if (!extraGroup) {
+      extraGroup = document.createElement("optgroup");
+      extraGroup.label = `📦 Model khác tải từ xKiro (${extra.length})`;
+      extraGroup.dataset.extra = "1";
+      $xkiroModelSelect.appendChild(extraGroup);
+    } else {
+      extraGroup.innerHTML = "";
+      extraGroup.label = `📦 Model khác tải từ xKiro (${extra.length})`;
+    }
+    extra.forEach((id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      extraGroup.appendChild(opt);
+    });
+  }
+  const allVals = new Set(Array.from($xkiroModelSelect.options).map((o) => o.value));
+  if (currentVal && allVals.has(currentVal)) {
+    $xkiroModelSelect.value = currentVal;
+  }
+}
+
+$xkiroModelSelect.addEventListener("change", () => {
+  $xkiroModel.value = $xkiroModelSelect.value;
+  persistSync();
+});
+
+async function testXkiroDirect(apiKey, baseUrl, modelId) {
+  const cleanBase = String(baseUrl || DEFAULTS.xkiroBaseUrl).trim().replace(/\/+$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`,
+    "x-api-key": apiKey
+  };
+
+  // 1. Fetch all available models from xKiro /v1/models
+  let fetchedModels = [];
+  try {
+    const mRes = await fetch(`${cleanBase}/models`, { method: "GET", headers });
+    if (mRes.ok) {
+      const mData = await mRes.json();
+      const raw = Array.isArray(mData?.data) ? mData.data : Array.isArray(mData?.models) ? mData.models : [];
+      fetchedModels = raw.map((m) => String(m?.id || m?.name || m || "").trim()).filter(Boolean);
+      if (fetchedModels.length) {
+        chrome.storage.local.set({ xkiroModels: fetchedModels });
+        populateXkiroSelect(fetchedModels, modelId);
+      }
+    }
+  } catch {
+    // Some custom proxies don't expose /models; still test chat/completions directly!
+  }
+
+  const targetModel = String(modelId || "").trim() || fetchedModels[0] || DEFAULTS.xkiroModel;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 18000);
+  let res;
+  try {
+    res = await fetch(`${cleanBase}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: targetModel,
+        messages: [{ role: "user", content: 'Reply ONLY JSON: {"translatedText":"Hey there!"}' }],
+        temperature: 0.2
+      }),
+      signal: ctrl.signal
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err?.name === "AbortError") throw new Error("Quá thời gian chờ (18s) — kiểm tra mạng / Base URL.");
+    throw new Error(`Lỗi mạng: ${err?.message || err}`);
+  }
+  clearTimeout(timer);
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      detail = j?.error?.message || j?.message || detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(`xKiro (${targetModel}): ${detail}`);
+  }
+
+  const data = await res.json();
+  const raw = String(data?.choices?.[0]?.message?.content || "").trim();
+  let sample = "Hey there!";
+  try {
+    const parsed = JSON.parse(raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim());
+    if (parsed?.translatedText) sample = parsed.translatedText;
+  } catch {
+    if (raw) sample = raw.slice(0, 60);
+  }
+  return { model: data?.model || targetModel, sample, totalModels: fetchedModels.length };
+}
+
+$testXkiroBtn.addEventListener("click", async () => {
+  const apiKey = $xkiroApiKey.value.trim();
+  const baseUrl = $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl;
+  const modelId = $xkiroModel.value.trim() || DEFAULTS.xkiroModel;
+  if (!apiKey) {
+    showXkiroStatus("err", "⚠ Vui lòng dán xKiro API Key (sk-xt-...) trước khi Test.");
+    return;
+  }
+  persistXkiroKey();
+  $testXkiroBtn.disabled = true;
+  $testXkiroBtn.textContent = "⏳...";
+  showXkiroStatus("info", "⏳ Đang kết nối xKiro & tải danh sách mọi model...");
+
+  try {
+    const res = await testXkiroDirect(apiKey, baseUrl, modelId);
+    const countTxt = res.totalModels ? ` · đã nạp ${res.totalModels} model` : "";
+    showXkiroStatus("ok", `✅ Kết nối ${res.model}${countTxt} · Test: "${res.sample}"`);
+  } catch (err) {
+    showXkiroStatus("err", `❌ ${err?.message || err}`);
+  } finally {
+    $testXkiroBtn.disabled = false;
+    $testXkiroBtn.textContent = "🧪 Test";
+  }
+});
 
 // ===== Direct Gemini Model Auto-Discovery & Test (Zero 404 / Zero port drop!) =====
 function showTestStatus(kind, msg) {
@@ -418,6 +623,8 @@ $testKeyBtn.addEventListener("click", async () => {
 // ===== Load Initial State =====
 chrome.storage.sync.get(DEFAULTS, (st) => {
   $useGemini.checked = st.useGemini !== false;
+  $xkiroBaseUrl.value = st.xkiroBaseUrl || DEFAULTS.xkiroBaseUrl;
+  $xkiroModel.value = st.xkiroModel || DEFAULTS.xkiroModel;
   $aiTone.value = st.aiTone || "friendly";
   $aiPersona.value = st.aiPersona || DEFAULTS.aiPersona;
   $glossary.value = st.glossary || "";
@@ -433,23 +640,46 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
   $keepDrawerOpen.checked = Boolean(st.keepDrawerOpen);
   highlightAnchor(st.dockAnchor || "bottom-right");
 
-  chrome.storage.local.get({ geminiApiKey: "", discoveredModels: [] }, (localCfg) => {
+  chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "", discoveredModels: [], xkiroModels: [] }, (localCfg) => {
     $geminiApiKey.value = localCfg.geminiApiKey || "";
+    $xkiroApiKey.value = localCfg.xkiroApiKey || "";
+    const resolvedProvider =
+      st.aiProvider === "xkiro" || (!localCfg.geminiApiKey && localCfg.xkiroApiKey)
+        ? "xkiro"
+        : st.aiProvider || "xkiro";
+    switchProviderUI(resolvedProvider);
     if (Array.isArray(localCfg.discoveredModels) && localCfg.discoveredModels.length) {
       populateModelSelect(localCfg.discoveredModels, st.geminiModel || "auto");
     } else {
       $geminiModel.value = st.geminiModel || "auto";
+    }
+    if (Array.isArray(localCfg.xkiroModels) && localCfg.xkiroModels.length) {
+      populateXkiroSelect(localCfg.xkiroModels, st.xkiroModel || DEFAULTS.xkiroModel);
     }
     updateBadge();
     refreshCacheStats();
   });
 });
 
-// ===== Instant Auto-Save Listeners (0ms for API Key so closing popup never loses it!) =====
+// ===== Instant Auto-Save Listeners (0ms for API Keys so closing popup never loses them!) =====
 $geminiApiKey.addEventListener("input", persistKey);
 $geminiApiKey.addEventListener("change", persistKey);
 $geminiApiKey.addEventListener("blur", persistKey);
 $geminiApiKey.addEventListener("paste", () => setTimeout(persistKey, 10));
+
+$xkiroApiKey.addEventListener("input", persistXkiroKey);
+$xkiroApiKey.addEventListener("change", persistXkiroKey);
+$xkiroApiKey.addEventListener("blur", persistXkiroKey);
+$xkiroApiKey.addEventListener("paste", () => setTimeout(persistXkiroKey, 10));
+
+let xkiroFieldTimer = null;
+[$xkiroModel, $xkiroBaseUrl].forEach((el) => {
+  el.addEventListener("input", () => {
+    if (xkiroFieldTimer) clearTimeout(xkiroFieldTimer);
+    xkiroFieldTimer = setTimeout(persistSync, 320);
+  });
+  el.addEventListener("blur", persistSync);
+});
 
 let personaTimer = null;
 $aiPersona.addEventListener("input", () => {

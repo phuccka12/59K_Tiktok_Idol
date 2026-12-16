@@ -42,6 +42,11 @@ class UserProfile:
     privacy_status: str = "unverified"  # 'public_confirmed' | 'private' | 'unverified'
     is_moderator: bool = False
     is_top_gifter: bool = False
+    gender: str = "unknown"          # 'male' | 'female' | 'unknown'
+    dm_open: str = "unknown"         # 'open' | 'restricted' | 'unknown'
+    is_creator: bool = False         # True nếu user là streamer/seller có phòng live riêng
+    account_region: str = ""         # Mã quốc gia gốc từ TikTok user.region (nếu có)
+    bio_link: str = ""               # Link ngoài gắn ở trường bioLink chuyên dụng
     idol_username: str = ""
     event_type: str = ""
     first_seen_at: str = field(default_factory=utc_now_iso)
@@ -51,7 +56,8 @@ class UserProfile:
     def __post_init__(self) -> None:
         self.username = self.username.lstrip("@").strip()
         self.idol_username = self.idol_username.lstrip("@").strip()
-        if not self.profile_url and self.username:
+        is_enigma = " " in self.username or self.username.lower().startswith("enigma")
+        if not self.profile_url and self.username and not is_enigma:
             self.profile_url = f"https://www.tiktok.com/@{self.username}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,8 +76,12 @@ EXPORT_COLUMNS: list[str] = [
     "detected_country",
     "detected_language",
     "nationality_reason",
+    "gender",
+    "dm_open",
+    "is_creator",
     "profile_url",
     "contact_in_bio",
+    "bio_link",
     "contacted",
     "note",
     "bio",

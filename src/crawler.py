@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from json import JSONDecodeError
@@ -23,14 +23,17 @@ from TikTokLive.client.errors import (
 from TikTokLive.client.web.routes.fetch_room_id_api import FetchRoomIdAPIRoute
 from TikTokLive.client.web.web_settings import WebDefaults
 from TikTokLive.events import (
+    BarrageEvent,
     CommentEvent,
     ConnectEvent,
     DisconnectEvent,
+    EnvelopeEvent,
     FollowEvent,
     GiftEvent,
     JoinEvent,
     LikeEvent,
     LinkEvent,
+    LinkMicArmiesEvent,
     LinkMicBattleEvent,
     LiveEndEvent,
     RoomUserSeqEvent,
@@ -53,7 +56,11 @@ from src.extractor import (
     normalize_tiktok_username,
     summarize_user_badges_for_debug,
 )
-from src.foreign_filter import NationalityAssessment, matches_foreign_filter
+from src.foreign_filter import (
+    NationalityAssessment,
+    classify_user_nationality,
+    matches_foreign_filter,
+)
 from src.models import UserProfile, utc_now_iso
 from src.storage import ProfileStorage
 
@@ -115,6 +122,30 @@ class CrawlStats:
     discovered_pk_idols: set[str] = field(default_factory=set)
 
 
+@dataclass
+class PendingGiftStreak:
+    profile: UserProfile
+    idol_username: str
+    gift_id: int
+    gift_name: str
+    gift_icon_url: str
+    unit_coins: int
+    max_repeat: int
+    dedupe_key: str
+    last_ts: float
+
+
+@dataclass
+class RoomSessionMetrics:
+    connected_at: float = field(default_factory=time.monotonic)
+    viewer_count: int = 0
+    coins_seen: int = 0
+    target_level_seen: int = 0
+    vn_users_seen: int = 0
+    foreign_users_seen: int = 0
+    last_big_gift_ts: float = 0.0
+
+
 class TikTokLiveLevelCrawler:
     """Theo dõi 1 hoặc nhiều phòng live idol và lọc profile user theo khoảng cấp độ."""
 
@@ -133,8 +164,10 @@ class TikTokLiveLevelCrawler:
         self.storage = ProfileStorage(config.output_dir / config.db_name)
         self._saved_user_ids: set[str] = self.storage.get_all_user_ids()
         self._last_supporter_scores: dict[tuple[str, str], tuple[int, int]] = {}
-        self._seen_gift_order_ids: deque[str] = deque(maxlen=1000)
+        self._seen_gift_order_ids: deque[str] = deque(maxlen=15000)
         self._seen_gift_order_set: set[str] = set()
+        self._active_streaks: dict[tuple[str, str, int, int], PendingGiftStreak] = {}
+        self._room_metrics: dict[str, RoomSessionMetrics] = {}
         self._stop_event = asyncio.Event()
         self._clients: list[TikTokLiveClient] = []
         self._watcher_tasks: set[asyncio.Task] = set()
@@ -151,10 +184,13 @@ class TikTokLiveLevelCrawler:
         self._idol_offline_strikes: dict[str, int] = {}
         self._room_id_hints: dict[str, int] = {}
         self._connect_lock = asyncio.Lock()
-        self._enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue()
-        self._queued_verify_ids: set[str] = set()
-        self._gifter_enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue()
-        self._queued_gifter_enrich_ids: set[str] = set()
+        self._sign_lock = asyncio.Lock()
+        self._sign_pause_until: float = 0.0
+        self._enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue(maxsize=2500)
+        self._queued_verify_ids: OrderedDict[str, bool] = OrderedDict()
+        self._gifter_enrich_queue: asyncio.Queue[UserProfile] = asyncio.Queue(maxsize=2500)
+        self._queued_gifter_enrich_ids: OrderedDict[str, bool] = OrderedDict()
+        self._enrich_enabled = bool(config.enrich_profile or config.verified_public_only)
         self._dirty_for_export = False
         self._discovered_idols_path = config.output_dir / "discovered_idols.txt"
 
@@ -269,48 +305,69 @@ class TikTokLiveLevelCrawler:
                 )
 
     async def _handle_pk_battle(self, event: LinkMicBattleEvent, idol_username: str) -> None:
-        opponents = extract_pk_opponents(event, current_idol=idol_username)
+        opponents = extract_pk_opponents(
+            event,
+            current_idol=idol_username,
+            exclude_vietnamese=(self.config.region_mode != "all"),
+        )
         await self._register_discovered_opponents(opponents, idol_username=idol_username, label="PK")
 
     async def _handle_cohost_link(self, event: LinkEvent, idol_username: str) -> None:
-        opponents = extract_cohost_opponents(event, current_idol=idol_username)
+        opponents = extract_cohost_opponents(
+            event,
+            current_idol=idol_username,
+            exclude_vietnamese=(self.config.region_mode != "all"),
+            include_invites=False,
+        )
         await self._register_discovered_opponents(opponents, idol_username=idol_username, label="CO-HOST")
 
-    async def _handle_gift_event(self, event: GiftEvent, idol_username: str) -> None:
-        """Ghi nhận chính xác lượt đập quà (chống đếm trùng combo) + đẩy sự kiện realtime."""
-        profile = await self._handle_raw_user(event.user, idol_username, "gift")
-
-        # Bỏ qua các gói tin giữa chừng của 1 combo (chỉ chốt khi kết thúc streak hoặc quà đơn)
-        if getattr(event, "streaking", False):
+    def _queue_gifter_enrichment(self, profile: UserProfile) -> None:
+        if not self._enrich_enabled or not profile.username:
             return
-
-        # Chống ghi trùng gói tin WebSocket phát lại bằng order_id / log_id của TikTok
-        order_id = str(getattr(event, "order_id", "") or "").strip()
-        if order_id:
-            if order_id in self._seen_gift_order_set:
-                return
-            if len(self._seen_gift_order_ids) >= self._seen_gift_order_ids.maxlen:
-                oldest = self._seen_gift_order_ids.popleft()
-                self._seen_gift_order_set.discard(oldest)
-            self._seen_gift_order_ids.append(order_id)
-            self._seen_gift_order_set.add(order_id)
-
-        gift = getattr(event, "gift", None)
-        if gift is None or profile is None:
+        if " " in profile.username or profile.username.lower().startswith("enigma"):
             return
+        if profile.user_id in self._saved_user_ids or profile.user_id in self._queued_gifter_enrich_ids:
+            return
+        if self._gifter_enrich_queue.full():
+            return
+        self._queued_gifter_enrich_ids[profile.user_id] = True
+        if len(self._queued_gifter_enrich_ids) > 40000:
+            self._queued_gifter_enrich_ids.popitem(last=False)
+        try:
+            self._gifter_enrich_queue.put_nowait(profile)
+        except asyncio.QueueFull:
+            pass
 
-        repeat_count = max(
-            1,
-            int(getattr(event, "repeat_count", None) or getattr(event, "combo_count", None) or 1),
-        )
-        unit_coins = max(0, int(getattr(gift, "diamond_count", 0) or 0))
-        total_coins = repeat_count * unit_coins
-        gift_name = (getattr(gift, "name", None) or f"Gift#{getattr(gift, 'id', 0)}").strip()
-        gift_id = int(getattr(gift, "id", 0) or 0)
-        gift_icon_url = extract_gift_icon_url(gift)
+    def _mark_seen_dedupe_key(self, dedupe_key: str) -> bool:
+        """Trả về True nếu dedupe_key này ĐÃ xử lý rồi."""
+        if not dedupe_key:
+            return False
+        if dedupe_key in self._seen_gift_order_set:
+            return True
+        if len(self._seen_gift_order_ids) >= (self._seen_gift_order_ids.maxlen or 15000):
+            oldest = self._seen_gift_order_ids.popleft()
+            self._seen_gift_order_set.discard(oldest)
+        self._seen_gift_order_ids.append(dedupe_key)
+        self._seen_gift_order_set.add(dedupe_key)
+        return False
+
+    def _commit_gift_record(
+        self,
+        *,
+        profile: UserProfile,
+        idol_username: str,
+        gift_id: int,
+        gift_name: str,
+        gift_icon_url: str,
+        repeat_count: int,
+        unit_coins: int,
+        dedupe_key: str = "",
+    ) -> None:
+        if self._mark_seen_dedupe_key(dedupe_key):
+            return
+        total_coins = max(0, repeat_count * unit_coins)
         sent_at = utc_now_iso()
-
-        self.storage.record_gift(
+        inserted = self.storage.record_gift(
             user_id=profile.user_id,
             username=profile.username or profile.user_id,
             nickname=profile.nickname,
@@ -327,21 +384,24 @@ class TikTokLiveLevelCrawler:
             unit_coins=unit_coins,
             total_coins=total_coins,
             sent_at=sent_at,
+            dedupe_key=dedupe_key,
         )
+        if not inserted:
+            return
+
         self.stats.total_gift_drops += 1
         self.stats.total_gift_coins += total_coins
         idol_key = idol_username.lower()
-        self._idol_scores[idol_key] = self._idol_scores.get(idol_key, 0) + total_coins
+        if profile.nationality_status != "vietnamese" or self.config.region_mode == "all":
+            self._idol_scores[idol_key] = self._idol_scores.get(idol_key, 0) + total_coins
+        rm = self._room_metrics.get(idol_key)
+        if rm is not None:
+            rm.coins_seen += total_coins
+            if total_coins >= 200:
+                rm.last_big_gift_ts = time.monotonic()
 
-        # Tự động làm giàu profile (Bio, Contact, Công khai/Riêng tư, Follower) cho đại gia đập >= 100 xu
-        if (
-            total_coins >= 100
-            and profile.username
-            and profile.user_id not in self._saved_user_ids
-            and profile.user_id not in self._queued_gifter_enrich_ids
-        ):
-            self._queued_gifter_enrich_ids.add(profile.user_id)
-            self._gifter_enrich_queue.put_nowait(profile)
+        if total_coins >= 100:
+            self._queue_gifter_enrichment(profile)
 
         self._emit_event(
             "gift",
@@ -354,6 +414,7 @@ class TikTokLiveLevelCrawler:
                 "gifter_level": profile.gifter_level,
                 "nationality_status": profile.nationality_status,
                 "detected_country": profile.detected_country,
+                "gender": profile.gender,
                 "idol_username": idol_username,
                 "gift_id": gift_id,
                 "gift_name": gift_name,
@@ -362,6 +423,7 @@ class TikTokLiveLevelCrawler:
                 "unit_coins": unit_coins,
                 "total_coins": total_coins,
                 "est_usd": round(total_coins * 0.005, 3),
+                "whale_spend_usd": round(total_coins * 0.0106, 2),
                 "sent_at": sent_at,
             },
         )
@@ -374,6 +436,121 @@ class TikTokLiveLevelCrawler:
                 f"đập [bold]{repeat_count}x {gift_name}[/bold] = [bold green]{total_coins:,} xu[/bold green] "
                 f"vào @{idol_username}"
             )
+
+    def _flush_room_streaks(self, idol_key: str) -> None:
+        keys = [k for k in self._active_streaks if k[0] == idol_key]
+        for k in keys:
+            st = self._active_streaks.pop(k, None)
+            if st is not None:
+                self._commit_gift_record(
+                    profile=st.profile,
+                    idol_username=st.idol_username,
+                    gift_id=st.gift_id,
+                    gift_name=st.gift_name,
+                    gift_icon_url=st.gift_icon_url,
+                    repeat_count=st.max_repeat,
+                    unit_coins=st.unit_coins,
+                    dedupe_key=st.dedupe_key,
+                )
+
+    async def _streak_sweeper_worker(self) -> None:
+        """Tự động chốt các combo quà đã ngừng bấm > 8s (kể cả khi mất gói repeat_end=1)."""
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=3.0)
+                break
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                expired = [k for k, v in self._active_streaks.items() if now - v.last_ts >= 8.0]
+                for k in expired:
+                    st = self._active_streaks.pop(k, None)
+                    if st is not None:
+                        self._commit_gift_record(
+                            profile=st.profile,
+                            idol_username=st.idol_username,
+                            gift_id=st.gift_id,
+                            gift_name=st.gift_name,
+                            gift_icon_url=st.gift_icon_url,
+                            repeat_count=st.max_repeat,
+                            unit_coins=st.unit_coins,
+                            dedupe_key=st.dedupe_key,
+                        )
+
+    async def _handle_gift_event(self, event: GiftEvent, idol_username: str) -> None:
+        """Ghi nhận chính xác lượt đập quà (có bộ đệm giữ combo khi xoay phòng/rớt mạng) + đẩy sự kiện realtime."""
+        profile = await self._handle_raw_user(event.user, idol_username, "gift")
+        gift = getattr(event, "gift", None)
+        if gift is None or profile is None:
+            return
+
+        repeat_count = max(
+            1,
+            int(getattr(event, "repeat_count", None) or getattr(event, "combo_count", None) or 1),
+        )
+        unit_coins = max(0, int(getattr(gift, "diamond_count", 0) or 0))
+        gift_name = (getattr(gift, "name", None) or f"Gift#{getattr(gift, 'id', 0)}").strip()
+        gift_id = int(getattr(gift, "id", 0) or 0)
+        group_id = int(getattr(event, "group_id", 0) or 0)
+        gift_icon_url = extract_gift_icon_url(gift)
+
+        order_id = str(getattr(event, "order_id", "") or getattr(event, "log_id", "") or "").strip()
+        common = getattr(event, "common", None) or getattr(event, "base_message", None)
+        msg_id = str(getattr(common, "msg_id", "") or getattr(common, "message_id", "") or "").strip()
+        idol_key = idol_username.lower()
+        streak_key = (idol_key, profile.user_id, gift_id, group_id)
+
+        if group_id > 0:
+            dedupe_key = f"grp:{idol_key}:{profile.user_id}:{gift_id}:{group_id}"
+        elif order_id:
+            dedupe_key = f"ord:{order_id}"
+        elif msg_id:
+            dedupe_key = f"msg:{idol_key}:{msg_id}"
+        else:
+            dedupe_key = ""
+
+        if getattr(event, "streaking", False):
+            prev = self._active_streaks.get(streak_key)
+            if prev is not None and group_id == 0 and repeat_count < prev.max_repeat:
+                # Bắt đầu 1 combo mới trên group_id=0 -> chốt combo trước đó
+                self._active_streaks.pop(streak_key, None)
+                self._commit_gift_record(
+                    profile=prev.profile,
+                    idol_username=prev.idol_username,
+                    gift_id=prev.gift_id,
+                    gift_name=prev.gift_name,
+                    gift_icon_url=prev.gift_icon_url,
+                    repeat_count=prev.max_repeat,
+                    unit_coins=prev.unit_coins,
+                    dedupe_key=prev.dedupe_key,
+                )
+                prev = None
+
+            self._active_streaks[streak_key] = PendingGiftStreak(
+                profile=profile,
+                idol_username=idol_username,
+                gift_id=gift_id,
+                gift_name=gift_name,
+                gift_icon_url=gift_icon_url,
+                unit_coins=unit_coins,
+                max_repeat=max(repeat_count, prev.max_repeat if prev else 0),
+                dedupe_key=dedupe_key,
+                last_ts=time.monotonic(),
+            )
+            return
+
+        pending = self._active_streaks.pop(streak_key, None)
+        final_repeat = max(repeat_count, pending.max_repeat if pending else 0)
+        final_dedupe = dedupe_key or (pending.dedupe_key if pending else "")
+        self._commit_gift_record(
+            profile=profile,
+            idol_username=idol_username,
+            gift_id=gift_id,
+            gift_name=gift_name,
+            gift_icon_url=gift_icon_url,
+            repeat_count=final_repeat,
+            unit_coins=unit_coins,
+            dedupe_key=final_dedupe,
+        )
 
     async def _handle_raw_user(
         self,
@@ -394,9 +571,17 @@ class TikTokLiveLevelCrawler:
         if profile is None:
             return None
 
-        self.stats.seen_user_ids.add(profile.user_id)
-        if profile.gifter_level is not None:
+        if len(self.stats.seen_user_ids) < 100000:
+            self.stats.seen_user_ids.add(profile.user_id)
+        if profile.gifter_level is not None and len(self.stats.seen_with_level) < 100000:
             self.stats.seen_with_level.add(profile.user_id)
+
+        rm = self._room_metrics.get(idol_username.lower())
+        if rm is not None:
+            if profile.nationality_status == "vietnamese":
+                rm.vn_users_seen += 1
+            elif profile.nationality_status == "foreign_confirmed":
+                rm.foreign_users_seen += 1
 
         if self.config.debug_levels > 0 and self.stats.debug_printed < self.config.debug_levels:
             self.stats.debug_printed += 1
@@ -413,6 +598,8 @@ class TikTokLiveLevelCrawler:
             min_level=self.config.min_level,
             max_level=self.config.max_level,
         )
+        if is_level_match and rm is not None and profile.nationality_status != "vietnamese":
+            rm.target_level_seen += 1
         if not is_level_match and not self.config.save_all_levels:
             return profile
 
@@ -439,9 +626,20 @@ class TikTokLiveLevelCrawler:
 
         # Ở chế độ verified_public_only: kiểm tra xác minh secret=False trước rồi mới lưu & báo MATCH
         if self.config.verified_public_only and profile.privacy_status != "public_confirmed":
-            if profile.username and profile.user_id not in self._queued_verify_ids:
-                self._queued_verify_ids.add(profile.user_id)
-                await self._enrich_queue.put(profile)
+            if (
+                self._enrich_enabled
+                and profile.username
+                and " " not in profile.username
+                and profile.user_id not in self._queued_verify_ids
+                and not self._enrich_queue.full()
+            ):
+                self._queued_verify_ids[profile.user_id] = True
+                if len(self._queued_verify_ids) > 40000:
+                    self._queued_verify_ids.popitem(last=False)
+                try:
+                    self._enrich_queue.put_nowait(profile)
+                except asyncio.QueueFull:
+                    pass
             return profile
 
         is_new, merged = self.storage.upsert(profile)
@@ -494,10 +692,12 @@ class TikTokLiveLevelCrawler:
 
         @client.on(DisconnectEvent)
         async def on_disconnect(event: DisconnectEvent) -> None:
+            self._flush_room_streaks(idol_username.lower())
             self._log(f"[yellow][NGẮT KẾT NỐI][/yellow] Phòng live @{idol_username} đã ngắt kết nối.")
 
         @client.on(LiveEndEvent)
         async def on_live_end(event: LiveEndEvent) -> None:
+            self._flush_room_streaks(idol_username.lower())
             self._log(f"[yellow][KẾT THÚC LIVE][/yellow] Idol @{idol_username} đã tắt livestream.")
 
         @client.on(JoinEvent)
@@ -532,7 +732,13 @@ class TikTokLiveLevelCrawler:
 
         @client.on(RoomUserSeqEvent)
         async def on_room_ranks(event: RoomUserSeqEvent) -> None:
-            for idx, contributor in enumerate(getattr(event, "ranks", None) or [], start=1):
+            rm = self._room_metrics.get(idol_username.lower())
+            total_viewers = int(getattr(event, "total", 0) or 0)
+            if rm is not None and total_viewers > 0:
+                rm.viewer_count = total_viewers
+
+            contributors = list(getattr(event, "ranks", None) or []) + list(getattr(event, "seats", None) or [])
+            for idx, contributor in enumerate(contributors, start=1):
                 user = getattr(contributor, "user", None)
                 if user is None:
                     continue
@@ -558,6 +764,83 @@ class TikTokLiveLevelCrawler:
                             room_score=score,
                             updated_at=utc_now_iso(),
                         )
+                        # Quét Bio/Quốc tịch ngay cho Đại Gia có sẵn trên BXH trước khi tool vào!
+                        if score >= 100:
+                            self._queue_gifter_enrichment(prof)
+
+        @client.on(EnvelopeEvent)
+        async def on_envelope(event: EnvelopeEvent) -> None:
+            info = getattr(event, "envelope_info", None)
+            if info is None:
+                return
+            uid = str(getattr(info, "send_user_id", "") or "").strip()
+            uname = str(getattr(info, "send_user_name", "") or "").strip()
+            coins = int(getattr(info, "diamond_count", 0) or 0)
+            env_id = str(getattr(info, "envelope_id", "") or "").strip()
+            env_idc = str(getattr(info, "envelope_idc", "") or "").strip().lower()
+            if not uid or coins <= 0:
+                return
+            idc_country = "US" if "useast" in env_idc else ("EU" if ("eu" in env_idc or "no1a" in env_idc) else "")
+            assess = classify_user_nationality(username=uname, nickname=uname, account_region=idc_country if len(idc_country) == 2 else "")
+            prof = UserProfile(
+                user_id=uid,
+                username=uname if " " not in uname else uid,
+                nickname=uname,
+                nationality_status=assess.status,
+                nationality_reason=f"envelope_idc:{env_idc}" if idc_country else assess.reason,
+                detected_country=assess.detected_country or idc_country,
+                idol_username=idol_username,
+                event_type="envelope",
+            )
+            self._commit_gift_record(
+                profile=prof,
+                idol_username=idol_username,
+                gift_id=999999,
+                gift_name="Treasure Box",
+                gift_icon_url="",
+                repeat_count=1,
+                unit_coins=coins,
+                dedupe_key=f"env:{env_id}" if env_id else "",
+            )
+
+        @client.on(LinkMicArmiesEvent)
+        async def on_pk_armies(event: LinkMicArmiesEvent) -> None:
+            armies_map = getattr(event, "armies", None)
+            if not isinstance(armies_map, dict):
+                return
+            for army_group in armies_map.values():
+                for idx, u_army in enumerate(getattr(army_group, "user_armies", None) or [], start=1):
+                    score = int(getattr(u_army, "diamond_score", 0) or 0)
+                    uid = str(getattr(u_army, "user_id_str", "") or getattr(u_army, "user_id", "") or "").strip()
+                    nick = str(getattr(u_army, "nickname", "") or "").strip()
+                    if score < 100 or not uid or getattr(u_army, "is_enigma", False):
+                        continue
+                    cache_key = (idol_username.lower(), uid)
+                    prev = self._last_supporter_scores.get(cache_key)
+                    if prev and prev[1] >= score:
+                        continue
+                    self._last_supporter_scores[cache_key] = (idx, score)
+                    assess = classify_user_nationality(nickname=nick)
+                    self.storage.upsert_room_supporter(
+                        idol_username=idol_username,
+                        user_id=uid,
+                        username=uid,
+                        nickname=nick,
+                        profile_url="",
+                        avatar_url="",
+                        gifter_level=None,
+                        nationality_status=assess.status,
+                        detected_country=assess.detected_country,
+                        rank_pos=idx,
+                        room_score=score,
+                        updated_at=utc_now_iso(),
+                    )
+
+        @client.on(BarrageEvent)
+        async def on_barrage(event: BarrageEvent) -> None:
+            user = getattr(event, "user", None)
+            if user is not None:
+                await self._handle_raw_user(user, idol_username, "vip_barrage")
 
         @client.on(LinkMicBattleEvent)
         async def on_pk_battle(event: LinkMicBattleEvent) -> None:
@@ -609,6 +892,19 @@ class TikTokLiveLevelCrawler:
             live_room = data.get("liveRoom") or {}
             user = data.get("user") or {}
             if live_room.get("status") == 2 and user.get("roomId"):
+                if self.config.region_mode != "all":
+                    room_assess = classify_user_nationality(
+                        username=idol_username,
+                        nickname=str(user.get("nickname") or ""),
+                        bio=f"{user.get('signature') or ''} {live_room.get('title') or ''}",
+                        account_region=str(user.get("region") or ""),
+                    )
+                    if room_assess.is_vietnamese:
+                        self._log(
+                            f"[dim][LỌC PHÒNG VN][/dim] Bỏ qua phòng @{idol_username} vì phát hiện Idol Việt Nam ({room_assess.reason})."
+                        )
+                        self._idol_cooldown_until[idol_username.lower()] = time.monotonic() + 6 * 3600
+                        return None
                 return int(user["roomId"])
             return None
         except Exception:
@@ -636,21 +932,32 @@ class TikTokLiveLevelCrawler:
                     continue
 
                 now = time.monotonic()
-                picked: Optional[str] = None
-                checked = 0
-                pool_len = len(self._idol_pool)
-                while checked < pool_len and self._idol_pool:
+                ready_candidates: list[str] = []
+                deferred: list[str] = []
+                while self._idol_pool:
                     candidate = self._idol_pool.popleft()
-                    checked += 1
                     key = candidate.lower()
                     if key in self._active_idols:
                         continue
                     cd_until = self._idol_cooldown_until.get(key, 0.0)
                     if now < cd_until:
-                        self._idol_pool.append(candidate)
-                        continue
-                    picked = candidate
-                    break
+                        deferred.append(candidate)
+                    else:
+                        ready_candidates.append(candidate)
+
+                if ready_candidates:
+                    # Ưu tiên phòng có lịch sử nhiều xu ngoại nhất (cộng điểm khám phá nhẹ cho phòng mới chưa test)
+                    ready_candidates.sort(
+                        key=lambda u: self._idol_scores.get(u.lower(), 250),
+                        reverse=True,
+                    )
+                    picked = ready_candidates[0]
+                    for rest in ready_candidates[1:]:
+                        self._idol_pool.append(rest)
+                else:
+                    picked = None
+                for d in deferred:
+                    self._idol_pool.append(d)
 
                 if picked is None:
                     # Toàn bộ idol trong bể đang cooldown chờ quay lại -> nghỉ 15s
@@ -687,31 +994,84 @@ class TikTokLiveLevelCrawler:
                 self._log(f"[yellow][XOAY VÒNG][/yellow] Lỗi tạm thời: {type(exc).__name__}: {exc}")
                 await asyncio.sleep(3.0)
 
+    async def _adaptive_room_lease(self, idol_username: str) -> str:
+        """
+        Giám sát thông minh phòng đang nghe:
+          - Tự thoát sớm sau 90s nếu phòng toàn người Việt (>=70% VN) ở chế độ lọc ngoại.
+          - Tự thoát sớm sau 4 phút nếu phòng vắng & 0 xu & 0 user mục tiêu.
+          - Tự gia hạn +15 phút (tối đa 90 phút) nếu phòng đang nổ quà lớn!
+        """
+        idol_key = idol_username.lower()
+        base_limit = max(60.0, float(self.config.room_max_minutes * 60))
+        hard_cap = max(base_limit, 90.0 * 60.0)
+        lease_limit = base_limit
+
+        while not self._stop_event.is_set():
+            await asyncio.sleep(15.0)
+            rm = self._room_metrics.get(idol_key)
+            if rm is None:
+                break
+            now = time.monotonic()
+            elapsed = now - rm.connected_at
+
+            if self.config.region_mode != "all" and elapsed >= 90.0 and rm.coins_seen < 500:
+                total_classified = rm.vn_users_seen + rm.foreign_users_seen
+                if rm.vn_users_seen >= 6 and total_classified > 0 and (rm.vn_users_seen / total_classified) >= 0.70:
+                    self._idol_cooldown_until[idol_key] = now + 6 * 3600
+                    return f"phát hiện phòng đa số user Việt ({rm.vn_users_seen}/{total_classified}) → nhường slot sớm"
+
+            if elapsed >= 240.0 and rm.coins_seen == 0 and rm.target_level_seen == 0 and 0 < rm.viewer_count < 15:
+                self._idol_cooldown_until[idol_key] = now + 1500
+                return f"phòng vắng ({rm.viewer_count} xem, 0 xu sau 4 phút) → đổi phòng giàu hơn"
+
+            if elapsed >= lease_limit:
+                recently_hot = (rm.last_big_gift_ts > 0 and (now - rm.last_big_gift_ts) < 180.0) or rm.coins_seen >= 1500
+                if recently_hot and lease_limit < hard_cap:
+                    lease_limit = min(hard_cap, lease_limit + 15.0 * 60.0)
+                    self._log(
+                        f"[bold green][🔥 GIA HẠN PHÒNG HOT][/bold green] @{idol_username} đang nổ {rm.coins_seen:,} xu "
+                        f"→ giữ phòng thêm 15 phút để bắt trọn đại gia!"
+                    )
+                    continue
+                return f"đã nghe đủ {int(elapsed // 60)} phút → xoay sang idol tiếp theo"
+        return "dừng phiên"
+
     async def _watch_idol(self, idol_username: str, initial_room_id: Optional[int] = None) -> None:
         idol_key = idol_username.lower()
         self._active_idols.add(idol_key)
+        self._room_metrics[idol_key] = RoomSessionMetrics()
         pending_room_id = initial_room_id
         try:
             while not self._stop_event.is_set():
                 client = self._build_client(idol_username)
                 self._clients.append(client)
                 try:
+                    had_verified_room = pending_room_id is not None
                     resolved_room_id = pending_room_id or await self._resolve_room_id_safely(
                         client, idol_username
                     )
                     pending_room_id = None
-                    task = await client.start(
-                        room_id=resolved_room_id,
-                        fetch_room_info=False,
-                        fetch_gift_info=False,
-                    )
+
+                    # Cổng điều phối ký WebSocket toàn cục (tránh dồn dập khi EulerStream báo 429)
+                    async with self._sign_lock:
+                        wait_pause = self._sign_pause_until - time.monotonic()
+                        if wait_pause > 0:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=wait_pause)
+                        if self._stop_event.is_set():
+                            return
+                        task = await client.start(
+                            room_id=resolved_room_id,
+                            fetch_room_info=False,
+                            fetch_gift_info=False,
+                            fetch_live_check=not had_verified_room,
+                        )
+                        await asyncio.sleep(0.6)
+
                     stop_waiter = asyncio.create_task(self._stop_event.wait())
-                    wait_tasks = {task, stop_waiter}
+                    wait_tasks: set[asyncio.Task] = {task, stop_waiter}
                     rotate_timer: Optional[asyncio.Task] = None
                     if self.config.continuous_rotate and self.config.room_max_minutes > 0:
-                        rotate_timer = asyncio.create_task(
-                            asyncio.sleep(self.config.room_max_minutes * 60)
-                        )
+                        rotate_timer = asyncio.create_task(self._adaptive_room_lease(idol_username))
                         wait_tasks.add(rotate_timer)
 
                     done, pending = await asyncio.wait(
@@ -724,10 +1084,8 @@ class TikTokLiveLevelCrawler:
                         await self._safe_disconnect(client)
                         return
                     if rotate_timer is not None and rotate_timer in done:
-                        self._log(
-                            f"[cyan][XOAY PHÒNG][/cyan] @{idol_username} đã nghe đủ {self.config.room_max_minutes} phút "
-                            f"→ nhường slot nhảy sang idol tiếp theo!"
-                        )
+                        reason = rotate_timer.result() if not rotate_timer.cancelled() else "xoay phòng"
+                        self._log(f"[cyan][XOAY PHÒNG][/cyan] @{idol_username}: {reason}!")
                         await self._safe_disconnect(client)
                         return
                     if task in done and not task.cancelled():
@@ -777,9 +1135,10 @@ class TikTokLiveLevelCrawler:
                     else:
                         wait_sec = max(suggested, 65)
                         limit_kind = "PHÚT"
+                    self._sign_pause_until = max(self._sign_pause_until, time.monotonic() + wait_sec)
                     self._log(
                         f"[yellow][GIỚI HẠN EULERSTREAM ({limit_kind})][/yellow] @{idol_username} → "
-                        f"tự chờ {wait_sec}s rồi thử lại [dim](đăng ký key miễn phí tại eulerstream.com/pricing dán vào ô EulerStream Key trên web)[/dim]"
+                        f"tạm dừng ký mới toàn cục {wait_sec}s rồi tự chạy tiếp [dim](đăng ký key miễn phí tại eulerstream.com/pricing dán vào ô EulerStream Key trên web)[/dim]"
                     )
                     try:
                         await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
@@ -813,13 +1172,19 @@ class TikTokLiveLevelCrawler:
                 except asyncio.TimeoutError:
                     continue
         finally:
+            self._flush_room_streaks(idol_key)
+            self._room_metrics.pop(idol_key, None)
+            stale_sup_keys = [k for k in self._last_supporter_scores if k[0] == idol_key]
+            for sk in stale_sup_keys:
+                self._last_supporter_scores.pop(sk, None)
             self._active_idols.discard(idol_key)
             # Khi rời phòng ở chế độ xoay vòng 24/7: đưa lại vào cuối bể sau cooldown để lát sau quay lại kiểm tra
             if self.config.continuous_rotate and not self._stop_event.is_set():
-                # Phòng từng nổ nhiều xu (>= 1000 điểm) được ưu tiên quay lại sớm hơn (5 phút)
-                idol_score = self._idol_scores.get(idol_key, 0)
-                cd_sec = 300 if idol_score >= 1000 else max(120, self.config.idol_cooldown_minutes * 60)
-                self._idol_cooldown_until[idol_key] = time.monotonic() + cd_sec
+                existing_cd = self._idol_cooldown_until.get(idol_key, 0.0)
+                if existing_cd <= time.monotonic():
+                    idol_score = self._idol_scores.get(idol_key, 0)
+                    cd_sec = 300 if idol_score >= 1000 else max(120, self.config.idol_cooldown_minutes * 60)
+                    self._idol_cooldown_until[idol_key] = time.monotonic() + cd_sec
                 self._idol_pool.append(idol_username)
 
     async def _safe_disconnect(self, client: TikTokLiveClient) -> None:
@@ -944,8 +1309,25 @@ class TikTokLiveLevelCrawler:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 if self._dirty_for_export:
-                    self._export_snapshot()
                     self._dirty_for_export = False
+                    await asyncio.to_thread(self._export_snapshot_threadsafe)
+
+    def _export_snapshot_threadsafe(self) -> dict[str, Path]:
+        min_lv = None if self.config.save_all_levels else self.config.min_level
+        max_lv = None if self.config.save_all_levels else self.config.max_level
+        st = ProfileStorage(self.config.output_dir / self.config.db_name)
+        try:
+            return st.export_all(
+                output_dir=self.config.output_dir,
+                prefix=self.config.export_prefix,
+                min_level=min_lv,
+                max_level=max_lv,
+                region_mode=self.config.region_mode,
+                public_only=self.config.public_only,
+                verified_public_only=self.config.verified_public_only,
+            )
+        finally:
+            st.close()
 
     def _export_snapshot(self) -> dict[str, Path]:
         min_lv = None if self.config.save_all_levels else self.config.min_level
@@ -983,12 +1365,16 @@ class TikTokLiveLevelCrawler:
         if self.config.continuous_rotate:
             bg_tasks: list[asyncio.Task] = [
                 asyncio.create_task(self._periodic_exporter()),
+                asyncio.create_task(self._streak_sweeper_worker()),
                 asyncio.create_task(self._pool_manager_worker()),
             ]
         else:
             for idol in self.config.idols:
                 self._spawn_idol_watcher(idol)
-            bg_tasks = [asyncio.create_task(self._periodic_exporter())]
+            bg_tasks = [
+                asyncio.create_task(self._periodic_exporter()),
+                asyncio.create_task(self._streak_sweeper_worker()),
+            ]
 
         if self.config.enrich_profile or self.config.verified_public_only:
             bg_tasks.append(asyncio.create_task(self._enrich_worker()))

@@ -530,6 +530,7 @@ def _open_storage() -> ProfileStorage:
     if key not in _refreshed_db_paths:
         st.refresh_bio_contacts()
         st.sync_user_gift_totals()
+        st.reassess_all_records()
         _refreshed_db_paths.add(key)
     return st
 
@@ -820,7 +821,7 @@ async def stream_events(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/state")
-async def get_state(request: Request) -> dict:
+async def get_state(request: Request, include_logs: bool = Query(default=True)) -> dict:
     today_prefix = datetime.now().strftime("%Y-%m-%d")
     st = _open_storage()
     try:
@@ -877,7 +878,7 @@ async def get_state(request: Request) -> dict:
         "active_idols": manager.crawler.active_idols if manager.crawler and manager.is_running else [],
         "pool_size": manager.crawler.pool_size if manager.crawler and manager.is_running else 0,
         "stats": live_stats,
-        "logs": list(manager.logs),
+        "logs": list(manager.logs) if include_logs else [],
         "idols_text": _read_idols_file_text(),
         "has_sign_key": bool(os.getenv("SIGN_API_KEY", "").strip()),
         "db_file": str(manager.get_db_path().name),
@@ -952,7 +953,11 @@ def _query_filtered_users(
     min_level: Optional[int] = None,
     max_level: Optional[int] = None,
     country: str = "",
+    gender: str = "all",
+    min_coins: int = 0,
     sort_by: str = "newest",
+    limit: Optional[int] = None,
+    offset: int = 0,
 ) -> list[dict]:
     contacted_bool: Optional[bool] = None
     if contacted == "yes":
@@ -973,11 +978,16 @@ def _query_filtered_users(
             date_from=date_from or None,
             date_to=date_to or None,
             search=search or None,
+            country=country or None,
+            gender=gender or None,
+            min_coins=min_coins,
             sort_by=sort_by,
+            limit=limit,
+            offset=offset,
         )
     finally:
         st.close()
-    return _filter_by_country(rows, country)
+    return rows
 
 
 @app.get("/api/countries")
@@ -1010,7 +1020,11 @@ async def list_users(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
+    min_coins: int = Query(default=0),
     sort_by: str = Query(default="newest"),
+    limit: int = Query(default=200),
+    offset: int = Query(default=0),
 ) -> dict:
     rows = _query_filtered_users(
         search=search,
@@ -1023,7 +1037,11 @@ async def list_users(
         min_level=min_level,
         max_level=max_level,
         country=country,
+        gender=gender,
+        min_coins=min_coins,
         sort_by=sort_by,
+        limit=limit if limit > 0 else None,
+        offset=offset,
     )
     return {"total": len(rows), "users": rows}
 
@@ -1123,6 +1141,8 @@ async def delete_user(user_id: str) -> dict:
         st.delete_user(user_id)
     finally:
         st.close()
+    if manager.crawler:
+        manager.crawler._saved_user_ids.discard(user_id)
     return {"ok": True}
 
 
@@ -1138,11 +1158,14 @@ async def get_top_gifters(
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
+    only_uncontacted: bool = Query(default=False),
+    min_idols: int = Query(default=0),
 ) -> dict:
     st = _open_storage()
     try:
         rows = st.fetch_top_gifters(
-            limit=max(limit, 300) if country else limit,
+            limit=limit,
             idol_username=idol or None,
             min_coins=min_coins,
             region_mode=region_mode,
@@ -1151,10 +1174,13 @@ async def get_top_gifters(
             period=period,
             date_from=date_from or None,
             date_to=date_to or None,
+            country=country or None,
+            gender=gender or None,
+            only_uncontacted=only_uncontacted,
+            min_idols=min_idols,
         )
     finally:
         st.close()
-    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "gifters": rows}
 
 
@@ -1170,11 +1196,12 @@ async def get_recent_gifts(
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
 ) -> dict:
     st = _open_storage()
     try:
         rows = st.fetch_recent_gifts(
-            limit=max(limit, 300) if country else limit,
+            limit=limit,
             idol_username=idol or None,
             min_coins=min_coins,
             region_mode=region_mode,
@@ -1183,10 +1210,11 @@ async def get_recent_gifts(
             period=period,
             date_from=date_from or None,
             date_to=date_to or None,
+            country=country or None,
+            gender=gender or None,
         )
     finally:
         st.close()
-    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "gifts": rows}
 
 
@@ -1280,6 +1308,297 @@ async def export_recent_gifts_csv(
     )
 
 
+class WhaleInsightSaveRequest(BaseModel):
+    persona_tag: str = ""
+    vibe_summary: str = ""
+    best_approach: str = ""
+    recommended_pronoun: str = "auto"
+    recommended_tone: str = "warm"
+    golden_timing: str = ""
+    opening_hook: str = ""
+    opening_hook_vi: str = ""
+    reply_lang: str = "en"
+    provider: str = "chattrans-ai"
+
+
+_COUNTRY_HOOK_TEMPLATES: dict[str, tuple[str, str, str]] = {
+    "TH": (
+        "th",
+        "สวัสดีค่ะ {name} ✨ เห็นเอเนอร์จี้ดีๆ ในไลฟ์ @{idol} แล้วประทับใจมากเลย ยินดีที่ได้รู้จักนะคะ 😊",
+        "Chào {name} ✨ Thấy năng lượng tuyệt vời của bạn trong live @{idol} ấn tượng quá, rất vui được làm quen nha 😊",
+    ),
+    "ID": (
+        "id",
+        "Halo {name}! ✨ Seru banget lihat energi positif kamu di live @{idol} tadi, salam kenal ya 😊",
+        "Chào {name}! ✨ Vui ghê khi thấy năng lượng tích cực của bạn bên live @{idol}, rất vui được làm quen nha 😊",
+    ),
+    "KR": (
+        "ko",
+        "안녕하세요 {name}님 ✨ @{idol} 라이브에서 좋은 에너지 남겨주셔서 인상 깊었어요! 반가워요 😊",
+        "Chào {name} ✨ Ấn tượng với năng lượng tích cực bạn mang đến live @{idol} lắm! Rất vui được làm quen 😊",
+    ),
+    "JP": (
+        "ja",
+        "こんにちは {name}さん ✨ @{idol} の配信での素敵な応援エネルギーが印象的でした！よろしくお願いします 😊",
+        "Chào {name} ✨ Năng lượng ủng hộ tuyệt vời của bạn trong live @{idol} ấn tượng lắm! Rất vui được kết nối 😊",
+    ),
+    "CN": (
+        "zh-CN",
+        "你好 {name} ✨ 刚刚在 @{idol} 直播间看到你的超棒氛围感，很高兴认识你呀 😊",
+        "Chào {name} ✨ Vừa thấy không khí tuyệt vời bạn mang tới phòng live @{idol}, rất vui được làm quen nha 😊",
+    ),
+    "TW": (
+        "zh-CN",
+        "嗨 {name} ✨ 在 @{idol} 直播間看到你帶來的超棒氣氛，很開心認識你喔 😊",
+        "Chào {name} ✨ Thấy không khí tuyệt vời bạn mang tới phòng live @{idol}, rất vui được làm quen nha 😊",
+    ),
+    "ES/LATAM": (
+        "es",
+        "¡Hola {name}! ✨ Qué buena vibra trajiste al live de @{idol}, un gusto saludarte 😊",
+        "Chào {name}! ✨ Năng lượng bạn mang vào live @{idol} đỉnh quá, rất vui được chào làm quen 😊",
+    ),
+    "BR": (
+        "pt",
+        "Oi {name}! ✨ Que energia incrível você trouxe na live de @{idol}, prazer em te conhecer 😊",
+        "Chào {name}! ✨ Năng lượng bạn mang vào live @{idol} tuyệt quá, rất vui được làm quen 😊",
+    ),
+    "ME/AR": (
+        "ar",
+        "أهلاً {name} ✨ حضورك وطاقتك الجميلة في بث @{idol} كانت مميزة جداً، تشرفنا بمعرفتك 😊",
+        "Chào {name} ✨ Sự hiện diện và năng lượng tuyệt vời của bạn ở live @{idol} rất ấn tượng, hân hạnh làm quen 😊",
+    ),
+    "RU/UA": (
+        "ru",
+        "Привет, {name}! ✨ Очень крутая атмосфера от тебя на стриме @{idol}, приятно познакомиться 😊",
+        "Chào {name}! ✨ Không khí bạn mang tới live @{idol} tuyệt lắm, rất vui được làm quen 😊",
+    ),
+}
+
+
+def _resolve_country_hook_lang(cc: str) -> tuple[str, str, str]:
+    up = (cc or "").strip().upper()
+    if up in _COUNTRY_HOOK_TEMPLATES:
+        return _COUNTRY_HOOK_TEMPLATES[up]
+    if up in {"ES", "MX", "CO", "AR", "CL", "PE"}:
+        return _COUNTRY_HOOK_TEMPLATES["ES/LATAM"]
+    if up in {"BR/PT", "PT"}:
+        return _COUNTRY_HOOK_TEMPLATES["BR"]
+    if up in {"SA", "AE", "QA", "KW", "EG"}:
+        return _COUNTRY_HOOK_TEMPLATES["ME/AR"]
+    if up in {"CN/TW", "HK"}:
+        return _COUNTRY_HOOK_TEMPLATES["TW"]
+    if up in {"RU", "UA", "KZ"}:
+        return _COUNTRY_HOOK_TEMPLATES["RU/UA"]
+    return (
+        "en",
+        "Hey {name}! ✨ Loved the awesome energy you brought to @{idol}'s LIVE — great vibes! Nice to meet you 😊",
+        "Chào {name}! ✨ Thích năng lượng tuyệt vời bạn mang tới buổi LIVE của @{idol} ghê — rất vui được làm quen nha 😊",
+    )
+
+
+def _build_behavioral_whale_insight(detail: dict) -> dict:
+    total_coins = int(detail.get("total_coins") or 0)
+    total_drops = max(1, int(detail.get("total_drops") or 1))
+    total_gifts = max(1, int(detail.get("total_gifts") or 1))
+    avg_drop = total_coins / total_drops
+    combo_ratio = total_gifts / total_drops
+    lv = int(detail.get("gifter_level") or 0)
+    by_idol = detail.get("by_idol") or []
+    by_gift = detail.get("by_gift") or []
+    peak_hours = detail.get("peak_hours") or []
+    active_days = int(detail.get("active_days") or 1)
+    followers = detail.get("follower_count")
+    gender = (detail.get("gender") or "unknown").lower()
+    cc = (detail.get("detected_country") or "").strip().upper()
+    bio = (detail.get("bio") or "").strip()
+    contact_in_bio = (detail.get("contact_in_bio") or "").strip()
+
+    # 1. Archetype tag
+    if total_coins >= 20000 or lv >= 38 or avg_drop >= 1500:
+        tier_tag = "🐋 Siêu Cá Voi VIP"
+    elif total_coins >= 3500 or lv >= 28 or avg_drop >= 400:
+        tier_tag = "🦈 Cá Mập Chịu Chi"
+    else:
+        tier_tag = "💎 Supporter Tiềm Năng"
+
+    if avg_drop >= 500:
+        style_tag = "Đập Quà Lớn Dứt Khoát"
+    elif combo_ratio >= 8:
+        style_tag = "Spam Combo Nhiệt Huyết"
+    elif len(by_idol) >= 3:
+        style_tag = "Dạo Nhiều Phòng Nhảy"
+    else:
+        style_tag = "Trung Thành Đúng Gu"
+
+    first_hh = -1
+    if peak_hours:
+        m_hh = re.match(r"^(\d{1,2})h", str(peak_hours[0]))
+        if m_hh:
+            first_hh = int(m_hh.group(1))
+    time_tag = ""
+    if 0 <= first_hh <= 4 or first_hh >= 22:
+        time_tag = " · Cú Đêm"
+    elif 5 <= first_hh <= 11:
+        time_tag = " · Khung Sáng"
+    persona_tag = f"{tier_tag} · {style_tag}{time_tag}"
+
+    # 2. Vibe summary
+    top_idols = [f"@{x['idol_username']}" for x in by_idol[:3] if x.get("idol_username")]
+    top_gifts = [f"{g['gift_name']} (×{g['total_qty']})" for g in by_gift[:2] if g.get("gift_name")]
+    idol_phrase = (
+        f"hay ghé {len(by_idol)} phòng (nổi bật: {', '.join(top_idols)})"
+        if top_idols
+        else "đang theo dõi các phòng LIVE quốc tế"
+    )
+    gift_phrase = f", chuộng tặng {', '.join(top_gifts)}" if top_gifts else ""
+    lowkey_phrase = ""
+    if followers is not None and followers < 1500:
+        lowkey_phrase = " Tài khoản kín tiếng (follower thấp, không phải idol) nên tỷ lệ đọc và rep tin nhắn làm quen rất cao."
+    elif followers is not None and followers >= 10000:
+        lowkey_phrase = " Tài khoản có lượng theo dõi lớn, thích giao lưu ngang tầm và ấn tượng với lời chào tinh tế."
+    if bio:
+        lowkey_phrase += f' Bio thể hiện cá tính: "{bio[:90]}".'
+    vibe_summary = (
+        f"Khách {cc or 'quốc tế'} (Lv.{lv or '?'}) {idol_phrase}{gift_phrase}, "
+        f"trung bình ~{int(round(avg_drop)):,} xu/lượt thả.{lowkey_phrase}"
+    ).strip()
+
+    # 3. Best approach & pronoun
+    if gender == "male":
+        rec_pronoun = "em-anh"
+        rec_tone = "warm"
+        pronoun_label = "Em – Anh (ngọt ngào, tôn trọng)"
+    elif gender == "female":
+        rec_pronoun = "minh-ban"
+        rec_tone = "friendly"
+        pronoun_label = "Mình – Bạn / Em – Chị (thân thiện, gần gũi)"
+    else:
+        rec_pronoun = "minh-ban"
+        rec_tone = "warm"
+        pronoun_label = "Mình – Bạn hoặc Em – Anh (ấm áp, tự nhiên)"
+
+    contact_tip = f" Có sẵn liên hệ ngoài ({contact_in_bio}) nếu DM TikTok bị lọc." if contact_in_bio else ""
+    best_approach = (
+        f"Xưng hô gợi ý: {pronoun_label}. Tuyệt đối không nhắc số xu hay xin quà ngay câu đầu; "
+        f"hãy khen năng lượng tích cực họ mang vào phòng {top_idols[0] if top_idols else 'LIVE'} và hỏi một câu ngắn dễ trả lời.{contact_tip}"
+    )
+
+    # 4. Golden timing
+    if peak_hours:
+        top_hrs = ", ".join(str(x).split(" ")[0] for x in peak_hours[:3])
+        golden_timing = f"Khung giờ hay online nhất: {top_hrs} (đã hoạt động {active_days} ngày)"
+    else:
+        golden_timing = f"Nhắn ngay sau khi khách vừa thả quà trên LIVE (đã hoạt động {active_days} ngày)"
+
+    # 5. Native opening hook
+    reply_lang, tpl_native, tpl_vi = _resolve_country_hook_lang(cc)
+    raw_nick = (detail.get("nickname") or "").strip()
+    clean_name = raw_nick if (1 < len(raw_nick) <= 18 and not raw_nick.startswith("user")) else f"@{detail.get('username') or 'friend'}"
+    first_idol = by_idol[0]["idol_username"] if by_idol and by_idol[0].get("idol_username") else "LIVE"
+    opening_hook = tpl_native.format(name=clean_name, idol=first_idol)
+    opening_hook_vi = tpl_vi.format(name=clean_name, idol=first_idol)
+
+    return {
+        "persona_tag": persona_tag,
+        "vibe_summary": vibe_summary,
+        "best_approach": best_approach,
+        "recommended_pronoun": rec_pronoun,
+        "recommended_tone": rec_tone,
+        "golden_timing": golden_timing,
+        "opening_hook": opening_hook,
+        "opening_hook_vi": opening_hook_vi,
+        "reply_lang": reply_lang,
+        "provider": "smart-behavioral-v1",
+        "updated_at": utc_now_iso(),
+    }
+
+
+async def _try_llm_whale_insight(detail: dict) -> Optional[dict]:
+    xkiro_key = os.getenv("XKIRO_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not xkiro_key and not gemini_key:
+        return None
+
+    top_idols = ", ".join(
+        f"@{x['idol_username']} ({x['total_coins']} coins, {x['drops']} drops)"
+        for x in (detail.get("by_idol") or [])[:5]
+    )
+    top_gifts = ", ".join(
+        f"{g['gift_name']} x{g['total_qty']} ({g['total_coins']} coins)"
+        for g in (detail.get("by_gift") or [])[:5]
+    )
+    peak_hours = ", ".join(detail.get("peak_hours") or [])
+    cc = (detail.get("detected_country") or "").strip()
+    reply_lang, _, _ = _resolve_country_hook_lang(cc)
+
+    prompt = (
+        "Bạn là chuyên gia phân tích tâm lý Đại Gia (Whale Profiler) trên TikTok LIVE.\n"
+        f"- Username: @{detail.get('username')}\n"
+        f"- Nickname: {detail.get('nickname')}\n"
+        f"- Quốc gia: {cc or 'Quốc tế'} | Giới tính: {detail.get('gender') or 'unknown'}\n"
+        f"- Gifter Level: Lv.{detail.get('gifter_level') or '?'} | Followers: {detail.get('follower_count')}\n"
+        f"- Tổng xu ghi nhận: {detail.get('total_coins')} xu ({detail.get('total_drops')} lượt, {detail.get('active_days')} ngày)\n"
+        f"- Phòng Idol ủng hộ: {top_idols or 'N/A'}\n"
+        f"- Quà hay tặng: {top_gifts or 'N/A'}\n"
+        f"- Giờ hay online: {peak_hours or 'N/A'}\n"
+        f"- Bio: {detail.get('bio') or '(trống)'} | Liên hệ bio: {detail.get('contact_in_bio') or '(không)'}\n\n"
+        "Trả về ĐÚNG JSON hợp lệ (không markdown) theo cấu trúc:\n"
+        "{\n"
+        '  "persona_tag": "Nhãn 1 dòng có emoji mô tả đúng gu & kiểu chơi (tiếng Việt, <= 45 ký tự)",\n'
+        '  "vibe_summary": "2 câu tiếng Việt phân tích gu phòng live, thói quen thả quà, độ kín tiếng & tính cách",\n'
+        '  "best_approach": "1-2 câu tiếng Việt chỉ rõ cách bắt chuyện, xưng hô, điều nên khen & điều tránh nói",\n'
+        '  "recommended_pronoun": "em-anh | em-chi | minh-ban | anh-em",\n'
+        '  "recommended_tone": "warm | friendly | professional | casual",\n'
+        '  "golden_timing": "1 dòng tiếng Việt gợi ý khung giờ vàng nhắn tin dễ được rep nhất",\n'
+        f'  "opening_hook": "1 câu chào mở lời tự nhiên 100% như người bản xứ bằng ngôn ngữ {reply_lang} (KHÔNG nhắc số xu, KHÔNG xin quà)",\n'
+        '  "opening_hook_vi": "Bản dịch tiếng Việt tự nhiên của opening_hook",\n'
+        f'  "reply_lang": "{reply_lang}"\n'
+        "}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=14.0) as client:
+            if xkiro_key:
+                base_url = os.getenv("XKIRO_BASE_URL", "https://api.xkiro.com/v1").rstrip("/")
+                model = os.getenv("XKIRO_MODEL", "qwen/qwen3.8-omni-flash:free").strip()
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {xkiro_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "temperature": 0.65,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                if resp.status_code == 200:
+                    raw = resp.json()["choices"][0]["message"]["content"]
+                    cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+                    parsed = json.loads(cleaned)
+                    if isinstance(parsed, dict) and parsed.get("vibe_summary"):
+                        parsed["provider"] = f"xkiro:{model}"
+                        parsed["updated_at"] = utc_now_iso()
+                        return parsed
+            if gemini_key:
+                g_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={gemini_key}",
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
+                    },
+                )
+                if resp.status_code == 200:
+                    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = json.loads(raw.strip())
+                    if isinstance(parsed, dict) and parsed.get("vibe_summary"):
+                        parsed["provider"] = f"gemini:{g_model}"
+                        parsed["updated_at"] = utc_now_iso()
+                        return parsed
+    except Exception:
+        return None
+    return None
+
+
 @app.get("/api/gifters/{user_id}")
 async def get_gifter_profile(user_id: str) -> dict:
     st = _open_storage()
@@ -1290,6 +1609,38 @@ async def get_gifter_profile(user_id: str) -> dict:
     if detail is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ gifter này.")
     return detail
+
+
+@app.post("/api/gifters/{user_id}/ai-insight")
+async def save_gifter_ai_insight(user_id: str, req: WhaleInsightSaveRequest) -> dict:
+    st = _open_storage()
+    try:
+        saved = st.save_whale_ai_insight(user_id, req.model_dump())
+    finally:
+        st.close()
+    return {"ok": True, "insight": saved}
+
+
+@app.post("/api/gifters/{user_id}/ai-profile")
+async def generate_gifter_ai_profile(user_id: str) -> dict:
+    st = _open_storage()
+    try:
+        detail = st.fetch_gifter_detail(user_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ gifter này.")
+    finally:
+        st.close()
+
+    insight = await _try_llm_whale_insight(detail)
+    if insight is None:
+        insight = _build_behavioral_whale_insight(detail)
+
+    st2 = _open_storage()
+    try:
+        saved = st2.save_whale_ai_insight(user_id, insight)
+    finally:
+        st2.close()
+    return {"ok": True, "insight": saved}
 
 
 @app.get("/api/idols/rankings")
@@ -1321,6 +1672,7 @@ async def get_room_supporters(
     period: str = Query(default="all"),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
+    country: str = Query(default=""),
 ) -> dict:
     st = _open_storage()
     try:
@@ -1332,6 +1684,7 @@ async def get_room_supporters(
             period=period,
             date_from=date_from or None,
             date_to=date_to or None,
+            country=country or None,
         )
     finally:
         st.close()
@@ -1429,6 +1782,8 @@ async def get_potential_leads(
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
+    exclude_creators: bool = Query(default=False),
     sort_by: str = Query(default="score"),
     limit: int = Query(default=200),
 ) -> dict:
@@ -1452,12 +1807,14 @@ async def get_potential_leads(
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
+            country=country or None,
+            gender=gender or None,
+            exclude_creators=exclude_creators,
             sort_by=sort_by,
-            limit=max(limit, 500) if country else limit,
+            limit=limit,
         )
     finally:
         st.close()
-    rows = _filter_by_country(rows, country)[:limit]
     return {"total": len(rows), "leads": rows}
 
 

@@ -109,6 +109,31 @@ export function CountryBadge({ country }: { country?: string }) {
   );
 }
 
+export function GenderBadge({ gender }: { gender?: string }) {
+  if (!gender || gender === "unknown") return null;
+  if (gender === "male") {
+    return (
+      <span
+        title="Dự đoán giới tính: Nam"
+        className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-bold bg-sky-50 text-sky-700 border border-sky-200"
+      >
+        ♂ Nam
+      </span>
+    );
+  }
+  if (gender === "female") {
+    return (
+      <span
+        title="Dự đoán giới tính: Nữ"
+        className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-bold bg-rose-50 text-rose-700 border border-rose-200"
+      >
+        ♀ Nữ
+      </span>
+    );
+  }
+  return null;
+}
+
 export function GiftChips({
   summary,
   breakdown,
@@ -119,25 +144,30 @@ export function GiftChips({
   if (breakdown && breakdown.length > 0) {
     return (
       <div className="flex flex-wrap gap-1">
-        {breakdown.slice(0, 4).map((b, idx) => (
-          <span
-            key={idx}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border ${
-              b.coins >= 500
-                ? "bg-amber-50 border-amber-300 text-amber-800 font-semibold"
-                : "bg-slate-50 border-slate-200 text-slate-700"
-            }`}
-          >
-            {b.icon_url ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={b.icon_url} alt="" className="w-3.5 h-3.5 object-contain" />
-            ) : (
-              <span>🎁</span>
-            )}
-            <span>{b.gift_name}</span>
-            <span className="text-sky-600 font-mono font-bold">×{b.qty}</span>
-          </span>
-        ))}
+        {breakdown.slice(0, 4).map((b, idx) => {
+          const qty = b.total_qty ?? b.qty ?? 0;
+          const coins = b.total_coins ?? b.coins ?? 0;
+          const icon = b.gift_icon_url || b.icon_url;
+          return (
+            <span
+              key={idx}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border ${
+                coins >= 500
+                  ? "bg-amber-50 border-amber-300 text-amber-800 font-semibold"
+                  : "bg-slate-50 border-slate-200 text-slate-700"
+              }`}
+            >
+              {icon ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={icon} alt="" className="w-3.5 h-3.5 object-contain" />
+              ) : (
+                <span>🎁</span>
+              )}
+              <span>{b.gift_name}</span>
+              {qty > 0 && <span className="text-sky-600 font-mono font-bold">×{qty}</span>}
+            </span>
+          );
+        })}
       </div>
     );
   }

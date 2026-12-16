@@ -13,6 +13,8 @@ export interface DateRangeBarProps {
 
 const PRESETS: Array<{ value: string; label: string }> = [
   { value: "all", label: "Tất cả" },
+  { value: "15m", label: "⚡ 15 phút" },
+  { value: "30m", label: "30 phút" },
   { value: "1h", label: "1 giờ" },
   { value: "6h", label: "6 giờ" },
   { value: "today", label: "Hôm nay" },

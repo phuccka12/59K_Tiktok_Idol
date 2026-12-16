@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 import re
 from typing import Optional
@@ -10,7 +11,7 @@ from TikTokLive import TikTokLiveClient
 from TikTokLive.client.web.routes.fetch_room_id_api import FetchRoomIdAPIRoute
 
 from src.extractor import extract_contacts_from_bio
-from src.foreign_filter import classify_user_nationality
+from src.foreign_filter import classify_user_nationality, estimate_user_gender
 from src.models import UserProfile
 
 _REHYDRATION_RE = re.compile(
@@ -42,7 +43,7 @@ class PublicProfileEnricher:
         self._timeout = timeout
         self._client: Optional[httpx.AsyncClient] = None
         self._tiktok_client: Optional[TikTokLiveClient] = None
-        self._enriched_usernames: set[str] = set()
+        self._enriched_usernames: OrderedDict[str, bool] = OrderedDict()
 
     async def __aenter__(self) -> PublicProfileEnricher:
         self._client = httpx.AsyncClient(
@@ -66,10 +67,11 @@ class PublicProfileEnricher:
 
     async def enrich(self, profile: UserProfile) -> bool:
         """Cập nhật trực tiếp vào đối tượng profile. Trả về True nếu lấy thêm được dữ liệu."""
-        username = profile.username
-        if not username or username in self._enriched_usernames:
+        username = (profile.username or "").strip()
+        if not username or " " in username or username.lower().startswith("enigma"):
             return False
-        self._enriched_usernames.add(username)
+        if username in self._enriched_usernames:
+            return False
 
         if self._client is None:
             self._client = httpx.AsyncClient(
@@ -120,6 +122,10 @@ class PublicProfileEnricher:
                             updated = True
 
                 if updated:
+                    self._enriched_usernames[username] = True
+                    if len(self._enriched_usernames) > 30000:
+                        self._enriched_usernames.popitem(last=False)
+
                     assessment = classify_user_nationality(
                         username=profile.username,
                         nickname=profile.nickname,
@@ -127,6 +133,7 @@ class PublicProfileEnricher:
                         comment=profile.sample_comment,
                         comment_language=profile.detected_language,
                         avatar_url=profile.avatar_url,
+                        account_region=profile.account_region,
                     )
                     profile.nationality_status = assessment.status
                     profile.nationality_reason = assessment.reason
@@ -134,6 +141,12 @@ class PublicProfileEnricher:
                         profile.detected_country = assessment.detected_country
                     if assessment.detected_language:
                         profile.detected_language = assessment.detected_language
+                    if profile.gender == "unknown":
+                        profile.gender = estimate_user_gender(
+                            username=profile.username,
+                            nickname=profile.nickname,
+                            bio=profile.bio,
+                        )
 
                 return updated
             except Exception:
@@ -167,9 +180,33 @@ def _merge_public_data(profile: UserProfile, user_info: dict) -> None:
 
     if not profile.nickname and user.get("nickname"):
         profile.nickname = str(user["nickname"]).strip()
+    if user.get("region") and isinstance(user.get("region"), str):
+        reg = user["region"].strip().upper()
+        if len(reg) == 2 and reg.isalpha():
+            profile.account_region = reg
+    if not profile.detected_language and user.get("language") and isinstance(user.get("language"), str):
+        lang_val = user["language"].strip().lower()
+        if lang_val not in ("un", "und", "unknown"):
+            profile.detected_language = lang_val
+    bio_link_obj = user.get("bioLink")
+    if isinstance(bio_link_obj, dict) and bio_link_obj.get("link"):
+        profile.bio_link = str(bio_link_obj["link"]).strip()
     if user.get("signature"):
         profile.bio = str(user["signature"]).strip()
-        profile.contact_in_bio = extract_contacts_from_bio(profile.bio)
+    combined_bio_for_contact = " ".join(p for p in (profile.bio, profile.bio_link) if p).strip()
+    if combined_bio_for_contact:
+        extracted_contacts = extract_contacts_from_bio(combined_bio_for_contact)
+        if profile.bio_link and profile.bio_link not in extracted_contacts:
+            extracted_contacts = (
+                f"{extracted_contacts} | Link: {profile.bio_link}"
+                if extracted_contacts
+                else f"Link: {profile.bio_link}"
+            )
+        profile.contact_in_bio = extracted_contacts
+    if user.get("ttSeller"):
+        profile.is_creator = True
+    if "commentSetting" in user and user["commentSetting"] == 3 and profile.dm_open == "unknown":
+        profile.dm_open = "restricted"
     if not profile.sec_uid and user.get("secUid"):
         profile.sec_uid = str(user["secUid"]).strip()
     if user.get("avatarLarger"):

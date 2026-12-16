@@ -4,7 +4,7 @@ import re
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from src.foreign_filter import classify_user_nationality
+from src.foreign_filter import classify_user_nationality, estimate_user_gender
 from src.models import UserProfile
 
 # Giá trị enum BadgeSceneType trong TikTokLiveProto v3:
@@ -22,7 +22,7 @@ _CONTACT_STOPWORDS = {
     "dm", "pm", "link", "bio", "page", "account", "official", "follow", "add",
     "here", "below", "above", "only", "no", "not", "none", "id", "gram",
 }
-_SEP = r"(?:\s*[:：\-=｜|]\s*|\s+)@?"
+_SEP = r"(?:\s*[:：\-=｜|.]\s*|\s+)@?"
 _CONTACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("IG", re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]{2,30})", re.IGNORECASE)),
     ("IG", re.compile(rf"(?<![A-Za-z0-9_])(?:ig|insta|instagram){_SEP}([A-Za-z0-9._]{{2,30}})", re.IGNORECASE)),
@@ -33,6 +33,10 @@ _CONTACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("WeChat", re.compile(rf"(?<![A-Za-z0-9_])(?:vx|wechat|wx|微信){_SEP}([A-Za-z0-9._-]{{3,32}})", re.IGNORECASE)),
     ("WhatsApp", re.compile(r"(?:https?://)?wa\.me/(\+?\d{7,16})", re.IGNORECASE)),
     ("WhatsApp", re.compile(rf"(?<![A-Za-z0-9_])(?:wa|whatsapp){_SEP}(\+?\d[\d\s\-]{{6,18}})", re.IGNORECASE)),
+    ("FB", re.compile(r"(?:https?://)?(?:www\.)?facebook\.com/([A-Za-z0-9._-]{3,40})", re.IGNORECASE)),
+    ("FB", re.compile(rf"(?<![A-Za-z0-9_])(?:fb|facebook){_SEP}([A-Za-z0-9._-]{{3,35}})", re.IGNORECASE)),
+    ("Kakao", re.compile(rf"(?<![A-Za-z0-9_])(?:kakao|kakaotalk|ktalk){_SEP}([A-Za-z0-9._-]{{3,30}})", re.IGNORECASE)),
+    ("X", re.compile(r"(?:https?://)?(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{2,25})", re.IGNORECASE)),
     ("Snap", re.compile(rf"(?<![A-Za-z0-9_])(?:sc|snap|snapchat){_SEP}([A-Za-z0-9._-]{{3,30}})", re.IGNORECASE)),
     ("Discord", re.compile(r"(?:https?://)?(?:discord\.gg|discord\.com/invite)/([A-Za-z0-9_-]{3,32})", re.IGNORECASE)),
 ]
@@ -90,12 +94,12 @@ def normalize_tiktok_username(raw: str) -> str:
 
 
 def _parse_positive_int(value: Any) -> Optional[int]:
-    """Trích xuất số nguyên dương từ int hoặc chuỗi như '23', 'Lv.23'."""
+    """Trích xuất số nguyên dương từ int hoặc chuỗi như '23', 'Lv.23' (bỏ qua placeholder {0}, {1})."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    text = str(value).strip()
+    text = re.sub(r"\{\d+(?::[^}]*)?\}", " ", str(value)).strip()
     if not text:
         return None
     if text.isdigit():
@@ -361,6 +365,21 @@ def extract_user_profile(
         comment_language=comment_language,
         avatar_url=avatar_url,
     )
+    gender = estimate_user_gender(username=username, nickname=nickname, bio=bio)
+
+    # Trích xuất tín hiệu mở/khóa DM & cờ creator/seller từ protobuf User
+    disable_ichat = bool(getattr(user, "disable_ichat", False))
+    ichat_restrict = int(getattr(user, "ichat_restrict_type", 0) or 0)
+    if is_private or disable_ichat or ichat_restrict > 0:
+        dm_open = "restricted"
+    elif hasattr(user, "disable_ichat"):
+        dm_open = "open"
+    else:
+        dm_open = "unknown"
+
+    own_room = getattr(user, "own_room", None)
+    has_own_room = bool(getattr(own_room, "room_ids", None) or getattr(own_room, "room_ids_str", None))
+    is_creator = bool(has_own_room or getattr(user, "with_commerce_permission", False))
 
     return UserProfile(
         user_id=user_id,
@@ -385,12 +404,34 @@ def extract_user_profile(
         privacy_status=privacy_status,
         is_moderator=is_moderator,
         is_top_gifter=is_top_gifter,
+        gender=gender,
+        dm_open=dm_open,
+        is_creator=is_creator,
         idol_username=idol_username,
         event_type=event_type,
     )
 
 
-def extract_pk_opponents(event: Any, current_idol: str) -> list[tuple[str, Optional[int]]]:
+def _is_likely_vietnamese_user_obj(u: Any) -> bool:
+    if u is None:
+        return False
+    handle = (
+        getattr(u, "display_id", None)
+        or getattr(u, "unique_id", None)
+        or getattr(u, "username", None)
+        or ""
+    )
+    nick = getattr(u, "nickname", None) or getattr(u, "nick_name", None) or ""
+    bio = getattr(u, "bio_description", None) or ""
+    res = classify_user_nationality(username=str(handle), nickname=str(nick), bio=str(bio))
+    return res.is_vietnamese
+
+
+def extract_pk_opponents(
+    event: Any,
+    current_idol: str,
+    exclude_vietnamese: bool = False,
+) -> list[tuple[str, Optional[int]]]:
     """
     Trích xuất danh sách idol đối thủ PK từ LinkMicBattleEvent.anchors_info.
     Trả về danh sách (username, room_id).
@@ -403,6 +444,8 @@ def extract_pk_opponents(event: Any, current_idol: str) -> list[tuple[str, Optio
         battle_info = getattr(wrapper, "value", None)
         user_info = getattr(battle_info, "user", None) if battle_info is not None else None
         if user_info is None:
+            continue
+        if exclude_vietnamese and _is_likely_vietnamese_user_obj(user_info):
             continue
         raw_handle = getattr(user_info, "display_id", None) or ""
         username = normalize_tiktok_username(raw_handle)
@@ -419,10 +462,14 @@ def extract_pk_opponents(event: Any, current_idol: str) -> list[tuple[str, Optio
     return opponents
 
 
-def extract_cohost_opponents(event: Any, current_idol: str) -> list[tuple[str, Optional[int]]]:
+def extract_cohost_opponents(
+    event: Any,
+    current_idol: str,
+    exclude_vietnamese: bool = False,
+    include_invites: bool = True,
+) -> list[tuple[str, Optional[int]]]:
     """
-    Trích xuất danh sách idol Co-host / giao lưu từ LinkEvent
-    (invite_content, reply_content, cohost_list_change_content, linked_list_change_content).
+    Trích xuất danh sách idol Co-host / giao lưu thực tế từ LinkEvent.
     """
     current_clean = normalize_tiktok_username(current_idol).lower()
     opponents: list[tuple[str, Optional[int]]] = []
@@ -430,6 +477,8 @@ def extract_cohost_opponents(event: Any, current_idol: str) -> list[tuple[str, O
 
     def _add_user_obj(u: Any, room_id: Any = None) -> None:
         if u is None:
+            return
+        if exclude_vietnamese and _is_likely_vietnamese_user_obj(u):
             return
         raw_handle = (
             getattr(u, "display_id", None)
@@ -452,14 +501,17 @@ def extract_cohost_opponents(event: Any, current_idol: str) -> list[tuple[str, O
             pass
         opponents.append((username, rid))
 
-    invite = getattr(event, "invite_content", None)
-    if invite is not None:
-        _add_user_obj(getattr(invite, "from_user", None), getattr(invite, "from_room_id", None))
+    if include_invites:
+        invite = getattr(event, "invite_content", None)
+        if invite is not None:
+            _add_user_obj(getattr(invite, "from_user", None), getattr(invite, "from_room_id", None))
 
     reply = getattr(event, "reply_content", None)
     if reply is not None:
-        _add_user_obj(getattr(reply, "from_user", None), getattr(reply, "from_room_id", None))
-        _add_user_obj(getattr(reply, "to_user", None), None)
+        reply_status = getattr(reply, "reply_status", 1)
+        if reply_status in (1, None):
+            _add_user_obj(getattr(reply, "from_user", None), getattr(reply, "from_room_id", None))
+            _add_user_obj(getattr(reply, "to_user", None), None)
 
     cohost = getattr(event, "cohost_list_change_content", None)
     if cohost is not None:

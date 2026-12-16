@@ -5,10 +5,14 @@ import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+
+_AUTH_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_AUTH_DBS: set[str] = set()
 
 VALID_ROLES = ("admin", "operator", "viewer")
 VALID_STATUSES = ("active", "pending", "disabled")
@@ -140,7 +144,12 @@ class AuthStorage:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=10000")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
+        resolved_key = str(self.db_path.resolve())
+        if resolved_key not in _INITIALIZED_AUTH_DBS:
+            with _AUTH_SCHEMA_LOCK:
+                if resolved_key not in _INITIALIZED_AUTH_DBS:
+                    self._init_schema()
+                    _INITIALIZED_AUTH_DBS.add(resolved_key)
 
     def _init_schema(self) -> None:
         self._conn.executescript(
