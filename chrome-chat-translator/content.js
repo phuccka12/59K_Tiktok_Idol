@@ -528,6 +528,7 @@
             sourceLang,
             targetLang,
             preferFast,
+            compact: Boolean(opts.compact),
             chatContext: opts.chatContext || "",
             pronounStyle,
             contactNote,
@@ -547,11 +548,45 @@
     });
   }
 
-  function batchAutoTranslate(texts, chatContext = "") {
+  const sentViMemory = new Map();
+
+  function normalizeSentKey(str) {
+    return String(str || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function rememberSentMeaning(foreignText, viMeaning, langCode = "", provider = "ai") {
+    const fKey = normalizeSentKey(foreignText);
+    const cleanVi = String(viMeaning || "").trim();
+    if (!fKey || !cleanVi || fKey === normalizeSentKey(cleanVi)) return;
+    if (sentViMemory.size >= 300) {
+      const firstKey = sentViMemory.keys().next().value;
+      sentViMemory.delete(firstKey);
+    }
+    sentViMemory.set(fKey, {
+      translatedText: cleanVi,
+      detectedLang: langCode || settings.targetLang || "en",
+      provider: provider || "ai"
+    });
+  }
+
+  function batchAutoTranslate(items, chatContext = "", opts = {}) {
+    const pronounStyle = getActivePronounStyle();
+    const contactNote = getActiveContactNote();
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage(
-          { type: "BATCH_AUTO_TRANSLATE", texts, chatContext },
+          {
+            type: "BATCH_AUTO_TRANSLATE",
+            items,
+            texts: items.map((it) => (typeof it === "string" ? it : it.text)),
+            chatContext,
+            preferFast: Boolean(opts.preferFast),
+            pronounStyle,
+            contactNote
+          },
           (res) => {
             if (chrome.runtime.lastError) {
               resolve({ ok: false, error: friendlyRuntimeError(chrome.runtime.lastError.message) });
@@ -1382,7 +1417,7 @@
         </div>
 
         <label class="ct-switch">
-          <span>✨ Tự dịch tin nhắn khách (bỏ qua tin mình gửi)</span>
+          <span>✨ Tự dịch cả khung chat (tin khách &amp; tin mình gửi)</span>
           <input id="ct-auto-chat" type="checkbox" />
         </label>
 
@@ -1878,6 +1913,9 @@
       savePerChatLang(res.replyLang);
     }
     (res.suggestions || []).forEach((item, idx) => {
+      if (item.reply && item.vi) {
+        rememberSentMeaning(item.reply, item.vi, res.replyLang || settings.targetLang, res.provider || "ai");
+      }
       const card = document.createElement("button");
       card.type = "button";
       card.className = "ct-ai-card";
@@ -2052,12 +2090,16 @@
     showToast("⏳ Đang dịch theo ngữ cảnh chat...");
     try {
       const { formatted: ctx } = extractRecentChatContext(6);
-      const res = await translateText(raw, "auto", settings.targetLang, false, { chatContext: ctx });
+      const res = await translateText(raw, "auto", settings.targetLang, false, {
+        chatContext: ctx,
+        compact: true
+      });
       if (!res.ok) {
         showToast("❌ " + res.error);
         return;
       }
       lastUndoState = { el, text: raw };
+      rememberSentMeaning(res.translatedText, res.backVi || raw, settings.targetLang, res.provider);
       const ok = await replaceEditableText(el, res.translatedText);
       const info = getLangInfo(settings.targetLang);
       const detInfo = getLangInfo(res.detectedLang || "vi");
@@ -2120,7 +2162,7 @@
     safeStorageSet({ autoTranslateChat: settings.autoTranslateChat });
     if (settings.autoTranslateChat) {
       startAutoChatObserver();
-      showToast("✨ Đã BẬT tự dịch tin nhắn khách (tự bỏ qua tin mình gửi)!");
+      showToast("✨ Đã BẬT tự dịch 2 chiều (cả tin khách & tin mình gửi)!");
     } else {
       stopAutoChatObserver();
       showToast("Đã TẮT tự dịch khung chat.");
@@ -2172,10 +2214,34 @@
     $backCheck.style.display = "none";
     $altRow.style.display = "none";
 
-    const res = await translateText(txt, "auto", isOut ? settings.targetLang : "vi", false, {
+    let aiSettled = false;
+    const targetCode = isOut ? settings.targetLang : "vi";
+    const aiPromise = translateText(txt, "auto", targetCode, false, {
       chatContext: ctx,
       bypassCache
     });
+
+    // Dual-Stage Instant Preview (~90ms) while AI polishes idioms & pronouns
+    if (isAiCurrentlyActive() && !bypassCache) {
+      setTimeout(() => {
+        if (aiSettled || seq !== scratchSeq) return;
+        translateText(txt, "auto", targetCode, true).then((fastRes) => {
+          if (aiSettled || seq !== scratchSeq || !fastRes?.ok || !fastRes.translatedText) return;
+          lastScratchTranslated = fastRes.translatedText;
+          $scratchOut.textContent = fastRes.translatedText;
+          if (isOut) {
+            rememberSentMeaning(fastRes.translatedText, txt, settings.targetLang, "google");
+            showDetectBar(`⚡ Tạm dịch tức thì → ${targetInfo.flag} ${targetInfo.label} · 🧠 AI đang trau chuốt...`);
+          } else {
+            const fDet = getLangInfo(String(fastRes.detectedLang || "auto").toLowerCase());
+            showDetectBar(`⚡ Tạm dịch tức thì (${fDet.flag} ${fDet.label} → 🇻🇳) · 🧠 AI đang trau chuốt...`);
+          }
+        });
+      }, 25);
+    }
+
+    const res = await aiPromise;
+    aiSettled = true;
     if (seq !== scratchSeq) return;
     if (!res.ok) {
       showDetectBar("⚠ Lỗi dịch", { warn: true });
@@ -2223,11 +2289,13 @@
         );
       }
       $scratchOut.textContent = res.translatedText;
+      rememberSentMeaning(res.translatedText, res.backVi || txt, settings.targetLang, res.provider);
       if (res.backVi) {
         $backCheck.style.display = "block";
         $backCheck.textContent = `🔍 Khách sẽ hiểu là: "${res.backVi}"`;
       }
       if (lastAltTranslated && lastAltTranslated.toLowerCase() !== lastScratchTranslated.toLowerCase()) {
+        rememberSentMeaning(lastAltTranslated, txt, settings.targetLang, res.provider);
         $altText.textContent = `✨ Câu 2: ${lastAltTranslated}`;
         $altRow.style.display = "flex";
       }
@@ -2273,7 +2341,7 @@
 
   $scratch.addEventListener("input", () => {
     if (scratchTimer) clearTimeout(scratchTimer);
-    scratchTimer = setTimeout(() => runScratchTranslate(false), 320);
+    scratchTimer = setTimeout(() => runScratchTranslate(false), 170);
   });
   $scratch.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -2713,7 +2781,12 @@
       return ['[data-testid="messageEntry"] [data-testid="tweetText"]'];
     }
     if (h.includes("telegram.org")) {
-      return [".message .translatable-message", ".text-content .translatable-message", ".Message .text-content"];
+      return [
+        ".message .translatable-message",
+        ".text-content .translatable-message",
+        ".bubble-content .message",
+        ".Message .text-content"
+      ];
     }
     if (h.includes("whatsapp.com")) {
       return ["span.selectable-text.copyable-text"];
@@ -2731,6 +2804,10 @@
     if (!node || node.nodeType !== 1) return true;
     // IG & Messenger & Facebook: skip outer div[dir="auto"] wrappers that contain a nested child div[dir="auto"]
     if (node.matches?.('div[dir="auto"]') && node.querySelector('div[dir="auto"]')) {
+      return true;
+    }
+    // Telegram WebK: skip outer .message container if inner .translatable-message exists
+    if (node.matches?.(".message") && node.querySelector?.(".translatable-message")) {
       return true;
     }
     // TikTok LIVE: skip outer comment node if it contains an inner comment-text / SpanComment node
@@ -2886,6 +2963,16 @@
         color: #bae6fd;
         border-left-color: #38bdf8;
       }
+      .chattrans-inline-sub.ct-me {
+        background: rgba(16, 185, 129, 0.14);
+        color: #065f46;
+        border-left-color: #10b981;
+      }
+      .chattrans-inline-sub.ct-me.ct-dark {
+        background: rgba(15, 23, 42, 0.36);
+        color: #ecfdf5;
+        border-left-color: #34d399;
+      }
       .chattrans-inline-sub.ct-loading {
         background: linear-gradient(90deg, rgba(148,163,184,0.14) 25%, rgba(56,189,248,0.22) 50%, rgba(148,163,184,0.14) 75%);
         background-size: 200% 100%;
@@ -2895,32 +2982,62 @@
         font-style: italic;
       }
       .chattrans-inline-sub.ct-dark.ct-loading {
-        color: #94a3b8;
+        background: linear-gradient(90deg, rgba(15,23,42,0.28) 25%, rgba(56,189,248,0.28) 50%, rgba(15,23,42,0.28) 75%);
+        background-size: 200% 100%;
+        color: #e2e8f0;
       }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
 
+  function parseCssLuminance(colorStr) {
+    const m = String(colorStr || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+    if (!m) return null;
+    const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
+    if (alpha < 0.12) return null;
+    return (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) / 255;
+  }
+
   function isDarkPage() {
     try {
-      const bg =
-        getComputedStyle(document.body).backgroundColor ||
-        getComputedStyle(document.documentElement).backgroundColor ||
-        "";
-      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (!m) return false;
-      const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
-      if (alpha === 0) return window.matchMedia?.("(prefers-color-scheme: dark)").matches || false;
-      const lum = (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) / 255;
+      const lum =
+        parseCssLuminance(getComputedStyle(document.body).backgroundColor) ??
+        parseCssLuminance(getComputedStyle(document.documentElement).backgroundColor);
+      if (lum === null) {
+        return window.matchMedia?.("(prefers-color-scheme: dark)").matches || false;
+      }
       return lum < 0.45;
     } catch {
       return false;
     }
   }
 
+  function isDarkBubbleSurface(node, pageDarkFallback) {
+    try {
+      // Outgoing gradient/blue/purple bubbles (IG, Messenger, TikTok, X) use bright/white text even when bg is gradient
+      const textLum = parseCssLuminance(getComputedStyle(node).color);
+      if (textLum !== null && textLum > 0.74) {
+        return true;
+      }
+      let cur = node;
+      for (let d = 0; cur && cur !== document.body && d < 6; d++) {
+        const bgLum = parseCssLuminance(getComputedStyle(cur).backgroundColor);
+        if (bgLum !== null) {
+          return bgLum < 0.48;
+        }
+        cur = cur.parentElement;
+      }
+    } catch {
+      // ignore
+    }
+    return pageDarkFallback;
+  }
+
   function getRawNodeTextWithoutSub(node) {
     const clone = node.cloneNode(true);
-    clone.querySelectorAll?.(".chattrans-inline-sub").forEach((el) => el.remove());
+    clone
+      .querySelectorAll?.(".chattrans-inline-sub, .MessageMeta, .time, .reactions, .Reactions")
+      .forEach((el) => el.remove());
     return (clone.innerText || clone.textContent || "").trim();
   }
 
@@ -2963,12 +3080,77 @@
     };
   }
 
-  let autoScanning = false;
+  let activeBatchFlushes = 0;
+  const MAX_CONCURRENT_BATCHES = 2;
+
+  function renderSingleBubbleSubtitle(it, res) {
+    if (!document.contains(it.node) || getRawNodeTextWithoutSub(it.node) !== it.text) {
+      it.placeholder?.remove();
+      delete it.node.dataset.chattransSrc;
+      delete it.node.dataset.chattransObserved;
+      return "recycled";
+    }
+    const invalid =
+      !res?.ok ||
+      !res.translatedText ||
+      res.detectedLang === "vi" ||
+      res.translatedText.trim().toLowerCase() === it.text.toLowerCase();
+
+    if (invalid) {
+      it.placeholder?.remove();
+      return "invalid";
+    }
+
+    const norm = res.detectedLang
+      ? res.detectedLang.startsWith("zh")
+        ? "zh-CN"
+        : res.detectedLang.split("-")[0]
+      : "";
+    if (
+      it.speaker !== "me" &&
+      !isTikTokLivePage() &&
+      norm &&
+      norm !== "vi" &&
+      LANG_MAP.has(norm.toLowerCase()) &&
+      it.text.length >= 12
+    ) {
+      const cid = detectActiveContact() || activeContactId;
+      const existingProfile = findContactEntry(cid);
+      const shouldAutoLockNewContact =
+        settings.rememberContactLang && cid && !existingProfile?.lang;
+      if (shouldAutoLockNewContact || (settings.autoAdaptLang && it.text.length >= 20)) {
+        if (norm !== settings.targetLang || shouldAutoLockNewContact) {
+          savePerChatLang(norm);
+        }
+      }
+    }
+
+    const sub = it.subtitleEl || it.placeholder || document.createElement("div");
+    it.subtitleEl = sub;
+    const roleCls = it.speaker === "me" ? " ct-me" : "";
+    sub.className = `chattrans-inline-sub${roleCls}${it.surfaceDark ? " ct-dark" : ""}`;
+    const info = getLangInfo(res.detectedLang);
+    const viaIcon = isAiProvider(res.provider) ? "🧠" : "⚡";
+    sub.textContent =
+      it.speaker === "me"
+        ? `${viaIcon} [Mình gửi · ${info.flag}] ${res.translatedText}`
+        : `${viaIcon} [${info.flag} ${info.label}] ${res.translatedText}`;
+    if (!sub.parentNode && document.contains(it.node)) {
+      it.node.appendChild(sub);
+    }
+    return "ok";
+  }
 
   async function flushVisibleQueue() {
-    if (!settings.autoTranslateChat || autoScanning || !visibleQueue.length) return;
+    if (
+      !settings.autoTranslateChat ||
+      activeBatchFlushes >= MAX_CONCURRENT_BATCHES ||
+      !visibleQueue.length
+    ) {
+      return;
+    }
     ensureInlineSubStyles();
-    const dark = isDarkPage();
+    const pageDark = isDarkPage();
 
     const batchItems = visibleQueue.splice(0, 10).filter((it) => {
       if (!document.contains(it.node)) return false;
@@ -2977,98 +3159,102 @@
     });
     if (!batchItems.length) return;
 
-    autoScanning = true;
-    for (const it of batchItems) {
-      if (it.node.querySelector(".chattrans-inline-sub")) continue;
+    activeBatchFlushes++;
+    // If more items are waiting and a second slot is free, kick off parallel flush immediately!
+    if (visibleQueue.length && activeBatchFlushes < MAX_CONCURRENT_BATCHES) {
+      setTimeout(flushVisibleQueue, 5);
+    }
+
+    const networkIndices = [];
+
+    for (let i = 0; i < batchItems.length; i++) {
+      const it = batchItems[i];
+      it.surfaceDark = isDarkBubbleSurface(it.node, pageDark);
+      const memHit = it.speaker === "me" ? sentViMemory.get(normalizeSentKey(it.text)) : null;
+      if (memHit) {
+        renderSingleBubbleSubtitle(it, { ok: true, ...memHit });
+        continue;
+      }
+      networkIndices.push(i);
+      const existingSub = it.node.querySelector(".chattrans-inline-sub");
+      if (existingSub) {
+        it.subtitleEl = existingSub;
+        continue;
+      }
       const ph = document.createElement("div");
-      ph.className = `chattrans-inline-sub ct-loading${dark ? " ct-dark" : ""}`;
+      const roleCls = it.speaker === "me" ? " ct-me" : "";
+      ph.className = `chattrans-inline-sub ct-loading${roleCls}${it.surfaceDark ? " ct-dark" : ""}`;
       ph.textContent = "⏳ Đang dịch...";
       it.placeholder = ph;
+      it.subtitleEl = ph;
       it.node.appendChild(ph);
     }
 
     try {
+      if (!networkIndices.length) return;
+
       const { formatted: ctx } = extractRecentChatContext(8);
-      const batch = await batchAutoTranslate(
-        batchItems.map((p) => p.text),
-        ctx
-      );
+      const netPayload = networkIndices.map((idx) => ({
+        text: batchItems[idx].text,
+        speaker: batchItems[idx].speaker
+      }));
+      const useDualStageAi = isAiCurrentlyActive() && settings.aiAutoChat !== false;
+      let aiFinished = false;
+
+      // Stage 1 (~90ms): Multiplexed single-request fast translation so every bubble renders almost instantly!
+      if (useDualStageAi) {
+        batchAutoTranslate(netPayload, ctx, { preferFast: true })
+          .then((fastBatch) => {
+            if (aiFinished || !fastBatch?.ok || !Array.isArray(fastBatch.results)) return;
+            for (let k = 0; k < networkIndices.length; k++) {
+              const fastRes = fastBatch.results[k];
+              if (fastRes?.ok && fastRes.translatedText) {
+                renderSingleBubbleSubtitle(batchItems[networkIndices[k]], fastRes);
+              }
+            }
+          })
+          .catch(() => {});
+      }
+
+      // Stage 2 (or primary fast batch when AI is off): Full context-aware AI batch upgrade
+      const batch = await batchAutoTranslate(netPayload, ctx, { preferFast: !useDualStageAi });
+      aiFinished = true;
+
       if (!batch?.ok || !Array.isArray(batch.results)) {
-        for (const it of batchItems) {
-          it.placeholder?.remove();
-          delete it.node.dataset.chattransSrc;
-          delete it.node.dataset.chattransObserved;
+        for (const idx of networkIndices) {
+          const it = batchItems[idx];
+          if (it.subtitleEl?.classList.contains("ct-loading")) {
+            it.subtitleEl.remove();
+            delete it.node.dataset.chattransSrc;
+            delete it.node.dataset.chattransObserved;
+          }
         }
         return;
       }
 
       let needsRescanForRecycled = false;
-      for (let i = 0; i < batchItems.length; i++) {
-        const it = batchItems[i];
-        // Guard against SPA node recycling mid-network request
-        if (!document.contains(it.node) || getRawNodeTextWithoutSub(it.node) !== it.text) {
-          it.placeholder?.remove();
-          delete it.node.dataset.chattransSrc;
-          delete it.node.dataset.chattransObserved;
+      for (let k = 0; k < networkIndices.length; k++) {
+        const it = batchItems[networkIndices[k]];
+        const status = renderSingleBubbleSubtitle(it, batch.results[k]);
+        if (status === "recycled") {
           needsRescanForRecycled = true;
-          continue;
-        }
-
-        const res = batch.results[i];
-        const invalid =
-          !res?.ok ||
-          !res.translatedText ||
-          res.detectedLang === "vi" ||
-          res.translatedText.trim().toLowerCase() === it.text.toLowerCase();
-
-        if (invalid) {
-          it.placeholder?.remove();
-          continue;
-        }
-
-        const norm = res.detectedLang
-          ? res.detectedLang.startsWith("zh")
-            ? "zh-CN"
-            : res.detectedLang.split("-")[0]
-          : "";
-        if (
-          !isTikTokLivePage() &&
-          norm &&
-          norm !== "vi" &&
-          LANG_MAP.has(norm.toLowerCase()) &&
-          it.text.length >= 12
-        ) {
-          const cid = detectActiveContact() || activeContactId;
-          const existingProfile = findContactEntry(cid);
-          const shouldAutoLockNewContact =
-            settings.rememberContactLang && cid && !existingProfile?.lang;
-          if (shouldAutoLockNewContact || (settings.autoAdaptLang && it.text.length >= 20)) {
-            if (norm !== settings.targetLang || shouldAutoLockNewContact) {
-              savePerChatLang(norm);
-            }
-          }
-        }
-
-        const sub = it.placeholder || document.createElement("div");
-        sub.className = `chattrans-inline-sub${dark ? " ct-dark" : ""}`;
-        const info = getLangInfo(res.detectedLang);
-        const viaIcon = isAiProvider(res.provider) ? "🧠" : "⚡";
-        sub.textContent = `${viaIcon} [${info.flag} ${info.label}] ${res.translatedText}`;
-        if (!sub.parentNode && document.contains(it.node)) {
-          it.node.appendChild(sub);
         }
       }
 
       if (needsRescanForRecycled) {
-        queueScan(80);
+        queueScan(50);
       }
     } finally {
-      autoScanning = false;
+      activeBatchFlushes = Math.max(0, activeBatchFlushes - 1);
       if (visibleQueue.length) {
         if (visibleFlushTimer) clearTimeout(visibleFlushTimer);
-        visibleFlushTimer = setTimeout(flushVisibleQueue, 120);
+        visibleFlushTimer = setTimeout(flushVisibleQueue, 25);
       }
     }
+  }
+
+  function hasNonAsciiScript(str) {
+    return /[\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(str);
   }
 
   function enqueueBubbleForTranslation(node) {
@@ -3077,25 +3263,24 @@
     if (shouldSkipDuplicateWrapperNode(node)) return;
 
     const text = getRawNodeTextWithoutSub(node);
-    // NEVER mark a node done when text.length < 3!
-    if (text.length < 3) {
+    const minLen = hasNonAsciiScript(text) ? 1 : 2;
+    if (text.length < minLen) {
       delete node.dataset.chattransObserved;
       return;
     }
     if (node.dataset.chattransSrc === text) return;
     node.dataset.chattransSrc = text;
 
-    // Skip auto-translating our own outgoing messages!
-    if (classifyBubbleSpeaker(node) === "me") return;
-
     if (text.length > 600) return;
     if (/^[\d\s:.,/+-]+$/.test(text)) return;
+    if (/^(ok|okay|oki)$/i.test(text)) return;
     if (/^https?:\/\//i.test(text)) return;
     if (looksVietnamese(text)) return;
 
-    visibleQueue.push({ node, text, placeholder: null });
+    const speaker = classifyBubbleSpeaker(node) === "me" ? "me" : "them";
+    visibleQueue.push({ node, text, speaker, placeholder: null });
     if (visibleFlushTimer) clearTimeout(visibleFlushTimer);
-    visibleFlushTimer = setTimeout(flushVisibleQueue, 120);
+    visibleFlushTimer = setTimeout(flushVisibleQueue, 35);
   }
 
   function scanChatMessages() {
@@ -3119,7 +3304,8 @@
         bubbleIntersectObserver?.unobserve(node);
       }
 
-      if (currentRawText.length < 3) continue;
+      const minLen = hasNonAsciiScript(currentRawText) ? 1 : 2;
+      if (currentRawText.length < minLen) continue;
       if (node.dataset.chattransObserved === "1" || node.dataset.chattransSrc === currentRawText) continue;
 
       node.dataset.chattransObserved = "1";
@@ -3131,11 +3317,11 @@
     }
   }
 
-  function queueScan(delay = 220) {
+  function queueScan(delay = 65) {
     if (autoScanTimer) clearTimeout(autoScanTimer);
     autoScanTimer = setTimeout(() => {
-      if (typeof window.requestIdleCallback === "function") {
-        window.requestIdleCallback(() => scanChatMessages(), { timeout: 350 });
+      if (document.visibilityState === "hidden" && typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(() => scanChatMessages(), { timeout: 250 });
       } else {
         scanChatMessages();
       }
@@ -3145,6 +3331,15 @@
   function startAutoChatObserver() {
     stopAutoChatObserver();
     ensureInlineSubStyles();
+    const selectors = getChatBubbleSelectors();
+    if (selectors.length) {
+      document.querySelectorAll(selectors.join(",")).forEach((n) => {
+        if (!n.querySelector?.(".chattrans-inline-sub")) {
+          delete n.dataset.chattransObserved;
+          delete n.dataset.chattransSrc;
+        }
+      });
+    }
     if (typeof IntersectionObserver === "function") {
       bubbleIntersectObserver = new IntersectionObserver(
         (entries) => {
@@ -3177,7 +3372,7 @@
           if (shouldRescan) break;
         }
       }
-      if (shouldRescan) queueScan(180);
+      if (shouldRescan) queueScan(55);
     });
     autoObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
   }

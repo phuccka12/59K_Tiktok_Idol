@@ -214,6 +214,51 @@ function getIncomingViSharedKey(text, aiActive, glossHash = "") {
   return `in-vi-v3|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
 }
 
+function getBubbleViSharedKey(text, speaker = "them", pronounStyle = "auto", aiActive = true, glossHash = "") {
+  const role = speaker === "me" ? "me" : "them";
+  const pKey = String(pronounStyle || "auto").trim().toLowerCase() || "auto";
+  if (role === "them" && pKey === "auto") {
+    return getIncomingViSharedKey(text, aiActive, glossHash);
+  }
+  return `bub-vi-v31|${role}|${pKey}|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
+}
+
+function getOutgoingPhraseSharedKey(text, sourceLang, targetLang, mode, tone, pronounStyle, glossHash, compact = false) {
+  const sl = sourceLang || "auto";
+  const tl = targetLang || "en";
+  const pKey = String(pronounStyle || "auto").trim().toLowerCase() || "auto";
+  return `out-phr-v32|${compact ? "c" : "f"}|${mode}|${tone}|${sl}|${tl}|${pKey}|${glossHash}|${text}`;
+}
+
+function formatBatchTwoWayPronounBlock(pronounStyle, contactNote) {
+  let out = "";
+  const pKey = String(pronounStyle || "auto").trim().toLowerCase();
+  if (pKey === "em-anh") {
+    out +=
+      'LOCKED 2-WAY PRONOUNS (Em <-> Anh): [Them] is an older/respected male ("anh") and [Me] is younger ("em").\n' +
+      '- For [Them] messages: translate into Vietnamese with [Them] as "anh" addressing [Me] as "em".\n' +
+      '- For [Me] messages: translate into Vietnamese with [Me] as "em" addressing [Them] as "anh".\n\n';
+  } else if (pKey === "em-chi") {
+    out +=
+      'LOCKED 2-WAY PRONOUNS (Em <-> Chị): [Them] is an older/respected female ("chị") and [Me] is younger ("em").\n' +
+      '- For [Them] messages: translate into Vietnamese with [Them] as "chị" addressing [Me] as "em".\n' +
+      '- For [Me] messages: translate into Vietnamese with [Me] as "em" addressing [Them] as "chị".\n\n';
+  } else if (pKey === "minh-ban") {
+    out +=
+      'LOCKED 2-WAY PRONOUNS (Mình <-> Bạn): Friendly equals. Translate both [Them] and [Me] messages into natural Vietnamese using "mình" / "bạn".\n\n';
+  } else if (pKey === "anh-em") {
+    out +=
+      'LOCKED 2-WAY PRONOUNS (Anh <-> Em): [Me] is an older male ("anh") and [Them] is younger ("em").\n' +
+      '- For [Them] messages: translate into Vietnamese with [Them] as "em" addressing [Me] as "anh".\n' +
+      '- For [Me] messages: translate into Vietnamese with [Me] as "anh" addressing [Them] as "em".\n\n';
+  }
+  const cleanNote = String(contactNote || "").trim().slice(0, 320);
+  if (cleanNote) {
+    out += `Customer CRM Context: ${cleanNote}\n\n`;
+  }
+  return out;
+}
+
 function hashContext(ctx) {
   const s = String(ctx || "").trim();
   if (!s) return "";
@@ -285,23 +330,48 @@ async function clearPersistentCache() {
   return { ok: true, size: 0 };
 }
 
+let cachedConfig = null;
+let configLoadPromise = null;
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (!cachedConfig) return;
+  if (area === "sync") {
+    for (const [k, v] of Object.entries(changes)) {
+      cachedConfig[k] = v.newValue !== undefined ? v.newValue : DEFAULT_SETTINGS[k];
+    }
+  } else if (area === "local") {
+    if (changes.geminiApiKey) {
+      cachedConfig.geminiApiKey = String(changes.geminiApiKey.newValue || "").trim();
+    }
+    if (changes.xkiroApiKey) {
+      cachedConfig.xkiroApiKey = String(changes.xkiroApiKey.newValue || "").trim();
+    }
+  }
+});
+
 function getAllConfig() {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(DEFAULT_SETTINGS, (syncCfg) => {
-      chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "" }, (localCfg) => {
-        resolve({
-          ...DEFAULT_SETTINGS,
-          ...syncCfg,
-          geminiApiKey: String(localCfg.geminiApiKey || "").trim(),
-          xkiroApiKey: String(localCfg.xkiroApiKey || "").trim()
-        });
-      });
-    });
+  if (cachedConfig) return Promise.resolve({ ...cachedConfig });
+  if (configLoadPromise) return configLoadPromise.then((c) => ({ ...c }));
+  configLoadPromise = Promise.all([
+    new Promise((res) => chrome.storage.sync.get(DEFAULT_SETTINGS, res)),
+    new Promise((res) => chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "" }, res))
+  ]).then(([syncCfg, localCfg]) => {
+    cachedConfig = {
+      ...DEFAULT_SETTINGS,
+      ...syncCfg,
+      geminiApiKey: String(localCfg?.geminiApiKey || "").trim(),
+      xkiroApiKey: String(localCfg?.xkiroApiKey || "").trim()
+    };
+    configLoadPromise = null;
+    return cachedConfig;
   });
+  return configLoadPromise.then((c) => ({ ...c }));
 }
 
 function extractJsonObject(rawText) {
-  const s = String(rawText || "").trim();
+  const s = String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
   const fenced = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   try {
     return JSON.parse(fenced);
@@ -391,21 +461,30 @@ async function discoverGeminiModels(apiKey) {
   return usable;
 }
 
-async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6, timeoutMs = 11000) {
+const modelsWithoutThinkingConfig = new Set();
+const modelsWithoutJsonFormat = new Set();
+
+async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6, timeoutMs = 11000, opts = {}) {
   const hasPreferred = Boolean(preferredModel && preferredModel !== "auto");
+  const keyHash = apiKey.slice(0, 12) + ":" + apiKey.length;
+  const cacheWarm =
+    discoveredModelsCache.keyHash === keyHash &&
+    discoveredModelsCache.models.length > 0 &&
+    Date.now() - discoveredModelsCache.at < 10 * 60 * 1000;
   let pool = [];
-  let discovered = false;
+  let discovered = cacheWarm;
 
   if (hasPreferred && !isModelCooledDown(`gemini:${preferredModel}`)) {
     pool.push(preferredModel);
+  } else if (cacheWarm) {
+    const live = discoveredModelsCache.models;
+    pool = hasPreferred ? [preferredModel, ...live.filter((m) => m !== preferredModel)] : [...live];
   } else {
-    const live = await discoverGeminiModels(apiKey);
-    discovered = true;
-    if (hasPreferred) {
-      pool = [preferredModel, ...live.filter((m) => m !== preferredModel)];
-    } else {
-      pool = [...live];
-    }
+    // Zero-wait cold start: fire fast Flash defaults immediately and warm discovery asynchronously!
+    pool = opts.fastLiteFirst
+      ? ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+      : ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+    discoverGeminiModels(apiKey).catch(() => {});
   }
 
   let candidates = pool.filter((m) => !isModelCooledDown(`gemini:${m}`));
@@ -417,11 +496,14 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6,
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const isFlash25 = /gemini-(2\.5|3).*flash/i.test(model);
+    const isFlash25 = /gemini-(2\.5|3).*flash/i.test(model) && !modelsWithoutThinkingConfig.has(model);
     const genConfig = {
       temperature,
       responseMimeType: "application/json"
     };
+    if (opts.maxTokens) {
+      genConfig.maxOutputTokens = opts.maxTokens;
+    }
     if (isFlash25) {
       genConfig.thinkingConfig = { thinkingBudget: 0 };
     }
@@ -445,6 +527,7 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6,
       );
 
       if (res.status === 400 && genConfig.thinkingConfig) {
+        modelsWithoutThinkingConfig.add(model);
         delete genConfig.thinkingConfig;
         res = await fetchWithTimeout(
           url,
@@ -540,19 +623,24 @@ const XKIRO_FREE_FALLBACKS = [
   "sensenova/sensenova-6.8-flash-lite"
 ];
 
-async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs = 8500) {
+async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs = 8500, maxTokens = 560) {
   const url = `${cleanBase}/chat/completions`;
+  const isQwen3 = /\bqwen3/i.test(model);
+  const sysPrompt = isQwen3
+    ? "You are a precise, ultra-fast JSON API. Reply with valid JSON only, no markdown fences, no thinking. /no_think"
+    : "You are a precise JSON API. Always reply with valid JSON only, no markdown fences or extra commentary.";
   const makeBody = (withJsonFormat) => {
     const payload = {
       model,
       messages: [
         {
           role: "system",
-          content: "You are a precise JSON API. Always reply with valid JSON only, no markdown fences or extra commentary."
+          content: sysPrompt
         },
-        { role: "user", content: prompt }
+        { role: "user", content: isQwen3 ? `${prompt}\n/no_think` : prompt }
       ],
-      temperature
+      temperature,
+      max_tokens: maxTokens
     };
     if (withJsonFormat) {
       payload.response_format = { type: "json_object" };
@@ -560,6 +648,7 @@ async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperatur
     return JSON.stringify(payload);
   };
 
+  const useJsonFormat = !modelsWithoutJsonFormat.has(model);
   let res = await fetchWithTimeout(
     url,
     {
@@ -569,13 +658,14 @@ async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperatur
         Authorization: `Bearer ${apiKey}`,
         "x-api-key": apiKey
       },
-      body: makeBody(true)
+      body: makeBody(useJsonFormat)
     },
     timeoutMs
   );
 
-  // Some models (e.g. Cohere Translate / free previews) reject response_format: json_object -> retry without it
-  if (res.status === 400 || res.status === 422) {
+  // Remember models that reject response_format: json_object so future calls never waste an HTTP round-trip!
+  if (useJsonFormat && (res.status === 400 || res.status === 422)) {
+    modelsWithoutJsonFormat.add(model);
     res = await fetchWithTimeout(
       url,
       {
@@ -594,7 +684,7 @@ async function callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperatur
   return res;
 }
 
-async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6, timeoutMs = 8500) {
+async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6, timeoutMs = 8500, maxTokens = 560) {
   const cleanBase = String(baseUrl || "https://api.xkiro.com/v1").trim().replace(/\/+$/, "");
   const primary = String(modelId || "").trim() || "qwen/qwen3.8-omni-flash:free";
   const pool = [primary, ...XKIRO_FREE_FALLBACKS.filter((m) => m !== primary)];
@@ -605,7 +695,7 @@ async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6
   for (const model of candidates) {
     let res;
     try {
-      res = await callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs);
+      res = await callSingleXkiroModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs, maxTokens);
     } catch (fetchErr) {
       markModelCooldown(`xkiro:${model}`);
       lastErr = new Error(`xKiro (${model}): ${fetchErr?.message || fetchErr}`);
@@ -668,9 +758,11 @@ function hasAnyAiKey(cfg) {
   return Boolean(cfg.xkiroApiKey || cfg.geminiApiKey);
 }
 
-async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = false } = {}) {
-  const xkiroTimeout = isBatch ? 12000 : 8500;
-  const geminiTimeout = isBatch ? 14000 : 10000;
+async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = false, compact = false } = {}) {
+  const xkiroTimeout = compact ? 5500 : isBatch ? 10500 : 8000;
+  const geminiTimeout = compact ? 6500 : isBatch ? 12000 : 9500;
+  const maxTokens = compact ? 260 : isBatch ? 1100 : 560;
+  const gemOpts = { fastLiteFirst: Boolean(isBatch || compact), maxTokens };
   if (isXkiroActive(cfg)) {
     try {
       const out = await callXkiroJson(
@@ -679,19 +771,20 @@ async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = fals
         cfg.xkiroModel,
         cfg.xkiroBaseUrl,
         temperature,
-        xkiroTimeout
+        xkiroTimeout,
+        maxTokens
       );
       return { ...out, providerLabel: `xkiro (${out.model})` };
     } catch (xkErr) {
       if (cfg.geminiApiKey) {
-        const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout);
+        const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout, gemOpts);
         return { ...out, providerLabel: `gemini (${out.model})` };
       }
       throw xkErr;
     }
   }
   try {
-    const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout);
+    const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout, gemOpts);
     return { ...out, providerLabel: `gemini (${out.model})` };
   } catch (gemErr) {
     if (cfg.xkiroApiKey) {
@@ -701,7 +794,8 @@ async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = fals
         cfg.xkiroModel,
         cfg.xkiroBaseUrl,
         temperature,
-        xkiroTimeout
+        xkiroTimeout,
+        maxTokens
       );
       return { ...out, providerLabel: `xkiro (${out.model})` };
     }
@@ -747,15 +841,19 @@ async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext
       `- Preserve Vietnamese warmth, politeness & locked relationship pronouns naturally in the target language (e.g., "em / anh + ạ" -> in Thai use warm polite particles "คะ/ค่ะ/นะคะ" and "พี่" for "anh", NEVER stiff "ฉัน/คุณ"; in Korean use natural 해요체 / 오빠 when locked to Em-Anh; in English use warm casual tone without stiff phrasing; in Indonesian use "kak/aku/kamu").\n` +
       `- NEVER translate word-for-word awkwardly! Sound 100% like an authentic native speaker of ${targetName} texting.\n` +
       `- Keep emojis, @mentions, and emotional warmth intact.\n` +
-      `- Provide:\n` +
-      `  1. "translatedText": the BEST primary natural version in ${targetName}.\n` +
-      `  2. "altText": a second alternative phrasing (slightly more expressive/playful or shorter) in ${targetName}.\n` +
-      `  3. "backVi": honest Vietnamese back-translation of "translatedText" (respecting locked Vietnamese pronouns!) so the Vietnamese sender can verify 100% what the foreign person will actually understand.\n` +
-      `  4. "detectedLang": ISO 639-1 code of the input text.\n` +
-      `Return strict JSON: {"translatedText": "...", "altText": "...", "backVi": "...", "detectedLang": "..."}\n\n` +
+      (opts.compact
+        ? `Return strict JSON: {"translatedText": "...", "detectedLang": "..."}\n\n`
+        : `- Provide:\n` +
+          `  1. "translatedText": the BEST primary natural version in ${targetName}.\n` +
+          `  2. "altText": a second alternative phrasing (slightly more expressive/playful or shorter) in ${targetName}.\n` +
+          `  3. "backVi": honest Vietnamese back-translation of "translatedText" (respecting locked Vietnamese pronouns!) so the Vietnamese sender can verify 100% what the foreign person will actually understand.\n` +
+          `  4. "detectedLang": ISO 639-1 code of the input text.\n` +
+          `Return strict JSON: {"translatedText": "...", "altText": "...", "backVi": "...", "detectedLang": "..."}\n\n`) +
       `Message:\n"""${text}"""`;
 
-  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.62);
+  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, opts.compact ? 0.45 : 0.62, {
+    compact: Boolean(opts.compact)
+  });
   const translatedText = String(json?.translatedText || "").trim();
   const detectedLang = String(json?.detectedLang || sourceLang || "auto").trim();
   if (!translatedText) {
@@ -771,18 +869,27 @@ async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext
   };
 }
 
-async function translateBatchViaGemini(items, cfg, chatContext = "") {
+async function translateBatchViaGemini(items, cfg, chatContext = "", opts = {}) {
   const glossaryBlock = formatGlossaryBlock(cfg.glossary);
+  const pronounBlock = formatBatchTwoWayPronounBlock(opts.pronounStyle, opts.contactNote);
   const ctxBlock = chatContext
-    ? `Recent chat context ([Them] = incoming speaker, [Me] = Vietnamese user):\n${chatContext}\n\n`
+    ? `Recent chat context ([Them] = chat partner, [Me] = Vietnamese user):\n${chatContext}\n\n`
     : "";
-  const numbered = items.map((it, idx) => `${idx}: ${JSON.stringify(it.text)}`).join("\n");
+  const numbered = items
+    .map((it, idx) => {
+      const roleTag = it.speaker === "me" ? "[Me - sent by user]" : "[Them - received from partner]";
+      return `${idx} ${roleTag}: ${JSON.stringify(it.text)}`;
+    })
+    .join("\n");
   const prompt =
-    `You are an elite multilingual chat translator translating incoming foreign chat bubbles into natural spoken Vietnamese.\n` +
+    `You are an elite multilingual chat translator translating BOTH incoming ([Them]) and outgoing ([Me]) foreign chat bubbles into natural spoken Vietnamese so the Vietnamese user ([Me]) can read the entire 2-way conversation clearly.\n` +
     `${glossaryBlock}` +
+    `${pronounBlock}` +
     `${ctxBlock}` +
-    `For EACH numbered message below, detect its ISO 639-1 language code ("detectedLang") and translate it into natural, fluent spoken Vietnamese ("translatedText", understanding slang like lol, wyd, wkwk, 555, jaja, etc. — never robotic!).\n` +
-    `If a message is already Vietnamese, set "detectedLang": "vi" and repeat it unchanged.\n` +
+    `For EACH numbered message below:\n` +
+    `- Pay attention to whether the bubble belongs to [Them - received from partner] or [Me - sent by user] so Vietnamese pronouns ("anh/em/chị/mình/bạn") match the speaker's direction naturally!\n` +
+    `- Detect its ISO 639-1 language code ("detectedLang") and translate it into natural, fluent spoken Vietnamese ("translatedText", understanding slang like lol, wyd, wkwk, 555, jaja, etc. — never robotic!).\n` +
+    `- If a message is already Vietnamese, set "detectedLang": "vi" and repeat it unchanged.\n` +
     `Return strict JSON: {"items": [{"idx": 0, "detectedLang": "en", "translatedText": "..."}]}\n\n` +
     `Messages:\n${numbered}`;
 
@@ -1166,6 +1273,43 @@ async function translateViaMyMemory(text, sourceLang, targetLang) {
   };
 }
 
+async function translateBatchViaGoogleFast(texts) {
+  if (!texts.length) return [];
+  if (texts.length === 1) {
+    const r = await translateViaGoogle(texts[0], "auto", "vi");
+    return [r];
+  }
+  const SEP = "\n[[#]]\n";
+  const joined = texts.map((t) => String(t || "").replace(/\[\[#\]\]/g, "")).join(SEP);
+  if (joined.length <= 1800) {
+    try {
+      const url =
+        "https://translate.googleapis.com/translate_a/single" +
+        `?client=gtx&sl=auto&tl=vi&dt=t&q=${encodeURIComponent(joined)}`;
+      const res = await fetchWithTimeout(url, { method: "GET" }, 5500);
+      if (res.ok) {
+        const data = await res.json();
+        const segments = Array.isArray(data?.[0]) ? data[0] : [];
+        const fullTranslated = segments
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+          .join("");
+        const parts = fullTranslated.split(/\s*\[\[#\]\]\s*/);
+        const detectedLang = typeof data?.[2] === "string" ? data[2] : "auto";
+        if (parts.length === texts.length && parts.every((p) => p.trim().length > 0)) {
+          return parts.map((p) => ({
+            translatedText: p.trim(),
+            detectedLang,
+            provider: "google"
+          }));
+        }
+      }
+    } catch {
+      // Fallback to parallel per-item GTX calls below
+    }
+  }
+  return Promise.all(texts.map((t) => translateViaGoogle(t, "auto", "vi")));
+}
+
 async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opts = {}) {
   const clean = String(text || "").trim();
   if (!clean) {
@@ -1178,6 +1322,7 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
     Boolean(cfg.useGemini) &&
     hasAnyAiKey(cfg) &&
     opts.preferFast !== true;
+  const isCompact = Boolean(opts.compact);
 
   const mode = shouldUseAi
     ? isXkiroActive(cfg)
@@ -1190,16 +1335,36 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
   const contactNote = shouldUseAi ? String(opts.contactNote || "").trim() : "";
   const glossHash = shouldUseAi ? hashContext(cfg.glossary || "") : "";
   const aiGlossHash = hashContext(cfg.glossary || "");
-  const extraHash = `${hashContext(ctx)}:${glossHash}:${pronounStyle}:${hashContext(contactNote)}`;
+  const extraHash = `${isCompact ? "c" : "f"}:${hashContext(ctx)}:${glossHash}:${pronounStyle}:${hashContext(contactNote)}`;
   const key = getCacheKey(clean, sourceLang, targetLang, mode, tone, extraHash);
 
   const isIncomingAutoVi = (!sourceLang || sourceLang === "auto") && targetLang === "vi";
   const isDefaultPronoun = (!pronounStyle || pronounStyle === "auto") && !contactNote;
+  const canShareOutPhrase = !isIncomingAutoVi && clean.length <= 140 && !contactNote;
+  const outFullPhraseKey = canShareOutPhrase
+    ? getOutgoingPhraseSharedKey(clean, sourceLang, targetLang, mode, tone, pronounStyle, glossHash, false)
+    : "";
+  const outCompactPhraseKey =
+    canShareOutPhrase && isCompact
+      ? getOutgoingPhraseSharedKey(clean, sourceLang, targetLang, mode, tone, pronounStyle, glossHash, true)
+      : "";
 
   if (!opts.bypassCache) {
     const exactHit = getCacheHit(key);
     if (exactHit) {
       return { ok: true, cached: true, ...exactHit };
+    }
+    if (canShareOutPhrase) {
+      const fullPhraseHit = outFullPhraseKey ? getCacheHit(outFullPhraseKey) : null;
+      if (fullPhraseHit) {
+        return { ok: true, cached: true, ...fullPhraseHit };
+      }
+      if (isCompact && outCompactPhraseKey) {
+        const compactPhraseHit = getCacheHit(outCompactPhraseKey);
+        if (compactPhraseHit) {
+          return { ok: true, cached: true, ...compactPhraseHit };
+        }
+      }
     }
     // Unified incoming auto -> vi cache: shares results with batch auto-translate in 0ms!
     if (isIncomingAutoVi && isDefaultPronoun) {
@@ -1230,9 +1395,17 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
       try {
         const aiRes = await translateViaGemini(clean, sourceLang, targetLang, cfg, ctx, {
           pronounStyle,
-          contactNote
+          contactNote,
+          compact: isCompact
         });
         setCache(key, aiRes);
+        if (canShareOutPhrase) {
+          if (!isCompact && outFullPhraseKey) {
+            setCache(outFullPhraseKey, aiRes);
+          } else if (isCompact && outCompactPhraseKey) {
+            setCache(outCompactPhraseKey, aiRes);
+          }
+        }
         if (isIncomingAutoVi && isDefaultPronoun) {
           setCache(getIncomingViSharedKey(clean, true, aiGlossHash), aiRes);
         }
@@ -1288,10 +1461,13 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
   return runPromise;
 }
 
-async function handleBatchAutoTranslate(texts, chatContext = "") {
+async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
   await ensureCacheLoaded();
   const cfg = await getAllConfig();
-  const useAi = Boolean(cfg.useGemini && hasAnyAiKey(cfg) && cfg.aiAutoChat !== false);
+  const preferFast = Boolean(opts.preferFast);
+  const useAi = !preferFast && Boolean(cfg.useGemini && hasAnyAiKey(cfg) && cfg.aiAutoChat !== false);
+  const pronounStyle = String(opts.pronounStyle || "auto").trim().toLowerCase() || "auto";
+  const contactNote = String(opts.contactNote || "").trim();
   const mode = useAi
     ? isXkiroActive(cfg)
       ? `xkiro-batch:${cfg.xkiroModel}`
@@ -1299,31 +1475,47 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
     : "free";
   const glossHash = useAi ? hashContext(cfg.glossary || "") : "";
   const aiGlossHash = hashContext(cfg.glossary || "");
-  const results = new Array(texts.length).fill(null);
+  const normalizedList = Array.isArray(rawItems)
+    ? rawItems.map((item) =>
+        item && typeof item === "object"
+          ? {
+              text: String(item.text || "").trim(),
+              speaker: item.speaker === "me" ? "me" : "them"
+            }
+          : { text: String(item || "").trim(), speaker: "them" }
+      )
+    : [];
+  const results = new Array(normalizedList.length).fill(null);
 
   const uniqueMisses = [];
-  const textToMiss = new Map();
+  const sigToMiss = new Map();
 
-  for (let i = 0; i < texts.length; i++) {
-    const clean = String(texts[i] || "").trim();
+  for (let i = 0; i < normalizedList.length; i++) {
+    const { text: clean, speaker } = normalizedList[i];
     if (!clean) continue;
 
-    const sharedKey = getIncomingViSharedKey(clean, useAi, glossHash);
-    const legacyKey = getCacheKey(clean, "auto", "vi", mode, "std", glossHash);
+    const sharedKey = getBubbleViSharedKey(clean, speaker, pronounStyle, useAi, glossHash);
+    const legacyKey =
+      speaker === "them" && pronounStyle === "auto"
+        ? getCacheKey(clean, "auto", "vi", mode, "std", glossHash)
+        : "";
     const hit =
       getCacheHit(sharedKey) ||
-      (!useAi ? getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash)) : null) ||
-      getCacheHit(legacyKey);
+      (!useAi
+        ? getCacheHit(getBubbleViSharedKey(clean, speaker, pronounStyle, true, aiGlossHash))
+        : null) ||
+      (legacyKey ? getCacheHit(legacyKey) : null);
 
     if (hit) {
       results[i] = { ok: true, cached: true, ...hit };
       continue;
     }
-    if (textToMiss.has(clean)) {
-      textToMiss.get(clean).indices.push(i);
+    const dedupSig = `${speaker}|${clean}`;
+    if (sigToMiss.has(dedupSig)) {
+      sigToMiss.get(dedupSig).indices.push(i);
     } else {
-      const entry = { indices: [i], text: clean, sharedKey, legacyKey };
-      textToMiss.set(clean, entry);
+      const entry = { indices: [i], text: clean, speaker, sharedKey, legacyKey };
+      sigToMiss.set(dedupSig, entry);
       uniqueMisses.push(entry);
     }
   }
@@ -1335,16 +1527,17 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
   if (useAi) {
     try {
       const batchMap = await translateBatchViaGemini(
-        uniqueMisses.map((m) => ({ text: m.text })),
+        uniqueMisses.map((m) => ({ text: m.text, speaker: m.speaker })),
         cfg,
-        chatContext
+        chatContext,
+        { pronounStyle, contactNote }
       );
       for (let j = 0; j < uniqueMisses.length; j++) {
         const m = uniqueMisses[j];
         const hit = batchMap.get(j);
         if (hit && hit.translatedText) {
           setCache(m.sharedKey, hit);
-          setCache(m.legacyKey, hit);
+          if (m.legacyKey) setCache(m.legacyKey, hit);
           for (const idx of m.indices) {
             results[idx] = { ok: true, ...hit };
           }
@@ -1355,18 +1548,30 @@ async function handleBatchAutoTranslate(texts, chatContext = "") {
     }
   }
 
-  for (const m of uniqueMisses) {
-    if (results[m.indices[0]]) continue;
+  const remaining = uniqueMisses.filter((m) => !results[m.indices[0]]);
+  if (remaining.length) {
     try {
-      const gRes = await translateViaGoogle(m.text, "auto", "vi");
-      setCache(getIncomingViSharedKey(m.text, false, ""), gRes);
-      setCache(getCacheKey(m.text, "auto", "vi", "free", "std", ""), gRes);
-      for (const idx of m.indices) {
-        results[idx] = { ok: true, ...gRes };
+      const fastList = await translateBatchViaGoogleFast(remaining.map((m) => m.text));
+      for (let k = 0; k < remaining.length; k++) {
+        const m = remaining[k];
+        const gRes = fastList[k];
+        if (gRes && gRes.translatedText) {
+          setCache(getBubbleViSharedKey(m.text, m.speaker, pronounStyle, false, ""), gRes);
+          if (m.speaker === "them" && pronounStyle === "auto") {
+            setCache(getCacheKey(m.text, "auto", "vi", "free", "std", ""), gRes);
+          }
+          for (const idx of m.indices) {
+            results[idx] = { ok: true, ...gRes };
+          }
+        }
       }
     } catch (err) {
-      for (const idx of m.indices) {
-        results[idx] = { ok: false, error: String(err?.message || err) };
+      for (const m of remaining) {
+        for (const idx of m.indices) {
+          if (!results[idx]) {
+            results[idx] = { ok: false, error: String(err?.message || err) };
+          }
+        }
       }
     }
   }
@@ -1633,6 +1838,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "TRANSLATE") {
     handleTranslate(msg.text, msg.sourceLang || "auto", msg.targetLang || "vi", {
       preferFast: Boolean(msg.preferFast),
+      compact: Boolean(msg.compact),
       chatContext: msg.chatContext || "",
       pronounStyle: msg.pronounStyle || "auto",
       contactNote: msg.contactNote || "",
@@ -1644,7 +1850,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "BATCH_AUTO_TRANSLATE") {
-    handleBatchAutoTranslate(Array.isArray(msg.texts) ? msg.texts : [], msg.chatContext || "")
+    const rawList = Array.isArray(msg.items)
+      ? msg.items
+      : Array.isArray(msg.texts)
+        ? msg.texts
+        : [];
+    handleBatchAutoTranslate(rawList, msg.chatContext || "", {
+      preferFast: Boolean(msg.preferFast),
+      pronounStyle: msg.pronounStyle || "auto",
+      contactNote: msg.contactNote || ""
+    })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;
