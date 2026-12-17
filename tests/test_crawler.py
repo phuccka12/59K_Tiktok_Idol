@@ -1173,3 +1173,145 @@ def test_whale_ai_insight_storage_and_behavioral_profiler(tmp_path: Path) -> Non
         assert reloaded["ai_insight"]["opening_hook"] == generated["opening_hook"]
     finally:
         st.close()
+
+
+def test_room_filtering_across_leads_users_and_rooms_list(tmp_path: Path) -> None:
+    db_path = tmp_path / "room_filter_test.db"
+    st = ProfileStorage(db_path)
+    try:
+        st.upsert(
+            UserProfile(
+                user_id="u_alpha",
+                username="alpha_whale",
+                nickname="Alpha",
+                gifter_level=30,
+                nationality_status="foreign_confirmed",
+                detected_country="US",
+                idol_username="star.e.101",
+            )
+        )
+        st.upsert(
+            UserProfile(
+                user_id="u_beta",
+                username="beta_whale",
+                nickname="Beta",
+                gifter_level=32,
+                nationality_status="foreign_confirmed",
+                detected_country="JP",
+                idol_username="crystalgirlslive",
+            )
+        )
+        st.record_gift(
+            user_id="u_alpha",
+            username="alpha_whale",
+            nickname="Alpha",
+            profile_url="https://www.tiktok.com/@alpha_whale",
+            gifter_level=30,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            idol_username="star.e.101",
+            gift_id=1,
+            gift_name="Galaxy",
+            repeat_count=1,
+            unit_coins=1000,
+            total_coins=1000,
+            sent_at="2026-12-17T09:00:00+07:00",
+        )
+        st.record_gift(
+            user_id="u_beta",
+            username="beta_whale",
+            nickname="Beta",
+            profile_url="https://www.tiktok.com/@beta_whale",
+            gifter_level=32,
+            nationality_status="foreign_confirmed",
+            detected_country="JP",
+            idol_username="crystalgirlslive",
+            gift_id=2,
+            gift_name="Galaxy",
+            repeat_count=2,
+            unit_coins=1000,
+            total_coins=2000,
+            sent_at="2026-12-17T09:05:00+07:00",
+        )
+        st.update_crm("u_alpha", contacted=True, note="VIP room star", actor="admin", username="alpha_whale")
+        st.update_crm("u_beta", contacted=True, note="VIP room crystal", actor="admin", username="beta_whale")
+
+        rooms = st.list_all_rooms(active_idols=["star.e.101"], pool_idols=["star.e.101", "crystalgirlslive"])
+        assert rooms[0]["idol_username"] == "star.e.101"
+        assert rooms[0]["is_live"] is True
+        assert rooms[0]["total_coins"] == 1000
+
+        leads_star = st.fetch_potential_leads(period="all", region_mode="foreign_strict", idol_username="@star.e.101")
+        assert [x["username"] for x in leads_star] == ["alpha_whale"]
+
+        users_crystal = st.fetch_users(idol_username="crystalgirlslive")
+        assert [x["username"] for x in users_crystal] == ["beta_whale"]
+
+        crm_star = st.fetch_contacted_history(idol_username="star.e.101")
+        assert [x["username"] for x in crm_star] == ["alpha_whale"]
+    finally:
+        st.close()
+
+
+def test_crawler_solo_yield_and_resume(tmp_path: Path) -> None:
+    import asyncio
+    from src.crawler import CrawlConfig, TikTokLiveLevelCrawler
+
+    cfg = CrawlConfig(
+        idols=["star.e.101"],
+        output_dir=tmp_path,
+        db_name="solo_yield.db",
+    )
+    crawler = TikTokLiveLevelCrawler(config=cfg)
+    try:
+        assert crawler.is_idol_connected("@star.e.101") is False
+        asyncio.run(crawler.yield_idol_for_solo("@star.e.101"))
+        assert "star.e.101" in crawler._idol_cooldown_until
+        crawler.resume_idol_after_solo("https://www.tiktok.com/@star.e.101/live")
+        assert "star.e.101" not in crawler._idol_cooldown_until
+    finally:
+        crawler.storage.close()
+
+
+def test_live_radar_snapshots_and_api_extraction() -> None:
+    from src.crawler import (
+        _extract_snapshot_from_room_api,
+        get_live_room_snapshots,
+        update_live_room_snapshot,
+    )
+
+    sample_api_payload = {
+        "user": {
+            "uniqueId": "XD_Elixa",
+            "nickname": "XD Elixa Official 🇹🇭",
+            "signature": "Thai girl group dance live",
+            "avatarThumb": "https://p16-sign-sg.tiktokcdn.com/avt.webp",
+            "roomId": "772000111222333",
+        },
+        "stats": {
+            "followerCount": 48200,
+        },
+        "liveRoom": {
+            "status": 2,
+            "title": "DANCE MENU LIVE 🔥",
+            "startTime": 1765950000,
+            "liveRoomStats": {
+                "userCount": 725,
+                "enterCount": 19400,
+            },
+        },
+    }
+    snap = _extract_snapshot_from_room_api("XD_Elixa", sample_api_payload)
+    assert snap["username"] == "xd_elixa"
+    assert snap["is_live"] is True
+    assert snap["viewer_count"] == 725
+    assert snap["enter_count"] == 19400
+    assert snap["follower_count"] == 48200
+    assert snap["room_id"] == 772000111222333
+    assert snap["detected_country"] == "TH"
+
+    stored = update_live_room_snapshot("XD_Elixa", {"viewer_count": 810})
+    assert stored["viewer_count"] == 810
+    all_snaps = get_live_room_snapshots()
+    assert all_snaps["xd_elixa"]["viewer_count"] == 810
+

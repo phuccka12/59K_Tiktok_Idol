@@ -101,7 +101,25 @@ export async function launchVipOutreach(
 export function installChatTransStudioListener(onSynced?: () => void): () => void {
   const handler = async (ev: MessageEvent) => {
     const data = ev.data;
-    if (!data || data.source !== "CHATTRANS_EXTENSION" || data.type !== "APPLY_CRM_UPDATE") {
+    if (!data || data.source !== "CHATTRANS_EXTENSION") {
+      return;
+    }
+    if (data.type === "INGEST_RADAR_ROOMS") {
+      const rooms = Array.isArray(data.rooms) ? data.rooms : [];
+      const rawText = typeof data.rawText === "string" ? data.rawText : "";
+      if (!rooms.length && !rawText) return;
+      try {
+        await apiFetch("/api/radar/ingest", {
+          method: "POST",
+          body: JSON.stringify({ rooms, raw_text: rawText, probe_now: true }),
+        });
+        window.dispatchEvent(new CustomEvent("tt-studio-radar-updated"));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (data.type !== "APPLY_CRM_UPDATE") {
       return;
     }
     const p = data.payload || {};

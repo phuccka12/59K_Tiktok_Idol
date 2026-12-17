@@ -22,8 +22,14 @@ from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel
 
 from src.auth import AuthError, AuthStorage
-from src.crawler import CrawlConfig, TikTokLiveLevelCrawler
-from src.discoverer import DiscoveredLiveRoom, save_discovered_to_idols_file
+from src.crawler import (
+    CrawlConfig,
+    TikTokLiveLevelCrawler,
+    get_live_room_snapshots,
+    probe_tiktok_live_room,
+    update_live_room_snapshot,
+)
+from src.discoverer import DiscoveredLiveRoom, discover_live_rooms, save_discovered_to_idols_file
 from src.enricher import PublicProfileEnricher
 from src.extractor import normalize_tiktok_username
 from src.models import EXPORT_COLUMNS, UserProfile, utc_now_iso
@@ -376,6 +382,374 @@ class CrawlerManager:
 manager = CrawlerManager()
 
 
+class SoloCrawlStartRequest(BaseModel):
+    link: str
+    min_level: int = 18
+    max_level: int = 50
+    region_mode: str = "foreign_strict"
+    verified_public_only: bool = True
+    retry_offline_seconds: int = 20
+    save_to_pool: bool = False
+
+
+class SoloSavePoolRequest(BaseModel):
+    idol: str = ""
+
+
+class SoloRoomManager:
+    """Bộ quản lý Crawl Riêng Từng Phòng Lẻ độc lập — không ghi đè idols.txt và không làm gián đoạn bể 24/7."""
+
+    def __init__(self) -> None:
+        self.crawler: Optional[TikTokLiveLevelCrawler] = None
+        self.task: Optional[asyncio.Task] = None
+        self.logs: deque[str] = deque(maxlen=180)
+        self.last_error: str = ""
+        self.started_at: str = ""
+        self.idol_username: str = ""
+        self.config_meta: dict = {
+            "min_level": 18,
+            "max_level": 50,
+            "region_mode": "foreign_strict",
+            "verified_public_only": True,
+        }
+
+    @property
+    def is_running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def push_log(self, line: str) -> None:
+        self.logs.append(line)
+        manager.publish_event("solo_log", {"idol": self.idol_username, "line": line})
+
+    def on_event(self, event_type: str, payload: dict) -> None:
+        if event_type == "log":
+            return
+        manager.publish_event(f"solo_{event_type}", payload)
+        manager.publish_event(event_type, payload)
+
+    async def stop(self) -> None:
+        prev_idol = self.idol_username
+        if self.crawler is not None:
+            self.crawler.request_stop()
+        if self.task is not None and not self.task.done():
+            try:
+                await asyncio.wait_for(self.task, timeout=10.0)
+            except asyncio.TimeoutError:
+                self.task.cancel()
+        if prev_idol and manager.is_running and manager.crawler is not None:
+            manager.crawler.resume_idol_after_solo(prev_idol)
+
+    async def start(self, req: SoloCrawlStartRequest) -> str:
+        parsed = _parse_links_blob(req.link)
+        if not parsed:
+            raise HTTPException(
+                status_code=400,
+                detail="Vui lòng dán link TikTok LIVE hoặc @username phòng hợp lệ (VD: https://www.tiktok.com/@star.e.101/live).",
+            )
+        if req.min_level > req.max_level:
+            raise HTTPException(status_code=400, detail="Cấp tối thiểu không được lớn hơn cấp tối đa.")
+
+        target_idol = parsed[0]
+
+        # Tự động dừng phòng lẻ cũ nếu đang chạy để chuyển phòng chỉ bằng 1 click!
+        if self.is_running:
+            await self.stop()
+
+        # Tạm nhường phòng này từ bể 24/7 (nếu đang mở trùng) để tránh 2 kết nối trùng lặp
+        if manager.is_running and manager.crawler is not None:
+            await manager.crawler.yield_idol_for_solo(target_idol)
+
+        if req.save_to_pool:
+            manager.add_links(f"@{target_idol}")
+
+        api_key = os.getenv("SIGN_API_KEY", "").strip()
+        cfg = CrawlConfig(
+            idols=[target_idol],
+            min_level=req.min_level,
+            max_level=req.max_level,
+            output_dir=OUTPUT_DIR,
+            db_name=manager.get_db_path().name,
+            sign_api_key=api_key or None,
+            enrich_profile=True,
+            auto_pk=False,
+            max_rooms=1,
+            region_mode=req.region_mode,
+            public_only=req.verified_public_only,
+            verified_public_only=req.verified_public_only,
+            watch_clipboard=False,
+            idols_file=None,
+            continuous_rotate=False,
+            retry_offline_seconds=max(0, min(req.retry_offline_seconds, 120)),
+        )
+
+        self.idol_username = target_idol
+        self.logs.clear()
+        self.last_error = ""
+        self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.config_meta = {
+            "min_level": req.min_level,
+            "max_level": req.max_level,
+            "region_mode": req.region_mode,
+            "verified_public_only": req.verified_public_only,
+        }
+
+        self.crawler = TikTokLiveLevelCrawler(
+            config=cfg,
+            log_sink=self.push_log,
+            event_sink=self.on_event,
+        )
+        self.push_log(
+            f"[{datetime.now().strftime('%H:%M:%S')}] 🎯 Bắt đầu crawl riêng phòng @{target_idol} "
+            f"(Lv.{req.min_level}–{req.max_level}, {req.region_mode}, công khai={req.verified_public_only})"
+        )
+
+        async def _solo_runner() -> None:
+            assert self.crawler is not None
+            try:
+                await self.crawler.run()
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.push_log(f"[{datetime.now().strftime('%H:%M:%S')}] [LỖI PHÒNG LẺ] {self.last_error}")
+            finally:
+                self.push_log(f"[{datetime.now().strftime('%H:%M:%S')}] Phiên crawl riêng @{target_idol} đã dừng.")
+                if manager.is_running and manager.crawler is not None:
+                    manager.crawler.resume_idol_after_solo(target_idol)
+
+        self.task = asyncio.create_task(_solo_runner())
+        return target_idol
+
+
+solo_manager = SoloRoomManager()
+DISCOVERED_IDOLS_FILE = OUTPUT_DIR / "discovered_idols.txt"
+
+
+class RadarScanRequest(BaseModel):
+    scope: str = "smart"  # smart | pool | pk_discovered | all
+    limit: int = 45
+    extra_links: str = ""
+
+
+class RadarBrowserDiscoverRequest(BaseModel):
+    target_count: int = 20
+    keyword: str = ""
+    foreign_only: bool = True
+    auto_add_to_pool: bool = False
+
+
+class RadarIngestRequest(BaseModel):
+    links: str = ""
+    rooms: list[dict] = []
+    probe_now: bool = True
+
+
+class RadarSyncPoolRequest(BaseModel):
+    min_viewers: int = 20
+    max_add: int = 12
+    drop_dead_zero_coins: bool = False
+
+
+def _append_discovered_usernames(usernames: list[str]) -> int:
+    DISCOVERED_IDOLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    existing: set[str] = set()
+    if DISCOVERED_IDOLS_FILE.exists():
+        for line in DISCOVERED_IDOLS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            u = normalize_tiktok_username(line)
+            if u:
+                existing.add(u.lower())
+    added = 0
+    with DISCOVERED_IDOLS_FILE.open("a", encoding="utf-8") as f:
+        for raw in usernames:
+            u = normalize_tiktok_username(raw)
+            if u and u.lower() not in existing:
+                existing.add(u.lower())
+                f.write(f"@{u}\n")
+                added += 1
+    return added
+
+
+class LiveRadarManager:
+    """Bộ quét Radar phát hiện link đang LIVE + đo số người xem trực tiếp (viewer_count) & tự săn link mới."""
+
+    def __init__(self) -> None:
+        self.task: Optional[asyncio.Task] = None
+        self.scan_mode: str = ""
+        self.done: int = 0
+        self.total: int = 0
+        self.live_found: int = 0
+        self.last_message: str = ""
+        self.room_sources: dict[str, str] = {}
+
+    @property
+    def is_scanning(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def build_candidates(self, scope: str = "smart", limit: int = 45, extra_links: str = "") -> list[str]:
+        pool_list = _parse_links_blob(_read_idols_file_text())
+        for u in pool_list:
+            self.room_sources.setdefault(u.lower(), "pool")
+
+        pk_list: list[str] = []
+        if DISCOVERED_IDOLS_FILE.exists():
+            lines = DISCOVERED_IDOLS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+            # Ưu tiên các idol PK mới phát hiện gần nhất (cuối file) lên trước!
+            for line in reversed(lines):
+                u = normalize_tiktok_username(line)
+                if u:
+                    pk_list.append(u)
+                    self.room_sources.setdefault(u.lower(), "pk_discovered")
+
+        extra_list = _parse_links_blob(extra_links)
+        if extra_list:
+            _append_discovered_usernames(extra_list)
+            for u in extra_list:
+                self.room_sources[u.lower()] = "manual"
+
+        st = _open_storage()
+        try:
+            hist_rooms = [r["idol_username"] for r in st.list_all_rooms()[:80]]
+        finally:
+            st.close()
+        for u in hist_rooms:
+            self.room_sources.setdefault(u.lower(), "history")
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _push_many(items: list[str]) -> None:
+            for item in items:
+                k = item.lower()
+                if k not in seen:
+                    seen.add(k)
+                    ordered.append(item)
+
+        sc = (scope or "smart").lower()
+        if sc == "pool":
+            _push_many(extra_list)
+            _push_many(pool_list)
+        elif sc == "pk_discovered":
+            _push_many(extra_list)
+            _push_many(pk_list)
+        elif sc == "all":
+            _push_many(extra_list)
+            _push_many(pool_list)
+            _push_many(pk_list)
+            _push_many(hist_rooms)
+        else:
+            # Smart: link vừa dán + toàn bộ bể 24/7 + 35 đối thủ PK mới nhất + top phòng nổ xu lịch sử
+            _push_many(extra_list)
+            _push_many(pool_list)
+            _push_many(pk_list[:35])
+            _push_many(hist_rooms[:25])
+
+        cap = max(1, min(limit, 160))
+        return ordered[:cap]
+
+    def start_api_scan(self, req: RadarScanRequest) -> dict:
+        if self.is_scanning:
+            return self.status_dict()
+        targets = self.build_candidates(scope=req.scope, limit=req.limit, extra_links=req.extra_links)
+        self.scan_mode = "api_probe"
+        self.done = 0
+        self.total = len(targets)
+        self.live_found = 0
+        self.last_message = f"Đang dò trực tiếp {len(targets)} kênh để lấy số người xem..."
+
+        async def _runner() -> None:
+            try:
+                for u in targets:
+                    snap = await probe_tiktok_live_room(u)
+                    self.done += 1
+                    if snap.get("is_live"):
+                        self.live_found += 1
+                    vc = int(snap.get("viewer_count") or 0)
+                    if snap.get("is_live"):
+                        self.last_message = f"🟢 @{u} đang LIVE ({vc:,} người xem) — đã quét {self.done}/{self.total}"
+                    else:
+                        self.last_message = f"Đã kiểm tra {self.done}/{self.total} kênh (phát hiện {self.live_found} phòng đang LIVE)"
+                self.last_message = f"✅ Quét xong {self.done} kênh → tìm thấy {self.live_found} phòng đang LIVE!"
+            except Exception as exc:
+                self.last_message = f"⚠ Quét Radar dừng: {type(exc).__name__}: {exc}"
+
+        self.task = asyncio.create_task(_runner())
+        return self.status_dict()
+
+    def start_browser_discovery(self, req: RadarBrowserDiscoverRequest) -> dict:
+        if self.is_scanning:
+            return self.status_dict()
+        kw = req.keyword.strip()
+        start_url = (
+            f"https://www.tiktok.com/search/live?q={kw}"
+            if kw
+            else "https://www.tiktok.com/live"
+        )
+        self.scan_mode = "browser_feed"
+        self.done = 0
+        self.total = max(5, min(req.target_count, 50))
+        self.live_found = 0
+        self.last_message = f"🌐 Đang mở Chrome trên máy chủ tại {start_url} để săn phòng đông người xem..."
+
+        async def _browser_runner() -> None:
+            try:
+                found_rooms = await discover_live_rooms(
+                    target_count=self.total,
+                    start_url=start_url,
+                    scroll_rounds=10,
+                    timeout_seconds=75,
+                    foreign_idols_only=req.foreign_only,
+                    profile_dir=BASE_DIR / ".browser_profile",
+                )
+                usernames = [r.username for r in found_rooms if r.username]
+                if usernames:
+                    _append_discovered_usernames(usernames)
+                for r in found_rooms:
+                    k = r.username.lower()
+                    self.room_sources[k] = "browser_feed"
+                    update_live_room_snapshot(
+                        r.username,
+                        {
+                            "nickname": r.nickname,
+                            "title": r.title,
+                            "is_live": True,
+                            "viewer_count": r.viewer_count if r.viewer_count is not None else 0,
+                            "room_id": r.room_id,
+                            "nationality_status": r.nationality_status,
+                        },
+                    )
+                # Quét bổ sung viewer_count qua API cho các phòng từ DOM chưa có số người xem
+                missing_vc = [r.username for r in found_rooms if not r.viewer_count]
+                for u in missing_vc[:20]:
+                    await probe_tiktok_live_room(u)
+
+                if req.auto_add_to_pool and usernames:
+                    manager.add_links("\n".join(f"https://www.tiktok.com/@{u}/live" for u in usernames))
+
+                self.done = len(found_rooms)
+                self.live_found = len(found_rooms)
+                self.last_message = (
+                    f"✅ Săn trình duyệt hoàn tất: gom được {len(found_rooms)} phòng đang LIVE mới!"
+                    if found_rooms
+                    else "⚠ Chưa bắt được phòng từ Feed — nếu cửa sổ Chrome hiện đăng nhập TikTok, hãy đăng nhập 1 lần để lần sau tự chạy mượt!"
+                )
+            except Exception as exc:
+                self.last_message = f"❌ Lỗi mở trình duyệt săn LIVE: {type(exc).__name__}: {exc}"
+
+        self.task = asyncio.create_task(_browser_runner())
+        return self.status_dict()
+
+    def status_dict(self) -> dict:
+        return {
+            "scanning": self.is_scanning,
+            "scan_mode": self.scan_mode,
+            "done": self.done,
+            "total": self.total,
+            "live_found": self.live_found,
+            "last_message": self.last_message,
+        }
+
+
+radar_manager = LiveRadarManager()
+
+
 def _parse_links_blob(blob: str) -> list[str]:
     """Đọc mọi link / @username người dùng dán vào (tự sửa lỗi gõ như 'lhttps://')."""
     if not blob:
@@ -470,6 +844,13 @@ _OPERATOR_PATHS = {
     "/api/add-links",
     "/api/idols/optimize",
     "/api/enrich-gifters",
+    "/api/solo/start",
+    "/api/solo/stop",
+    "/api/solo/save-to-pool",
+    "/api/radar/scan",
+    "/api/radar/discover-browser",
+    "/api/radar/ingest",
+    "/api/radar/sync-top-to-pool",
 }
 
 
@@ -876,6 +1257,7 @@ async def get_state(request: Request, include_logs: bool = Query(default=True)) 
         "running": manager.is_running,
         "started_at": manager.started_at,
         "active_idols": manager.crawler.active_idols if manager.crawler and manager.is_running else [],
+        "active_room_viewers": manager.crawler.active_room_viewers if manager.crawler and manager.is_running else {},
         "pool_size": manager.crawler.pool_size if manager.crawler and manager.is_running else 0,
         "stats": live_stats,
         "logs": list(manager.logs) if include_logs else [],
@@ -907,6 +1289,294 @@ async def add_links(req: AddLinksRequest) -> dict:
 async def stop_crawl() -> dict:
     await manager.stop()
     return {"ok": True}
+
+
+@app.get("/api/solo/state")
+async def get_solo_state(
+    idol: str = Query(default=""),
+    region_mode: str = Query(default=""),
+    include_logs: bool = Query(default=True),
+) -> dict:
+    target = (normalize_tiktok_username(idol) if idol.strip() else "") or solo_manager.idol_username
+    pool_set: set[str] = set()
+    if IDOLS_FILE.exists():
+        for line in IDOLS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            u = normalize_tiktok_username(line)
+            if u:
+                pool_set.add(u.lower())
+
+    is_running = solo_manager.is_running
+    active_idol = solo_manager.idol_username
+    is_same_active = bool(target and active_idol and target.lower() == active_idol.lower())
+    is_connected = bool(
+        is_running
+        and is_same_active
+        and solo_manager.crawler is not None
+        and solo_manager.crawler.is_idol_connected(active_idol)
+    )
+    if not is_connected and target and manager.is_running and manager.crawler is not None:
+        is_connected = manager.crawler.is_idol_connected(target)
+
+    c_obj = solo_manager.crawler
+    session_stats = {
+        "total_events": c_obj.stats.total_events if c_obj else 0,
+        "seen_users": len(c_obj.stats.seen_user_ids) if c_obj else 0,
+        "matched_new": c_obj.stats.matched_new_count if c_obj else 0,
+        "gift_drops": c_obj.stats.total_gift_drops if c_obj else 0,
+        "total_gift_coins": c_obj.stats.total_gift_coins if c_obj else 0,
+    }
+
+    room_data: dict = {
+        "total_room_coins": 0,
+        "top_gifters": [],
+        "recent_gifts": [],
+        "room_supporters": [],
+        "caught_users": [],
+    }
+    if target:
+        st = _open_storage()
+        try:
+            reg_mode = (region_mode.strip() or str(solo_manager.config_meta.get("region_mode") or "all"))
+            top_g = st.fetch_top_gifters(limit=60, idol_username=target, region_mode=reg_mode)
+            rec_g = st.fetch_recent_gifts(limit=80, idol_username=target, region_mode=reg_mode)
+            sup_g = st.fetch_room_supporters(limit=60, idol_username=target, region_mode=reg_mode)
+            usr_g = st.fetch_users(idol_username=target, region_mode=reg_mode, sort_by="newest", limit=80)
+            coin_row = st._conn.execute(
+                "SELECT COALESCE(SUM(total_coins), 0) AS c FROM gifts WHERE LOWER(idol_username) = ?",
+                (target.lower(),),
+            ).fetchone()
+            room_data = {
+                "total_room_coins": int(coin_row["c"] or 0) if coin_row else 0,
+                "top_gifters": top_g,
+                "recent_gifts": rec_g,
+                "room_supporters": sup_g,
+                "caught_users": usr_g,
+            }
+        finally:
+            st.close()
+
+    return {
+        "running": is_running,
+        "idol_username": active_idol,
+        "viewing_idol": target,
+        "is_connected": is_connected,
+        "in_pool": bool(target and target.lower() in pool_set),
+        "started_at": solo_manager.started_at,
+        "config": solo_manager.config_meta,
+        "last_error": solo_manager.last_error,
+        "session_stats": session_stats,
+        "logs": list(solo_manager.logs) if include_logs else [],
+        "room_data": room_data,
+    }
+
+
+@app.post("/api/solo/start")
+async def start_solo_crawl(req: SoloCrawlStartRequest) -> dict:
+    idol = await solo_manager.start(req)
+    return {"ok": True, "idol_username": idol}
+
+
+@app.post("/api/solo/stop")
+async def stop_solo_crawl() -> dict:
+    await solo_manager.stop()
+    return {"ok": True}
+
+
+@app.post("/api/solo/save-to-pool")
+async def save_solo_room_to_pool(req: SoloSavePoolRequest) -> dict:
+    target = normalize_tiktok_username(req.idol) or solo_manager.idol_username
+    if not target:
+        raise HTTPException(status_code=400, detail="Chưa có tên phòng để lưu vào danh sách 24/7.")
+    added = manager.add_links(f"https://www.tiktok.com/@{target}/live")
+    return {"ok": True, "idol_username": target, "added": added}
+
+
+@app.get("/api/radar/state")
+async def get_radar_state() -> dict:
+    pool_list = _parse_links_blob(_read_idols_file_text())
+    pool_set = {u.lower() for u in pool_list}
+
+    pk_set: set[str] = set()
+    if DISCOVERED_IDOLS_FILE.exists():
+        for line in DISCOVERED_IDOLS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            u = normalize_tiktok_username(line)
+            if u:
+                pk_set.add(u.lower())
+
+    active_247 = {u.lower() for u in (manager.crawler.active_idols if manager.is_running and manager.crawler else [])}
+    active_viewers = manager.crawler.active_room_viewers if manager.is_running and manager.crawler else {}
+    solo_active = solo_manager.idol_username.lower() if solo_manager.is_running and solo_manager.idol_username else ""
+
+    st = _open_storage()
+    try:
+        db_rooms = {r["idol_username"].lower(): r for r in st.list_all_rooms(active_idols=list(active_247), pool_idols=pool_list)}
+    finally:
+        st.close()
+
+    snapshots = get_live_room_snapshots()
+    all_keys = set(pool_set) | set(pk_set) | set(db_rooms.keys()) | set(snapshots.keys())
+
+    merged_rooms: list[dict] = []
+    for k in all_keys:
+        if not k:
+            continue
+        db_r = db_rooms.get(k) or {}
+        snap = snapshots.get(k) or {}
+        is_crawling = (k in active_247) or (k == solo_active)
+        is_live = bool(snap.get("is_live")) or is_crawling
+        vc = int(active_viewers.get(k) or snap.get("viewer_count") or 0)
+        if not is_live:
+            vc = 0
+
+        src = radar_manager.room_sources.get(k) or (
+            "pool" if k in pool_set else ("pk_discovered" if k in pk_set else "history")
+        )
+        merged_rooms.append(
+            {
+                "username": k,
+                "nickname": str(snap.get("nickname") or ""),
+                "title": str(snap.get("title") or ""),
+                "avatar_url": str(snap.get("avatar_url") or ""),
+                "url": f"https://www.tiktok.com/@{k}/live",
+                "is_live": is_live,
+                "is_crawling": is_crawling,
+                "in_pool": k in pool_set,
+                "source": src,
+                "viewer_count": vc,
+                "enter_count": int(snap.get("enter_count") or 0),
+                "follower_count": snap.get("follower_count"),
+                "total_coins": int(db_r.get("total_coins") or 0),
+                "unique_gifters": int(db_r.get("unique_gifters") or 0),
+                "user_count": int(db_r.get("user_count") or 0),
+                "nationality_status": str(snap.get("nationality_status") or "unknown"),
+                "detected_country": str(snap.get("detected_country") or ""),
+                "checked_at": str(snap.get("checked_at") or ""),
+            }
+        )
+
+    merged_rooms.sort(
+        key=lambda x: (
+            1 if x["is_live"] else 0,
+            x["viewer_count"],
+            x["enter_count"],
+            x["total_coins"],
+        ),
+        reverse=True,
+    )
+
+    live_count = sum(1 for r in merged_rooms if r["is_live"])
+    return {
+        "status": radar_manager.status_dict(),
+        "summary": {
+            "total_known": len(merged_rooms),
+            "pool_count": len(pool_set),
+            "pk_discovered_count": len(pk_set - pool_set),
+            "live_now_count": live_count,
+        },
+        "rooms": merged_rooms[:250],
+    }
+
+
+@app.post("/api/radar/scan")
+async def start_radar_scan(req: RadarScanRequest) -> dict:
+    st = radar_manager.start_api_scan(req)
+    return {"ok": True, "status": st}
+
+
+@app.post("/api/radar/discover-browser")
+async def start_radar_browser_discover(req: RadarBrowserDiscoverRequest) -> dict:
+    st = radar_manager.start_browser_discovery(req)
+    return {"ok": True, "status": st}
+
+
+@app.post("/api/radar/ingest")
+async def ingest_radar_rooms(req: RadarIngestRequest) -> dict:
+    usernames: list[str] = _parse_links_blob(req.links)
+    for item in req.rooms:
+        if not isinstance(item, dict):
+            continue
+        u = normalize_tiktok_username(str(item.get("username") or item.get("url") or ""))
+        if not u:
+            continue
+        usernames.append(u)
+        radar_manager.room_sources[u.lower()] = "extension"
+        vc_raw = item.get("viewer_count")
+        vc = int(vc_raw) if isinstance(vc_raw, (int, float)) and vc_raw >= 0 else None
+        update_live_room_snapshot(
+            u,
+            {
+                "nickname": str(item.get("nickname") or ""),
+                "title": str(item.get("title") or ""),
+                "is_live": True,
+                "viewer_count": vc if vc is not None else 0,
+            },
+        )
+    added_disc = _append_discovered_usernames(usernames)
+    if req.probe_now and usernames and not radar_manager.is_scanning:
+        radar_manager.start_api_scan(
+            RadarScanRequest(scope="pool", limit=min(40, len(usernames) + 5), extra_links="\n".join(usernames))
+        )
+    return {"ok": True, "received": len(set(u.lower() for u in usernames)), "new_discovered": added_disc}
+
+
+@app.post("/api/radar/sync-top-to-pool")
+async def sync_top_live_rooms_to_pool(req: RadarSyncPoolRequest) -> dict:
+    snapshots = get_live_room_snapshots()
+    pool_list = _parse_links_blob(_read_idols_file_text())
+    pool_set = {u.lower() for u in pool_list}
+
+    st = _open_storage()
+    try:
+        scores = st.get_idol_performance_scores()
+    finally:
+        st.close()
+
+    candidates: list[tuple[int, str]] = []
+    for k, snap in snapshots.items():
+        if not snap.get("is_live"):
+            continue
+        if snap.get("nationality_status") == "vietnamese":
+            continue
+        vc = int(snap.get("viewer_count") or 0)
+        if vc < req.min_viewers:
+            continue
+        if k not in pool_set:
+            candidates.append((vc, k))
+
+    candidates.sort(reverse=True)
+    picked = [k for _, k in candidates[: max(1, min(req.max_add, 40))]]
+
+    kept_pool = list(pool_list)
+    removed_dead = 0
+    if req.drop_dead_zero_coins:
+        filtered_pool: list[str] = []
+        for u in kept_pool:
+            low = u.lower()
+            snap = snapshots.get(low) or {}
+            if snap.get("is_live") or scores.get(low, 0) > 0:
+                filtered_pool.append(u)
+            else:
+                removed_dead += 1
+        kept_pool = filtered_pool
+
+    if req.drop_dead_zero_coins:
+        final_list = kept_pool + [u for u in picked if u.lower() not in {x.lower() for x in kept_pool}]
+        if final_list:
+            save_discovered_to_idols_file(
+                [DiscoveredLiveRoom(username=u) for u in final_list],
+                idols_file=IDOLS_FILE,
+                replace=True,
+            )
+    if picked:
+        manager.add_links("\n".join(f"https://www.tiktok.com/@{u}/live" for u in picked))
+
+    return {
+        "ok": True,
+        "added": picked,
+        "added_count": len(picked),
+        "removed_dead": removed_dead,
+        "links_text": _read_idols_file_text(),
+    }
 
 
 _COUNTRY_GROUPS: dict[str, set[str]] = {
@@ -944,6 +1614,7 @@ def _filter_by_country(rows: list[dict], country: str) -> list[dict]:
 
 def _query_filtered_users(
     search: str = "",
+    idol: str = "",
     contacted: str = "all",
     has_contact: bool = False,
     only_today: bool = False,
@@ -971,6 +1642,7 @@ def _query_filtered_users(
         rows = st.fetch_users(
             min_level=min_level,
             max_level=max_level,
+            idol_username=idol or None,
             contacted=contacted_bool,
             has_contact=has_contact,
             date_prefix=date_prefix,
@@ -988,6 +1660,42 @@ def _query_filtered_users(
     finally:
         st.close()
     return rows
+
+
+@app.get("/api/rooms")
+async def list_rooms() -> dict:
+    active_idols: list[str] = []
+    if manager.is_running and manager.crawler:
+        active_idols = sorted(manager.crawler.active_idols)
+    pool_idols: list[str] = []
+    if IDOLS_FILE.exists():
+        for line in IDOLS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            norm = normalize_tiktok_username(line)
+            if norm:
+                pool_idols.append(norm)
+    st = _open_storage()
+    try:
+        rooms = st.list_all_rooms(active_idols=active_idols, pool_idols=pool_idols)
+    finally:
+        st.close()
+    snapshots = get_live_room_snapshots()
+    active_viewers = manager.crawler.active_room_viewers if manager.is_running and manager.crawler else {}
+    for r in rooms:
+        k = r["idol_username"].lower()
+        snap = snapshots.get(k) or {}
+        if snap.get("is_live"):
+            r["is_live"] = True
+        r["viewer_count"] = int(active_viewers.get(k) or snap.get("viewer_count") or 0) if r["is_live"] else 0
+    rooms.sort(
+        key=lambda x: (
+            1 if x["is_live"] else 0,
+            int(x.get("viewer_count") or 0),
+            1 if x["in_pool"] else 0,
+            x["total_coins"],
+        ),
+        reverse=True,
+    )
+    return {"total": len(rooms), "active_count": len(active_idols), "rooms": rooms}
 
 
 @app.get("/api/countries")
@@ -1011,6 +1719,7 @@ async def list_detected_countries() -> dict:
 @app.get("/api/users")
 async def list_users(
     search: str = Query(default=""),
+    idol: str = Query(default=""),
     contacted: str = Query(default="all"),
     has_contact: bool = Query(default=False),
     only_today: bool = Query(default=False),
@@ -1028,6 +1737,7 @@ async def list_users(
 ) -> dict:
     rows = _query_filtered_users(
         search=search,
+        idol=idol,
         contacted=contacted,
         has_contact=has_contact,
         only_today=only_today,
@@ -1071,6 +1781,7 @@ async def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request)
 async def list_contacted_users(
     search: str = Query(default=""),
     contacted_by: str = Query(default="all"),
+    idol: str = Query(default=""),
     period: str = Query(default="all"),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
@@ -1081,6 +1792,7 @@ async def list_contacted_users(
         rows = st.fetch_contacted_history(
             search=search,
             contacted_by=contacted_by,
+            idol_username=idol or None,
             period=period,
             date_from=date_from or None,
             date_to=date_to or None,
@@ -1101,6 +1813,7 @@ async def list_contacted_users(
 async def export_contacted_csv(
     search: str = Query(default=""),
     contacted_by: str = Query(default="all"),
+    idol: str = Query(default=""),
     period: str = Query(default="all"),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),
@@ -1110,6 +1823,7 @@ async def export_contacted_csv(
         rows = st.fetch_contacted_history(
             search=search,
             contacted_by=contacted_by,
+            idol_username=idol or None,
             period=period,
             date_from=date_from or None,
             date_to=date_to or None,
@@ -1783,6 +2497,7 @@ async def get_potential_leads(
     has_contact: bool = Query(default=False),
     country: str = Query(default=""),
     gender: str = Query(default="all"),
+    idol: str = Query(default=""),
     exclude_creators: bool = Query(default=False),
     sort_by: str = Query(default="score"),
     limit: int = Query(default=200),
@@ -1809,6 +2524,7 @@ async def get_potential_leads(
             has_contact=has_contact,
             country=country or None,
             gender=gender or None,
+            idol_username=idol or None,
             exclude_creators=exclude_creators,
             sort_by=sort_by,
             limit=limit,
@@ -1838,6 +2554,9 @@ async def export_leads_csv(
     only_uncontacted: bool = Query(default=False),
     has_contact: bool = Query(default=False),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
+    idol: str = Query(default=""),
+    exclude_creators: bool = Query(default=False),
     sort_by: str = Query(default="score"),
 ) -> Response:
     st = _open_storage()
@@ -1860,6 +2579,10 @@ async def export_leads_csv(
             tier=tier,
             only_uncontacted=only_uncontacted,
             has_contact=has_contact,
+            country=country or None,
+            gender=gender or None,
+            idol_username=idol or None,
+            exclude_creators=exclude_creators,
             sort_by=sort_by,
             limit=500,
         )
@@ -1889,6 +2612,7 @@ async def export_leads_csv(
 async def export_download(
     fmt: str,
     search: str = Query(default=""),
+    idol: str = Query(default=""),
     contacted: str = Query(default="all"),
     has_contact: bool = Query(default=False),
     only_today: bool = Query(default=False),
@@ -1898,9 +2622,11 @@ async def export_download(
     min_level: Optional[int] = Query(default=None),
     max_level: Optional[int] = Query(default=None),
     country: str = Query(default=""),
+    gender: str = Query(default="all"),
 ) -> Response:
     rows = _query_filtered_users(
         search=search,
+        idol=idol,
         contacted=contacted,
         has_contact=has_contact,
         only_today=only_today,
@@ -1910,6 +2636,7 @@ async def export_download(
         min_level=min_level,
         max_level=max_level,
         country=country,
+        gender=gender,
     )
     ts = datetime.now().strftime("%Y-%m-%d_%Hh%M")
     fmt_low = fmt.lower()
@@ -2114,6 +2841,7 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
                 min_level=filters.get("min_level"),
                 max_level=filters.get("max_level"),
                 country=str(filters.get("country") or ""),
+                idol=str(filters.get("idol") or ""),
             )
             headers = [
                 "User ID", "Username", "Nickname", "Link TikTok", "Cấp", "Tổng Xu",
@@ -2198,6 +2926,7 @@ def _build_sheet_payload(dataset: str, filters: dict) -> tuple[str, list[str], l
             tier=str(filters.get("tier") or "all"),
             only_uncontacted=bool(filters.get("only_uncontacted")),
             has_contact=bool(filters.get("has_contact")),
+            idol_username=str(filters.get("idol") or "") or None,
             sort_by=str(filters.get("sort_by") or "score"),
             limit=500,
         )

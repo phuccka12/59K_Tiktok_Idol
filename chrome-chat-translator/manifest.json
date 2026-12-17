@@ -1,17 +1,16 @@
 {
   "manifest_version": 3,
   "name": "ChatTrans AI — Dịch Chat Đa Quốc Gia 2 Chiều",
-  "version": "3.1.0",
-  "description": "Dịch tin nhắn 2 chiều bằng AI xKiro & Gemini + phân tích Tâm lý Đại Gia VIP 1 chạm, phân vai [Khách]/[Mình] & đồng bộ CRM với TikTok Studio.",
+  "version": "3.2.0",
+  "description": "Dịch tin nhắn 2 chiều bằng AI Kiro AWS, xKiro & Gemini + phân tích Tâm lý Đại Gia VIP 1 chạm, phân vai [Khách]/[Mình] & đồng bộ CRM TikTok Studio.",
   "permissions": [
     "storage",
     "contextMenus"
   ],
   "host_permissions": [
-    "https://generativelanguage.googleapis.com/*",
-    "https://api.xkiro.com/*",
-    "https://translate.googleapis.com/*",
-    "https://api.mymemory.translated.net/*"
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "icons": {
     "16": "icons/icon16.png",

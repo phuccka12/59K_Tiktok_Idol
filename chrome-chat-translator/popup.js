@@ -15,6 +15,10 @@ const DEFAULTS = {
   geminiModel: "auto",
   xkiroBaseUrl: "https://api.xkiro.com/v1",
   xkiroModel: "qwen/qwen3.8-omni-flash:free",
+  kiroAwsBaseUrl: "",
+  kiroAwsModel: "claude-sonnet-4-5",
+  kiroAwsProtocol: "auto",
+  kiroAwsRegion: "us-east-1",
   aiTone: "friendly",
   dockAnchor: "bottom-right",
   keepDrawerOpen: false,
@@ -54,6 +58,17 @@ const $xkiroStatus = document.getElementById("xkiroStatus");
 const $xkiroModelSelect = document.getElementById("xkiroModelSelect");
 const $xkiroModel = document.getElementById("xkiroModel");
 const $xkiroBaseUrl = document.getElementById("xkiroBaseUrl");
+
+const $kiroAwsBox = document.getElementById("kiroAwsBox");
+const $kiroAwsApiKey = document.getElementById("kiroAwsApiKey");
+const $toggleKiroAwsEye = document.getElementById("toggleKiroAwsEye");
+const $testKiroAwsBtn = document.getElementById("testKiroAwsBtn");
+const $kiroAwsStatus = document.getElementById("kiroAwsStatus");
+const $kiroAwsModelSelect = document.getElementById("kiroAwsModelSelect");
+const $kiroAwsModel = document.getElementById("kiroAwsModel");
+const $kiroAwsBaseUrl = document.getElementById("kiroAwsBaseUrl");
+const $kiroAwsProtocol = document.getElementById("kiroAwsProtocol");
+const $kiroAwsRegion = document.getElementById("kiroAwsRegion");
 
 let currentProvider = "xkiro";
 const $aiTone = document.getElementById("aiTone");
@@ -156,16 +171,32 @@ $toggleXkiroEye.addEventListener("click", () => {
   $xkiroApiKey.type = isPw ? "text" : "password";
   $toggleXkiroEye.textContent = isPw ? "🙈" : "👁";
 });
+$toggleKiroAwsEye.addEventListener("click", () => {
+  const isPw = $kiroAwsApiKey.type === "password";
+  $kiroAwsApiKey.type = isPw ? "text" : "password";
+  $toggleKiroAwsEye.textContent = isPw ? "🙈" : "👁";
+});
 
 function switchProviderUI(prov) {
-  currentProvider = prov === "xkiro" ? "xkiro" : "gemini";
+  currentProvider = prov === "kiro_aws" ? "kiro_aws" : prov === "xkiro" ? "xkiro" : "gemini";
   $providerBtns.forEach((b) => b.classList.toggle("active", b.dataset.provider === currentProvider));
   const isXk = currentProvider === "xkiro";
-  $geminiBox.style.display = isXk ? "none" : "flex";
-  $geminiModelField.style.display = isXk ? "none" : "flex";
+  const isAws = currentProvider === "kiro_aws";
+  const isGem = currentProvider === "gemini";
+  $geminiBox.style.display = isGem ? "flex" : "none";
+  $geminiModelField.style.display = isGem ? "flex" : "none";
   $xkiroBox.style.display = isXk ? "flex" : "none";
-  $providerKeyLink.href = isXk ? "https://xkiro.com" : "https://aistudio.google.com/apikey";
-  $providerKeyLink.textContent = isXk ? "Lấy Key xKiro ↗" : "Lấy Key miễn phí ↗";
+  $kiroAwsBox.style.display = isAws ? "flex" : "none";
+  if (isAws) {
+    $providerKeyLink.href = "https://kiro.dev";
+    $providerKeyLink.textContent = "Kiro AWS ↗";
+  } else if (isXk) {
+    $providerKeyLink.href = "https://xkiro.com";
+    $providerKeyLink.textContent = "Lấy Key xKiro ↗";
+  } else {
+    $providerKeyLink.href = "https://aistudio.google.com/apikey";
+    $providerKeyLink.textContent = "Lấy Key miễn phí ↗";
+  }
   updateBadge();
 }
 
@@ -177,11 +208,19 @@ $providerBtns.forEach((btn) => {
 });
 
 function updateBadge() {
-  const activeKey = currentProvider === "xkiro" ? $xkiroApiKey.value.trim() : $geminiApiKey.value.trim();
+  const activeKey =
+    currentProvider === "kiro_aws"
+      ? $kiroAwsApiKey.value.trim()
+      : currentProvider === "xkiro"
+        ? $xkiroApiKey.value.trim()
+        : $geminiApiKey.value.trim();
   const active = $useGemini.checked && Boolean(activeKey);
   $engineBadge.className = `badge ${active ? "badge-ai" : "badge-free"}`;
   if (!active) {
     $engineBadge.textContent = "● Free Mode";
+  } else if (currentProvider === "kiro_aws") {
+    const shortM = ($kiroAwsModel.value.trim() || "Kiro AWS").split("/").pop().replace(/^us\.anthropic\./, "").slice(0, 16);
+    $engineBadge.textContent = `☁️ ${shortM}`;
   } else if (currentProvider === "xkiro") {
     const shortM = ($xkiroModel.value.trim() || "xKiro").split("/").pop().slice(0, 16);
     $engineBadge.textContent = `⚡ ${shortM}`;
@@ -204,6 +243,10 @@ function persistSync() {
       geminiModel: $geminiModel.value,
       xkiroBaseUrl: $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl,
       xkiroModel: $xkiroModel.value.trim() || DEFAULTS.xkiroModel,
+      kiroAwsBaseUrl: $kiroAwsBaseUrl.value.trim(),
+      kiroAwsModel: $kiroAwsModel.value.trim() || DEFAULTS.kiroAwsModel,
+      kiroAwsProtocol: $kiroAwsProtocol.value || "auto",
+      kiroAwsRegion: $kiroAwsRegion.value.trim() || "us-east-1",
       aiTone: $aiTone.value,
       aiPersona: $aiPersona.value.trim() || DEFAULTS.aiPersona,
       glossary: $glossary.value.trim(),
@@ -250,6 +293,102 @@ function persistXkiroKey() {
     flashSaved();
   });
 }
+
+function persistKiroAwsKey() {
+  const cleanKey = $kiroAwsApiKey.value.trim();
+  if (cleanKey && (!$useGemini.checked || currentProvider !== "kiro_aws")) {
+    $useGemini.checked = true;
+    switchProviderUI("kiro_aws");
+    persistSync();
+  }
+  chrome.storage.local.set({ kiroAwsApiKey: cleanKey }, () => {
+    updateBadge();
+    flashSaved();
+  });
+}
+
+function showKiroAwsStatus(kind, msg) {
+  $kiroAwsStatus.className = `status-box ${kind}`;
+  $kiroAwsStatus.textContent = msg;
+}
+
+function populateKiroAwsSelect(models, currentVal) {
+  if (!Array.isArray(models) || !models.length) return;
+  const existingSet = new Set(Array.from($kiroAwsModelSelect.options).map((o) => o.value));
+  const extra = Array.from(new Set(models)).filter((id) => id && !existingSet.has(id)).sort();
+  if (extra.length) {
+    let extraGroup = $kiroAwsModelSelect.querySelector('optgroup[data-extra="1"]');
+    if (!extraGroup) {
+      extraGroup = document.createElement("optgroup");
+      extraGroup.label = `📦 Model tải từ Kiro AWS (${extra.length})`;
+      extraGroup.dataset.extra = "1";
+      $kiroAwsModelSelect.appendChild(extraGroup);
+    } else {
+      extraGroup.innerHTML = "";
+      extraGroup.label = `📦 Model tải từ Kiro AWS (${extra.length})`;
+    }
+    extra.forEach((id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      extraGroup.appendChild(opt);
+    });
+  }
+  const allVals = new Set(Array.from($kiroAwsModelSelect.options).map((o) => o.value));
+  if (currentVal && allVals.has(currentVal)) {
+    $kiroAwsModelSelect.value = currentVal;
+  }
+}
+
+$kiroAwsModelSelect.addEventListener("change", () => {
+  $kiroAwsModel.value = $kiroAwsModelSelect.value;
+  persistSync();
+});
+
+$testKiroAwsBtn.addEventListener("click", () => {
+  const apiKey = $kiroAwsApiKey.value.trim();
+  const baseUrl = $kiroAwsBaseUrl.value.trim();
+  const model = $kiroAwsModel.value.trim() || DEFAULTS.kiroAwsModel;
+  const protocol = $kiroAwsProtocol.value || "auto";
+  const region = $kiroAwsRegion.value.trim() || "us-east-1";
+
+  if (!apiKey) {
+    showKiroAwsStatus("err", "⚠ Vui lòng dán Kiro AWS API Key trước khi Test.");
+    return;
+  }
+  persistKiroAwsKey();
+  persistSync();
+  $testKiroAwsBtn.disabled = true;
+  $testKiroAwsBtn.textContent = "⏳...";
+  showKiroAwsStatus("info", "⏳ Đang tự nhận diện giao thức & kết nối Kiro AWS...");
+
+  chrome.runtime.sendMessage(
+    {
+      type: "TEST_KIRO_AWS",
+      payload: { apiKey, baseUrl, model, protocol, region }
+    },
+    (res) => {
+      $testKiroAwsBtn.disabled = false;
+      $testKiroAwsBtn.textContent = "🧪 Test";
+      if (chrome.runtime.lastError) {
+        showKiroAwsStatus("err", `❌ ${chrome.runtime.lastError.message}`);
+        return;
+      }
+      if (Array.isArray(res?.models) && res.models.length) {
+        populateKiroAwsSelect(res.models, res.model || model);
+      }
+      if (res?.ok) {
+        const countTxt = Array.isArray(res.models) && res.models.length ? ` · ${res.models.length} model` : "";
+        showKiroAwsStatus(
+          "ok",
+          `✅ Kết nối ${res.model} (${res.protocol || "auto"}${countTxt}) · Test: "${res.sample}"`
+        );
+      } else {
+        showKiroAwsStatus("err", `❌ ${res?.error || "Không kết nối được Kiro AWS."}`);
+      }
+    }
+  );
+});
 
 // ===== xKiro Model Loader & Direct Test (Supports ANY vendor/model!) =====
 function showXkiroStatus(kind, msg) {
@@ -625,6 +764,14 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
   $useGemini.checked = st.useGemini !== false;
   $xkiroBaseUrl.value = st.xkiroBaseUrl || DEFAULTS.xkiroBaseUrl;
   $xkiroModel.value = st.xkiroModel || DEFAULTS.xkiroModel;
+  $kiroAwsBaseUrl.value = st.kiroAwsBaseUrl || "";
+  $kiroAwsModel.value = st.kiroAwsModel || DEFAULTS.kiroAwsModel;
+  $kiroAwsProtocol.value = st.kiroAwsProtocol || "auto";
+  $kiroAwsRegion.value = st.kiroAwsRegion || "us-east-1";
+  const awsSelectVals = new Set(Array.from($kiroAwsModelSelect.options).map((o) => o.value));
+  if (awsSelectVals.has($kiroAwsModel.value)) {
+    $kiroAwsModelSelect.value = $kiroAwsModel.value;
+  }
   $aiTone.value = st.aiTone || "friendly";
   $aiPersona.value = st.aiPersona || DEFAULTS.aiPersona;
   $glossary.value = st.glossary || "";
@@ -640,25 +787,35 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
   $keepDrawerOpen.checked = Boolean(st.keepDrawerOpen);
   highlightAnchor(st.dockAnchor || "bottom-right");
 
-  chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "", discoveredModels: [], xkiroModels: [] }, (localCfg) => {
-    $geminiApiKey.value = localCfg.geminiApiKey || "";
-    $xkiroApiKey.value = localCfg.xkiroApiKey || "";
-    const resolvedProvider =
-      st.aiProvider === "xkiro" || (!localCfg.geminiApiKey && localCfg.xkiroApiKey)
-        ? "xkiro"
-        : st.aiProvider || "xkiro";
-    switchProviderUI(resolvedProvider);
-    if (Array.isArray(localCfg.discoveredModels) && localCfg.discoveredModels.length) {
-      populateModelSelect(localCfg.discoveredModels, st.geminiModel || "auto");
-    } else {
-      $geminiModel.value = st.geminiModel || "auto";
+  chrome.storage.local.get(
+    { geminiApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "", discoveredModels: [], xkiroModels: [], kiroAwsModels: [] },
+    (localCfg) => {
+      $geminiApiKey.value = localCfg.geminiApiKey || "";
+      $xkiroApiKey.value = localCfg.xkiroApiKey || "";
+      $kiroAwsApiKey.value = localCfg.kiroAwsApiKey || "";
+      let resolvedProvider = st.aiProvider || "xkiro";
+      if (resolvedProvider === "kiro_aws" && !localCfg.kiroAwsApiKey && (localCfg.xkiroApiKey || localCfg.geminiApiKey)) {
+        resolvedProvider = localCfg.xkiroApiKey ? "xkiro" : "gemini";
+      } else if (resolvedProvider === "gemini" && !localCfg.geminiApiKey) {
+        if (localCfg.kiroAwsApiKey) resolvedProvider = "kiro_aws";
+        else if (localCfg.xkiroApiKey) resolvedProvider = "xkiro";
+      }
+      switchProviderUI(resolvedProvider);
+      if (Array.isArray(localCfg.discoveredModels) && localCfg.discoveredModels.length) {
+        populateModelSelect(localCfg.discoveredModels, st.geminiModel || "auto");
+      } else {
+        $geminiModel.value = st.geminiModel || "auto";
+      }
+      if (Array.isArray(localCfg.xkiroModels) && localCfg.xkiroModels.length) {
+        populateXkiroSelect(localCfg.xkiroModels, st.xkiroModel || DEFAULTS.xkiroModel);
+      }
+      if (Array.isArray(localCfg.kiroAwsModels) && localCfg.kiroAwsModels.length) {
+        populateKiroAwsSelect(localCfg.kiroAwsModels, st.kiroAwsModel || DEFAULTS.kiroAwsModel);
+      }
+      updateBadge();
+      refreshCacheStats();
     }
-    if (Array.isArray(localCfg.xkiroModels) && localCfg.xkiroModels.length) {
-      populateXkiroSelect(localCfg.xkiroModels, st.xkiroModel || DEFAULTS.xkiroModel);
-    }
-    updateBadge();
-    refreshCacheStats();
-  });
+  );
 });
 
 // ===== Instant Auto-Save Listeners (0ms for API Keys so closing popup never loses them!) =====
@@ -672,14 +829,20 @@ $xkiroApiKey.addEventListener("change", persistXkiroKey);
 $xkiroApiKey.addEventListener("blur", persistXkiroKey);
 $xkiroApiKey.addEventListener("paste", () => setTimeout(persistXkiroKey, 10));
 
+$kiroAwsApiKey.addEventListener("input", persistKiroAwsKey);
+$kiroAwsApiKey.addEventListener("change", persistKiroAwsKey);
+$kiroAwsApiKey.addEventListener("blur", persistKiroAwsKey);
+$kiroAwsApiKey.addEventListener("paste", () => setTimeout(persistKiroAwsKey, 10));
+
 let xkiroFieldTimer = null;
-[$xkiroModel, $xkiroBaseUrl].forEach((el) => {
+[$xkiroModel, $xkiroBaseUrl, $kiroAwsModel, $kiroAwsBaseUrl, $kiroAwsRegion].forEach((el) => {
   el.addEventListener("input", () => {
     if (xkiroFieldTimer) clearTimeout(xkiroFieldTimer);
     xkiroFieldTimer = setTimeout(persistSync, 320);
   });
   el.addEventListener("blur", persistSync);
 });
+$kiroAwsProtocol.addEventListener("change", persistSync);
 
 let personaTimer = null;
 $aiPersona.addEventListener("input", () => {

@@ -175,22 +175,53 @@ export function GiftChips({
   return <span className="text-xs text-slate-600">{summary}</span>;
 }
 
-export function IdolPills({ idols }: { idols?: string }) {
+export function IdolPills({
+  idols,
+  activeIdol,
+  onSelectIdol,
+}: {
+  idols?: string;
+  activeIdol?: string;
+  onSelectIdol?: (idol: string) => void;
+}) {
   if (!idols) return <span className="text-slate-400 text-xs">-</span>;
   const list = idols
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  const cleanActive = (activeIdol || "").replace(/^@+/, "").trim().toLowerCase();
+
   return (
-    <div className="flex flex-wrap gap-1">
-      {list.slice(0, 3).map((idol) => (
-        <span
-          key={idol}
-          className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-700 border border-slate-200 font-medium"
-        >
-          @{idol}
-        </span>
-      ))}
+    <div className="flex flex-wrap gap-1" onClick={(e) => onSelectIdol && e.stopPropagation()}>
+      {list.slice(0, 3).map((idol) => {
+        const clean = idol.replace(/^@+/, "").trim();
+        const isSelected = Boolean(cleanActive && clean.toLowerCase() === cleanActive);
+        if (onSelectIdol) {
+          return (
+            <button
+              key={clean}
+              type="button"
+              onClick={() => onSelectIdol(isSelected ? "" : clean)}
+              title={isSelected ? `Bỏ lọc phòng @${clean}` : `Bấm để lọc riêng khách của phòng @${clean}`}
+              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] border font-semibold transition cursor-pointer ${
+                isSelected
+                  ? "bg-rose-100 text-rose-700 border-rose-300 shadow-xs"
+                  : "bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-sky-800 border-slate-200 hover:border-sky-300"
+              }`}
+            >
+              @{clean}
+            </button>
+          );
+        }
+        return (
+          <span
+            key={clean}
+            className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-700 border border-slate-200 font-medium"
+          >
+            @{clean}
+          </span>
+        );
+      })}
       {list.length > 3 && (
         <span className="text-[11px] text-slate-500 font-semibold">+{list.length - 3}</span>
       )}

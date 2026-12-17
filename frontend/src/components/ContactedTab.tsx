@@ -6,8 +6,11 @@ import { apiFetch, ApiError, formatNumber } from "@/lib/api";
 import type { ContactedItem } from "@/lib/types";
 import { CountryBadge, IdolPills, LevelBadge, UserAvatar } from "./Badges";
 import { DateRangeBar } from "./DateRangeBar";
+import { RoomFilterSelect } from "./RoomFilterSelect";
 
 interface ContactedTabProps {
+  roomFilter?: string;
+  onRoomFilterChange?: (room: string) => void;
   onSelectGifter: (userId: string) => void;
   onCopy: (txt: string) => void;
   onNotify: (msg: string) => void;
@@ -15,12 +18,17 @@ interface ContactedTabProps {
 }
 
 export function ContactedTab({
+  roomFilter,
+  onRoomFilterChange,
   onSelectGifter,
   onCopy,
   onNotify,
   onChanged,
 }: ContactedTabProps) {
   const [search, setSearch] = useState("");
+  const [localIdol, setLocalIdol] = useState("");
+  const idol = roomFilter !== undefined ? roomFilter : localIdol;
+  const setIdol = onRoomFilterChange || setLocalIdol;
   const [sender, setSender] = useState("all");
   const [period, setPeriod] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
@@ -32,12 +40,13 @@ export function ContactedTab({
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
     if (search.trim()) p.set("search", search.trim());
+    if (idol.trim()) p.set("idol", idol.replace(/^@+/, "").trim());
     if (sender !== "all") p.set("contacted_by", sender);
     if (dateFrom) p.set("date_from", dateFrom);
     if (dateTo) p.set("date_to", dateTo);
     if (!dateFrom && !dateTo && period !== "all") p.set("period", period);
     return p.toString();
-  }, [search, sender, period, dateFrom, dateTo]);
+  }, [search, idol, sender, period, dateFrom, dateTo]);
 
   const loadData = useCallback(async () => {
     try {
@@ -92,6 +101,7 @@ export function ContactedTab({
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
+          <RoomFilterSelect value={idol} onChange={setIdol} placeholder="Tất cả Room Phòng" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -249,7 +259,7 @@ export function ContactedTab({
                     )}
                   </td>
                   <td className="px-3 py-2.5">
-                    <IdolPills idols={item.idols} />
+                    <IdolPills idols={item.idols} activeIdol={idol} onSelectIdol={setIdol} />
                   </td>
                   <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                     <input

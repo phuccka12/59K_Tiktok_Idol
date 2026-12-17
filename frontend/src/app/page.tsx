@@ -6,6 +6,7 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  Crosshair,
   Flame,
   Gift,
   KeyRound,
@@ -15,6 +16,7 @@ import {
   PanelLeftOpen,
   Play,
   Plus,
+  Radar,
   Radio,
   RefreshCw,
   Shield,
@@ -35,13 +37,15 @@ import { UsersTab } from "@/components/UsersTab";
 import { LeadsTab } from "@/components/LeadsTab";
 import { IdolsTab } from "@/components/IdolsTab";
 import { ContactedTab } from "@/components/ContactedTab";
+import { SoloRoomTab } from "@/components/SoloRoomTab";
+import { LiveRadarTab } from "@/components/LiveRadarTab";
 import { ProfileModal } from "@/components/ProfileModal";
 import { AdminModal } from "@/components/AdminModal";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { UserAvatar } from "@/components/Badges";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
-type NavId = "gifts" | "leads" | "users" | "contacted" | "idols" | "crawl";
+type NavId = "gifts" | "leads" | "users" | "contacted" | "idols" | "radar" | "solo" | "crawl";
 
 interface WhaleToast {
   id: number;
@@ -70,6 +74,14 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
     title: "Xếp hạng Idol & Top Phòng",
     subtitle: "Thống kê phòng nổ nhiều xu nhất & Top đóng góp trong từng phiên",
   },
+  radar: {
+    title: "Radar Săn LIVE Đông Người Xem",
+    subtitle: "Tự động dò số người đang xem (Viewers), gom phòng Đối thủ PK & săn link LIVE mới",
+  },
+  solo: {
+    title: "Crawl Riêng Từng Phòng (1-Click)",
+    subtitle: "Dán link 1 phòng TikTok LIVE bất kỳ để bắt trực tiếp Đại Gia & quà nổ riêng phòng đó",
+  },
   crawl: {
     title: "Điều khiển Crawl 24/7",
     subtitle: "Quản lý danh sách link live, ưu tiên phòng mỏ vàng & nhật ký kết nối",
@@ -87,6 +99,9 @@ export default function DashboardPage() {
   const initialLinksSet = useRef(false);
 
   const [activeNav, setActiveNav] = useState<NavId>("gifts");
+  const [roomFilter, setRoomFilter] = useState("");
+  const [soloBadge, setSoloBadge] = useState<string | null>(null);
+  const [soloJumpRoom, setSoloJumpRoom] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
@@ -393,8 +408,20 @@ export default function DashboardPage() {
     { id: "contacted", label: "Đã nhắn tin", icon: CheckCircle2, badge: s.crm_contacted_total ?? s.contacted_count },
     { id: "idols", label: "Xếp hạng Idol", icon: Trophy, badge: null },
     {
+      id: "radar",
+      label: "Radar Săn LIVE",
+      icon: Radar,
+      badge: "HOT",
+    },
+    {
+      id: "solo",
+      label: "Crawl Phòng Lẻ",
+      icon: Crosshair,
+      badge: soloBadge,
+    },
+    {
       id: "crawl",
-      label: "Điều khiển Crawl",
+      label: "Điều khiển 24/7",
       icon: Sliders,
       badge: state.running ? `${state.active_idols.length} LIVE` : null,
       hidden: !canOperate,
@@ -832,10 +859,76 @@ export default function DashboardPage() {
             </div>
           </div>
 
+          {/* Quick Live Room Filter Strip (1-Click filter by any currently LIVE room!) */}
+          {(state.active_idols.length > 0 || roomFilter) &&
+            activeNav !== "crawl" &&
+            activeNav !== "solo" &&
+            activeNav !== "radar" && (
+            <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-white border border-slate-200 shadow-sm text-xs">
+              <span className="font-extrabold text-slate-600 mr-1">📺 Lọc nhanh Room đang LIVE:</span>
+              <button
+                type="button"
+                onClick={() => setRoomFilter("")}
+                className={`px-2.5 py-1 rounded-full font-bold border transition cursor-pointer ${
+                  !roomFilter
+                    ? "bg-slate-900 text-white border-slate-900"
+                    : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                Tất cả
+              </button>
+              {state.active_idols.map((room) => {
+                const isSelected = roomFilter.toLowerCase() === room.toLowerCase();
+                const vc = state.active_room_viewers?.[room.toLowerCase()] || 0;
+                return (
+                  <button
+                    key={room}
+                    type="button"
+                    onClick={() => setRoomFilter(isSelected ? "" : room)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border transition cursor-pointer ${
+                      isSelected
+                        ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                        : "bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isSelected ? "bg-white" : "bg-emerald-500 animate-pulse"
+                      }`}
+                    />
+                    @{room}
+                    {vc > 0 && (
+                      <span
+                        className={`font-mono text-[10.5px] ${
+                          isSelected ? "text-rose-100" : "text-emerald-600"
+                        }`}
+                      >
+                        · 👥 {formatNumber(vc)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              {roomFilter &&
+                !state.active_idols.some((a) => a.toLowerCase() === roomFilter.toLowerCase()) && (
+                  <button
+                    type="button"
+                    onClick={() => setRoomFilter("")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-bold bg-rose-600 text-white border border-rose-600 cursor-pointer"
+                    title="Bấm để bỏ lọc phòng"
+                  >
+                    @{roomFilter} ✕
+                  </button>
+                )}
+            </div>
+          )}
+
           {/* Active Workspace View */}
           {activeNav === "gifts" && (
             <GiftsTab
               liveGiftSignal={liveGiftSignal}
+              roomFilter={roomFilter}
+              onRoomFilterChange={setRoomFilter}
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
@@ -845,6 +938,8 @@ export default function DashboardPage() {
           {activeNav === "leads" && (
             <LeadsTab
               canOperate={canOperate}
+              roomFilter={roomFilter}
+              onRoomFilterChange={setRoomFilter}
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
@@ -854,6 +949,8 @@ export default function DashboardPage() {
           {activeNav === "users" && (
             <UsersTab
               isAdmin={isAdmin}
+              roomFilter={roomFilter}
+              onRoomFilterChange={setRoomFilter}
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
@@ -862,13 +959,54 @@ export default function DashboardPage() {
           )}
           {activeNav === "contacted" && (
             <ContactedTab
+              roomFilter={roomFilter}
+              onRoomFilterChange={setRoomFilter}
               onSelectGifter={setSelectedUserId}
               onCopy={copyText}
               onNotify={notify}
               onChanged={loadState}
             />
           )}
-          {activeNav === "idols" && <IdolsTab onSelectGifter={setSelectedUserId} />}
+          {activeNav === "idols" && (
+            <IdolsTab
+              roomFilter={roomFilter}
+              onRoomFilterChange={setRoomFilter}
+              onJumpToRoomLeads={(room) => {
+                setRoomFilter(room);
+                setActiveNav("leads");
+              }}
+              onSelectGifter={setSelectedUserId}
+            />
+          )}
+          {activeNav === "radar" && (
+            <LiveRadarTab
+              canOperate={canOperate}
+              onCrawlSoloRoom={(u) => {
+                setSoloJumpRoom(u);
+                setActiveNav("solo");
+              }}
+              onCopy={copyText}
+              onNotify={notify}
+              onPoolUpdated={(newLinks) => {
+                if (typeof newLinks === "string" && newLinks) setLinksText(newLinks);
+                loadState(false);
+              }}
+            />
+          )}
+          {activeNav === "solo" && (
+            <SoloRoomTab
+              canOperate={canOperate}
+              initialRoom={soloJumpRoom}
+              onClearInitialRoom={() => setSoloJumpRoom("")}
+              activePoolRooms={state.active_idols}
+              liveGiftSignal={liveGiftSignal}
+              onSelectGifter={setSelectedUserId}
+              onCopy={copyText}
+              onNotify={notify}
+              onSoloBadgeChange={setSoloBadge}
+              onRefreshMainState={() => loadState(false)}
+            />
+          )}
           {activeNav === "crawl" && canOperate && (
             <ControlPanel
               state={state}

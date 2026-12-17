@@ -16,6 +16,10 @@ const DEFAULT_SETTINGS = {
   geminiModel: "auto",
   xkiroBaseUrl: "https://api.xkiro.com/v1",
   xkiroModel: "qwen/qwen3.8-omni-flash:free",
+  kiroAwsBaseUrl: "",
+  kiroAwsModel: "claude-sonnet-4-5",
+  kiroAwsProtocol: "auto",
+  kiroAwsRegion: "us-east-1",
   aiTone: "friendly",
   dockAnchor: "bottom-right",
   dockCustomPos: null,
@@ -346,6 +350,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.xkiroApiKey) {
       cachedConfig.xkiroApiKey = String(changes.xkiroApiKey.newValue || "").trim();
     }
+    if (changes.kiroAwsApiKey) {
+      cachedConfig.kiroAwsApiKey = String(changes.kiroAwsApiKey.newValue || "").trim();
+    }
   }
 });
 
@@ -354,13 +361,14 @@ function getAllConfig() {
   if (configLoadPromise) return configLoadPromise.then((c) => ({ ...c }));
   configLoadPromise = Promise.all([
     new Promise((res) => chrome.storage.sync.get(DEFAULT_SETTINGS, res)),
-    new Promise((res) => chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "" }, res))
+    new Promise((res) => chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "" }, res))
   ]).then(([syncCfg, localCfg]) => {
     cachedConfig = {
       ...DEFAULT_SETTINGS,
       ...syncCfg,
       geminiApiKey: String(localCfg?.geminiApiKey || "").trim(),
-      xkiroApiKey: String(localCfg?.xkiroApiKey || "").trim()
+      xkiroApiKey: String(localCfg?.xkiroApiKey || "").trim(),
+      kiroAwsApiKey: String(localCfg?.kiroAwsApiKey || "").trim()
     };
     configLoadPromise = null;
     return cachedConfig;
@@ -747,60 +755,410 @@ async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6
   throw lastErr || new Error("Không kết nối được model xKiro.");
 }
 
-function isXkiroActive(cfg) {
-  if (cfg.aiProvider === "xkiro") {
-    return Boolean(cfg.xkiroApiKey);
+// ===== Kiro AWS Multi-Protocol Engine (OpenAI /v1/chat/completions + Anthropic /v1/messages + AWS Bedrock ABSK) =====
+const BEDROCK_MODEL_ALIAS = {
+  "claude-sonnet-4-5": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+  "claude-sonnet-4-5-20250929": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+  "claude-haiku-4-5": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "claude-haiku-4-5-20251001": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "claude-sonnet-4-20250514": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+  "claude-opus-4-5": "us.anthropic.claude-opus-4-5-20251101-v1:0",
+  "claude-3-7-sonnet-20250219": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+  "claude-3-5-sonnet-20241022": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+  "claude-3-5-haiku-20241022": "us.anthropic.claude-3-5-haiku-20241022-v1:0"
+};
+
+const resolvedKiroAwsProtoByBase = new Map();
+
+function normalizeKiroAwsBase(rawUrl) {
+  let u = String(rawUrl || "").trim().replace(/\/+$/, "");
+  u = u.replace(/\/chat\/completions$/i, "").replace(/\/messages$/i, "");
+  return u;
+}
+
+function buildKiroAwsEndpointCandidates(cleanBase, proto) {
+  const hasV1 = /\/v\d+$/i.test(cleanBase) || /\/anthropic$/i.test(cleanBase);
+  if (proto === "anthropic") {
+    return hasV1 ? [`${cleanBase}/messages`] : [`${cleanBase}/v1/messages`, `${cleanBase}/messages`];
   }
-  return !cfg.geminiApiKey && Boolean(cfg.xkiroApiKey);
+  return hasV1
+    ? [`${cleanBase}/chat/completions`]
+    : [`${cleanBase}/v1/chat/completions`, `${cleanBase}/chat/completions`];
+}
+
+async function callBedrockConverseJson(prompt, apiKey, modelId, region, baseUrl, temperature, timeoutMs, maxTokens) {
+  const cleanReg = String(region || "us-east-1").trim() || "us-east-1";
+  let host = `https://bedrock-runtime.${cleanReg}.amazonaws.com`;
+  if (baseUrl && /amazonaws\.com/i.test(baseUrl)) {
+    host = String(baseUrl).trim().replace(/\/+$/, "").replace(/\/model\/.*$/i, "");
+  }
+  const resolvedModel = BEDROCK_MODEL_ALIAS[modelId] || modelId || "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+  const url = `${host}/model/${encodeURIComponent(resolvedModel)}/converse`;
+  const sysPrompt =
+    "You are a precise JSON API. Always reply with valid JSON only, no markdown fences or extra commentary.";
+
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        system: [{ text: sysPrompt }],
+        messages: [{ role: "user", content: [{ text: prompt }] }],
+        inferenceConfig: {
+          maxTokens: maxTokens || 560,
+          temperature
+        }
+      })
+    },
+    timeoutMs
+  );
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      detail = errJson?.message || errJson?.error?.message || detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(`Kiro AWS Bedrock (${resolvedModel}): ${detail}`);
+  }
+
+  const data = await res.json();
+  const blocks = data?.output?.message?.content;
+  const text = Array.isArray(blocks)
+    ? blocks.map((b) => (typeof b?.text === "string" ? b.text : "")).join("").trim()
+    : "";
+  if (!text) {
+    throw new Error(`Kiro AWS Bedrock (${resolvedModel}) trả về trống.`);
+  }
+  return { json: extractJsonObject(text), model: resolvedModel };
+}
+
+async function callKiroAwsJson(
+  prompt,
+  apiKey,
+  modelId,
+  baseUrl,
+  protocol = "auto",
+  region = "us-east-1",
+  temperature = 0.6,
+  timeoutMs = 9500,
+  maxTokens = 560
+) {
+  const cleanKey = String(apiKey || "").trim();
+  if (!cleanKey) {
+    throw new Error("Chưa nhập Kiro AWS API Key.");
+  }
+  const cleanBase = normalizeKiroAwsBase(baseUrl);
+  const targetModel = String(modelId || "").trim() || "claude-sonnet-4-5";
+
+  // 1. Native AWS Bedrock Bearer Key (ABSK...) or bedrock-runtime.*.amazonaws.com
+  const isBedrockDirect =
+    protocol === "bedrock" ||
+    /bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/i.test(cleanBase) ||
+    (cleanKey.startsWith("ABSK") && !cleanBase);
+  if (isBedrockDirect) {
+    return callBedrockConverseJson(
+      prompt,
+      cleanKey,
+      targetModel,
+      region,
+      cleanBase,
+      temperature,
+      timeoutMs,
+      maxTokens
+    );
+  }
+
+  if (!cleanBase) {
+    throw new Error(
+      "Vui lòng nhập Base URL của Kiro AWS Gateway (VD: http://127.0.0.1:8000/v1 hoặc https://your-kiro-api.com/v1), hoặc dùng key AWS Bedrock (ABSK...)."
+    );
+  }
+
+  const sysPrompt =
+    "You are a precise JSON API. Always reply with valid JSON only, no markdown fences or extra commentary.";
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${cleanKey}`,
+    "x-api-key": cleanKey,
+    "anthropic-version": "2023-06-01"
+  };
+
+  let protoOrder = ["openai", "anthropic"];
+  if (protocol === "openai") {
+    protoOrder = ["openai"];
+  } else if (protocol === "anthropic") {
+    protoOrder = ["anthropic"];
+  } else {
+    const cachedProto = resolvedKiroAwsProtoByBase.get(cleanBase);
+    if (cachedProto) {
+      protoOrder = cachedProto === "anthropic" ? ["anthropic", "openai"] : ["openai", "anthropic"];
+    } else if (cleanKey.startsWith("ksk_") || cleanKey.startsWith("sk-ant-") || /\/anthropic$/i.test(cleanBase)) {
+      protoOrder = ["anthropic", "openai"];
+    }
+  }
+
+  let lastErr = null;
+  for (const proto of protoOrder) {
+    const endpoints = buildKiroAwsEndpointCandidates(cleanBase, proto);
+    for (const ep of endpoints) {
+      let res;
+      try {
+        const bodyObj =
+          proto === "anthropic"
+            ? {
+                model: targetModel,
+                max_tokens: maxTokens || 560,
+                temperature,
+                system: sysPrompt,
+                messages: [{ role: "user", content: prompt }]
+              }
+            : {
+                model: targetModel,
+                max_tokens: maxTokens || 560,
+                temperature,
+                messages: [
+                  { role: "system", content: sysPrompt },
+                  { role: "user", content: prompt }
+                ]
+              };
+
+        res = await fetchWithTimeout(
+          ep,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(bodyObj)
+          },
+          timeoutMs
+        );
+      } catch (fetchErr) {
+        lastErr = new Error(`Kiro AWS (${ep}): ${fetchErr?.message || fetchErr}`);
+        continue;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          detail = j?.error?.message || j?.message || detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(`Kiro AWS Key không hợp lệ hoặc hết hạn (${detail})`);
+      }
+
+      if (res.status === 404 || res.status === 405) {
+        lastErr = new Error(`Kiro AWS (${ep}): HTTP ${res.status}`);
+        continue;
+      }
+
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          detail = j?.error?.message || j?.message || detail;
+        } catch {
+          // ignore
+        }
+        lastErr = new Error(`Kiro AWS (${targetModel}): ${detail}`);
+        continue;
+      }
+
+      const data = await res.json();
+      let text = "";
+      if (proto === "anthropic" || Array.isArray(data?.content)) {
+        text = Array.isArray(data?.content)
+          ? data.content
+              .filter((b) => b && (b.type === "text" || typeof b.text === "string"))
+              .map((b) => String(b.text || ""))
+              .join("")
+              .trim()
+          : "";
+      } else {
+        const msgContent = data?.choices?.[0]?.message?.content;
+        text = Array.isArray(msgContent)
+          ? msgContent.map((c) => c?.text || "").join("").trim()
+          : String(msgContent || "").trim();
+      }
+
+      if (!text) {
+        lastErr = new Error(`Kiro AWS (${targetModel}) trả về nội dung trống.`);
+        continue;
+      }
+
+      resolvedKiroAwsProtoByBase.set(cleanBase, proto);
+      return { json: extractJsonObject(text), model: data?.model || targetModel, protocol: proto };
+    }
+  }
+
+  throw lastErr || new Error("Không kết nối được Kiro AWS — hãy kiểm tra Base URL & API Key.");
+}
+
+async function handleTestKiroAws(payload) {
+  const apiKey = String(payload?.apiKey || "").trim();
+  const baseUrl = String(payload?.baseUrl || "").trim();
+  const model = String(payload?.model || "").trim() || "claude-sonnet-4-5";
+  const protocol = String(payload?.protocol || "auto").trim();
+  const region = String(payload?.region || "us-east-1").trim();
+
+  if (!apiKey) {
+    return { ok: false, error: "Vui lòng dán Kiro AWS API Key trước khi Test." };
+  }
+
+  let fetchedModels = [];
+  const cleanBase = normalizeKiroAwsBase(baseUrl);
+  if (cleanBase && !/bedrock-runtime/i.test(cleanBase)) {
+    const modelUrls = /\/v\d+$/i.test(cleanBase)
+      ? [`${cleanBase}/models`]
+      : [`${cleanBase}/v1/models`, `${cleanBase}/models`];
+    for (const mUrl of modelUrls) {
+      try {
+        const mRes = await fetchWithTimeout(
+          mUrl,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "x-api-key": apiKey,
+              "anthropic-version": "2023-06-01"
+            }
+          },
+          6000
+        );
+        if (mRes.ok) {
+          const mData = await mRes.json();
+          const raw = Array.isArray(mData?.data)
+            ? mData.data
+            : Array.isArray(mData?.models)
+              ? mData.models
+              : [];
+          fetchedModels = raw.map((m) => String(m?.id || m?.name || m || "").trim()).filter(Boolean);
+          if (fetchedModels.length) {
+            chrome.storage.local.set({ kiroAwsModels: fetchedModels });
+            break;
+          }
+        }
+      } catch {
+        // ignore /models failure on strict Anthropic-only gateways
+      }
+    }
+  }
+
+  try {
+    const chosenModel = String(payload?.model || "").trim() || fetchedModels[0] || "claude-sonnet-4-5";
+    const out = await callKiroAwsJson(
+      'Translate "Chào bạn, rất vui được làm quen!" into natural friendly English. Return strict JSON: {"translatedText": "..."}',
+      apiKey,
+      chosenModel,
+      baseUrl,
+      protocol,
+      region,
+      0.3,
+      16000,
+      200
+    );
+    return {
+      ok: true,
+      model: out.model,
+      protocol: out.protocol || (apiKey.startsWith("ABSK") ? "bedrock" : protocol),
+      sample: String(out.json?.translatedText || "Hey there, nice to meet you!"),
+      models: fetchedModels
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), models: fetchedModels };
+  }
+}
+
+function resolveActiveProvider(cfg) {
+  const pref = cfg.aiProvider;
+  if (pref === "kiro_aws" && cfg.kiroAwsApiKey) return "kiro_aws";
+  if (pref === "xkiro" && cfg.xkiroApiKey) return "xkiro";
+  if (pref === "gemini" && cfg.geminiApiKey) return "gemini";
+  if (cfg.kiroAwsApiKey) return "kiro_aws";
+  if (cfg.xkiroApiKey) return "xkiro";
+  if (cfg.geminiApiKey) return "gemini";
+  return pref || "xkiro";
 }
 
 function hasAnyAiKey(cfg) {
-  return Boolean(cfg.xkiroApiKey || cfg.geminiApiKey);
+  return Boolean(cfg.kiroAwsApiKey || cfg.xkiroApiKey || cfg.geminiApiKey);
 }
 
-async function callActiveAiJson(prompt, cfg, temperature = 0.6, { isBatch = false, compact = false } = {}) {
-  const xkiroTimeout = compact ? 5500 : isBatch ? 10500 : 8000;
-  const geminiTimeout = compact ? 6500 : isBatch ? 12000 : 9500;
-  const maxTokens = compact ? 260 : isBatch ? 1100 : 560;
+async function callActiveAiJson(
+  prompt,
+  cfg,
+  temperature = 0.6,
+  { isBatch = false, compact = false, maxTokens: customMaxTokens = 0 } = {}
+) {
+  const isLongGen = isBatch || customMaxTokens >= 800;
+  const xkiroTimeout = compact ? 5500 : isLongGen ? 11000 : 8000;
+  const kiroAwsTimeout = compact ? 6500 : isLongGen ? 13000 : 9500;
+  const geminiTimeout = compact ? 6500 : isLongGen ? 12500 : 9500;
+  const maxTokens = customMaxTokens || (compact ? 260 : isBatch ? 1100 : 560);
   const gemOpts = { fastLiteFirst: Boolean(isBatch || compact), maxTokens };
-  if (isXkiroActive(cfg)) {
+
+  const active = resolveActiveProvider(cfg);
+  const order = [active, "kiro_aws", "xkiro", "gemini"].filter(
+    (v, idx, arr) =>
+      arr.indexOf(v) === idx &&
+      ((v === "kiro_aws" && cfg.kiroAwsApiKey) ||
+        (v === "xkiro" && cfg.xkiroApiKey) ||
+        (v === "gemini" && cfg.geminiApiKey))
+  );
+
+  let lastErr = null;
+  for (const prov of order) {
     try {
-      const out = await callXkiroJson(
-        prompt,
-        cfg.xkiroApiKey,
-        cfg.xkiroModel,
-        cfg.xkiroBaseUrl,
-        temperature,
-        xkiroTimeout,
-        maxTokens
-      );
-      return { ...out, providerLabel: `xkiro (${out.model})` };
-    } catch (xkErr) {
-      if (cfg.geminiApiKey) {
-        const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout, gemOpts);
+      if (prov === "kiro_aws") {
+        const out = await callKiroAwsJson(
+          prompt,
+          cfg.kiroAwsApiKey,
+          cfg.kiroAwsModel,
+          cfg.kiroAwsBaseUrl,
+          cfg.kiroAwsProtocol,
+          cfg.kiroAwsRegion,
+          temperature,
+          kiroAwsTimeout,
+          maxTokens
+        );
+        return { ...out, providerLabel: `kiro-aws (${out.model})` };
+      }
+      if (prov === "xkiro") {
+        const out = await callXkiroJson(
+          prompt,
+          cfg.xkiroApiKey,
+          cfg.xkiroModel,
+          cfg.xkiroBaseUrl,
+          temperature,
+          xkiroTimeout,
+          maxTokens
+        );
+        return { ...out, providerLabel: `xkiro (${out.model})` };
+      }
+      if (prov === "gemini") {
+        const out = await callGeminiJson(
+          prompt,
+          cfg.geminiApiKey,
+          cfg.geminiModel,
+          temperature,
+          geminiTimeout,
+          gemOpts
+        );
         return { ...out, providerLabel: `gemini (${out.model})` };
       }
-      throw xkErr;
+    } catch (err) {
+      lastErr = err;
     }
   }
-  try {
-    const out = await callGeminiJson(prompt, cfg.geminiApiKey, cfg.geminiModel, temperature, geminiTimeout, gemOpts);
-    return { ...out, providerLabel: `gemini (${out.model})` };
-  } catch (gemErr) {
-    if (cfg.xkiroApiKey) {
-      const out = await callXkiroJson(
-        prompt,
-        cfg.xkiroApiKey,
-        cfg.xkiroModel,
-        cfg.xkiroBaseUrl,
-        temperature,
-        xkiroTimeout,
-        maxTokens
-      );
-      return { ...out, providerLabel: `xkiro (${out.model})` };
-    }
-    throw gemErr;
-  }
+
+  throw lastErr || new Error("Chưa cấu hình API Key AI hợp lệ.");
 }
 
 async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext = "", opts = {}) {
@@ -913,9 +1271,11 @@ async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatConte
     return {
       ok: false,
       error:
-        cfg.aiProvider === "xkiro"
-          ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
-          : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
+        cfg.aiProvider === "kiro_aws"
+          ? "Chưa nhập Kiro AWS API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+          : cfg.aiProvider === "xkiro"
+            ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+            : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
     };
   }
   const explicitMsg = String(clientMessage || "").trim();
@@ -959,7 +1319,7 @@ async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatConte
     `{"detectedLang": "...", "replyLang": "...", "incomingVi": "...", "suggestions": [{"label": "...", "reply": "...", "vi": "..."}]}`;
 
   try {
-    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.75);
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.75, { maxTokens: 900 });
     const suggestions = Array.isArray(json?.suggestions)
       ? json.suggestions
           .filter((s) => s && typeof s.reply === "string" && s.reply.trim())
@@ -991,9 +1351,11 @@ async function suggestVipIcebreaker(dossier, targetLang, cfg, opts = {}) {
     return {
       ok: false,
       error:
-        cfg.aiProvider === "xkiro"
-          ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
-          : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
+        cfg.aiProvider === "kiro_aws"
+          ? "Chưa nhập Kiro AWS API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+          : cfg.aiProvider === "xkiro"
+            ? "Chưa nhập xKiro API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key nhé!"
+            : "Chưa nhập Gemini API Key — bấm vào icon ChatTrans trên thanh Chrome để dán key miễn phí nhé!"
     };
   }
   if (!dossier || typeof dossier !== "object") {
@@ -1045,7 +1407,7 @@ async function suggestVipIcebreaker(dossier, targetLang, cfg, opts = {}) {
     `{"replyLang": "${targetLang}", "suggestions": [{"label": "...", "reply": "...", "vi": "..."}]}`;
 
   try {
-    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.78);
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.78, { maxTokens: 900 });
     const suggestions = Array.isArray(json?.suggestions)
       ? json.suggestions
           .filter((s) => s && typeof s.reply === "string" && s.reply.trim())
@@ -1097,9 +1459,11 @@ async function analyzeWhaleProfileViaAi(rawDetail, cfg, fallbackLang = "") {
     return {
       ok: false,
       error:
-        cfg.aiProvider === "xkiro"
-          ? "Chưa nhập xKiro API Key trong ChatTrans AI."
-          : "Chưa nhập Gemini API Key trong ChatTrans AI."
+        cfg.aiProvider === "kiro_aws"
+          ? "Chưa nhập Kiro AWS API Key trong ChatTrans AI."
+          : cfg.aiProvider === "xkiro"
+            ? "Chưa nhập xKiro API Key trong ChatTrans AI."
+            : "Chưa nhập Gemini API Key trong ChatTrans AI."
     };
   }
   if (!rawDetail || typeof rawDetail !== "object") {
@@ -1173,7 +1537,7 @@ async function analyzeWhaleProfileViaAi(rawDetail, cfg, fallbackLang = "") {
     `{"persona_tag":"...","vibe_summary":"...","best_approach":"...","recommended_pronoun":"em-anh","recommended_tone":"warm","golden_timing":"...","opening_hook":"...","opening_hook_vi":"...","reply_lang":"${inferredLang}"}`;
 
   try {
-    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.65);
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.65, { maxTokens: 950 });
     if (!json || typeof json !== "object" || !String(json.vibe_summary || "").trim()) {
       return { ok: false, error: "AI chưa trả về đúng định dạng phân tích Gu Đại Gia." };
     }
@@ -1324,10 +1688,13 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
     opts.preferFast !== true;
   const isCompact = Boolean(opts.compact);
 
+  const activeProv = resolveActiveProvider(cfg);
   const mode = shouldUseAi
-    ? isXkiroActive(cfg)
-      ? `xkiro:${cfg.xkiroModel}`
-      : `gemini:${cfg.geminiModel}`
+    ? activeProv === "kiro_aws"
+      ? `kiro_aws:${cfg.kiroAwsModel}`
+      : activeProv === "xkiro"
+        ? `xkiro:${cfg.xkiroModel}`
+        : `gemini:${cfg.geminiModel}`
     : "free";
   const tone = shouldUseAi ? cfg.aiTone : "std";
   const ctx = shouldUseAi ? String(opts.chatContext || "").trim() : "";
@@ -1468,10 +1835,13 @@ async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
   const useAi = !preferFast && Boolean(cfg.useGemini && hasAnyAiKey(cfg) && cfg.aiAutoChat !== false);
   const pronounStyle = String(opts.pronounStyle || "auto").trim().toLowerCase() || "auto";
   const contactNote = String(opts.contactNote || "").trim();
+  const activeBatchProv = resolveActiveProvider(cfg);
   const mode = useAi
-    ? isXkiroActive(cfg)
-      ? `xkiro-batch:${cfg.xkiroModel}`
-      : `gemini-batch:${cfg.geminiModel}`
+    ? activeBatchProv === "kiro_aws"
+      ? `kiro_aws-batch:${cfg.kiroAwsModel}`
+      : activeBatchProv === "xkiro"
+        ? `xkiro-batch:${cfg.xkiroModel}`
+        : `gemini-batch:${cfg.geminiModel}`
     : "free";
   const glossHash = useAi ? hashContext(cfg.glossary || "") : "";
   const aiGlossHash = hashContext(cfg.glossary || "");
@@ -1730,6 +2100,31 @@ async function handleStudioUpdateCrm(payload) {
   return { ok: true, relayedTo, payload: outbound };
 }
 
+async function handleStudioIngestRadar(rooms, rawText = "") {
+  const cleanRooms = Array.isArray(rooms) ? rooms.slice(0, 120) : [];
+  if (!cleanRooms.length && !String(rawText || "").trim()) {
+    return { ok: false, error: "Không tìm thấy link phòng LIVE nào trên trang này." };
+  }
+  await ensureStudioTabsLoaded();
+  let relayedTo = 0;
+  let pruned = false;
+  for (const tabId of Array.from(studioTabIds)) {
+    try {
+      await chrome.tabs.sendMessage(tabId, {
+        type: "INGEST_RADAR_ROOMS",
+        rooms: cleanRooms,
+        rawText: String(rawText || "")
+      });
+      relayedTo++;
+    } catch {
+      studioTabIds.delete(tabId);
+      pruned = true;
+    }
+  }
+  if (pruned) persistStudioTabs();
+  return { ok: true, relayedTo, count: cleanRooms.length };
+}
+
 async function handleTestGemini(apiKey, model) {
   const cleanKey = String(apiKey || "").trim();
   if (!cleanKey) {
@@ -1811,6 +2206,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "STUDIO_INGEST_RADAR") {
+    handleStudioIngestRadar(msg.rooms, msg.rawText)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
   if (msg.type === "ANALYZE_WHALE_PROFILE") {
     if (msg.fromStudio && sender?.tab?.id) {
       registerStudioTab(sender.tab.id).catch(() => {});
@@ -1881,6 +2283,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "TEST_GEMINI") {
     handleTestGemini(msg.apiKey, msg.model)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "TEST_KIRO_AWS") {
+    handleTestKiroAws(msg.payload || msg)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;

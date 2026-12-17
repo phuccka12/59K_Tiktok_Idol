@@ -21,9 +21,12 @@ import type { EnrichStatus, PotentialLead } from "@/lib/types";
 import { CountryBadge, CountryQuickChips, GenderBadge, IdolPills, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
 import { DateRangeBar } from "./DateRangeBar";
+import { RoomFilterSelect } from "./RoomFilterSelect";
 
 interface LeadsTabProps {
   canOperate: boolean;
+  roomFilter?: string;
+  onRoomFilterChange?: (room: string) => void;
   onSelectGifter: (userId: string) => void;
   onCopy: (txt: string) => void;
   onNotify: (msg: string) => void;
@@ -32,11 +35,16 @@ interface LeadsTabProps {
 
 export function LeadsTab({
   canOperate,
+  roomFilter,
+  onRoomFilterChange,
   onSelectGifter,
   onCopy,
   onNotify,
   onCountChange,
 }: LeadsTabProps) {
+  const [localIdol, setLocalIdol] = useState("");
+  const idol = roomFilter !== undefined ? roomFilter : localIdol;
+  const setIdol = onRoomFilterChange || setLocalIdol;
   const [preset, setPreset] = useState("all");
   const [period, setPeriod] = useState("month");
   const [dateFrom, setDateFrom] = useState("");
@@ -96,6 +104,7 @@ export function LeadsTab({
     p.set("region_mode", regionMode);
     p.set("sort_by", sortBy);
     if (country) p.set("country", country);
+    if (idol.trim()) p.set("idol", idol.replace(/^@+/, "").trim());
     if (gender !== "all") p.set("gender", gender);
     if (excludeCreators) p.set("exclude_creators", "true");
     if (Number(minCoins) > 0) p.set("min_coins", minCoins);
@@ -121,6 +130,7 @@ export function LeadsTab({
     regionMode,
     sortBy,
     country,
+    idol,
     minCoins,
     minIdols,
     minDays,
@@ -325,9 +335,12 @@ export function LeadsTab({
         }}
       />
 
-      {/* Row 2: Country Quick Chips + Collapsible Filters */}
+      {/* Row 2: Room Selector + Country Quick Chips + Collapsible Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-        <CountryQuickChips value={country} onChange={setCountry} />
+        <div className="flex flex-wrap items-center gap-2">
+          <RoomFilterSelect value={idol} onChange={setIdol} placeholder="Tất cả Room Phòng" />
+          <CountryQuickChips value={country} onChange={setCountry} />
+        </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -756,7 +769,7 @@ export function LeadsTab({
                     <div className="text-[11px] text-slate-700 font-bold mb-1">
                       {l.idol_count} phòng · {l.active_days} ngày
                     </div>
-                    <IdolPills idols={l.idols} />
+                    <IdolPills idols={l.idols} activeIdol={idol} onSelectIdol={setIdol} />
                   </td>
                   <td className="px-3 py-2.5 text-[11px] text-slate-600 max-w-[200px]">
                     {l.lead_reasons}
@@ -793,6 +806,7 @@ export function LeadsTab({
           tier,
           region_mode: regionMode,
           country,
+          idol: idol.replace(/^@+/, "").trim(),
           min_coins: Number(minCoins) || 0,
           min_idols: Number(minIdols) || 0,
           min_days: Number(minDays) || 0,

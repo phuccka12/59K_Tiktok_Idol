@@ -664,11 +664,100 @@ class ProfileStorage:
                     scores[k] = scores.get(k, 0) + 150
         return scores
 
+    def list_all_rooms(
+        self,
+        *,
+        active_idols: Optional[list[str]] = None,
+        pool_idols: Optional[list[str]] = None,
+    ) -> list[dict]:
+        """Tổng hợp toàn bộ danh sách Room/Idol (đang live + đã thu thập quà/user + trong danh sách bể quét)."""
+        active_set = {x.lstrip("@").strip().lower() for x in (active_idols or []) if x and x.strip()}
+        pool_set = {x.lstrip("@").strip().lower() for x in (pool_idols or []) if x and x.strip()}
+        rooms: dict[str, dict] = {}
+
+        def _ensure(raw_name: str) -> Optional[dict]:
+            clean = (raw_name or "").lstrip("@").strip().lower()
+            if not clean:
+                return None
+            rec = rooms.get(clean)
+            if rec is None:
+                rec = {
+                    "idol_username": clean,
+                    "is_live": clean in active_set,
+                    "in_pool": clean in pool_set or clean in active_set,
+                    "total_coins": 0,
+                    "unique_gifters": 0,
+                    "total_drops": 0,
+                    "user_count": 0,
+                    "last_gift_at": "",
+                }
+                rooms[clean] = rec
+            return rec
+
+        for name in active_set | pool_set:
+            _ensure(name)
+
+        for r in self._conn.execute(
+            """
+            SELECT
+                LOWER(TRIM(idol_username)) AS idol,
+                COALESCE(SUM(total_coins), 0) AS total_coins,
+                COUNT(DISTINCT user_id) AS unique_gifters,
+                COUNT(*) AS total_drops,
+                MAX(sent_at) AS last_gift_at
+            FROM gifts
+            WHERE COALESCE(TRIM(idol_username), '') != ''
+            GROUP BY LOWER(TRIM(idol_username))
+            """
+        ).fetchall():
+            rec = _ensure(r["idol"])
+            if rec is not None:
+                rec["total_coins"] = int(r["total_coins"] or 0)
+                rec["unique_gifters"] = int(r["unique_gifters"] or 0)
+                rec["total_drops"] = int(r["total_drops"] or 0)
+                rec["last_gift_at"] = str(r["last_gift_at"] or "")
+
+        for r in self._conn.execute(
+            """
+            SELECT LOWER(TRIM(idol_username)) AS idol, COUNT(DISTINCT user_id) AS sup_cnt, COALESCE(SUM(room_score), 0) AS sup_coins
+            FROM room_supporters
+            WHERE COALESCE(TRIM(idol_username), '') != ''
+            GROUP BY LOWER(TRIM(idol_username))
+            """
+        ).fetchall():
+            rec = _ensure(r["idol"])
+            if rec is not None:
+                rec["unique_gifters"] = max(rec["unique_gifters"], int(r["sup_cnt"] or 0))
+                if rec["total_coins"] == 0:
+                    rec["total_coins"] = int(r["sup_coins"] or 0)
+
+        for r in self._conn.execute(
+            "SELECT idol_username FROM users WHERE COALESCE(idol_username, '') != ''"
+        ).fetchall():
+            for tok in str(r["idol_username"]).split(","):
+                rec = _ensure(tok)
+                if rec is not None:
+                    rec["user_count"] += 1
+
+        out = list(rooms.values())
+        out.sort(
+            key=lambda x: (
+                1 if x["is_live"] else 0,
+                1 if x["in_pool"] else 0,
+                x["total_coins"],
+                x["unique_gifters"],
+                x["user_count"],
+            ),
+            reverse=True,
+        )
+        return out
+
     def _fetch_gift_breakdowns(
         self,
         user_ids: list[str],
         since_iso: Optional[str] = None,
         until_iso: Optional[str] = None,
+        idol_username: Optional[str] = None,
     ) -> dict[str, dict]:
         """Gom nhóm các món quà từng user đã tặng trong 1 truy vấn batch (tránh N+1 query)."""
         clean_ids = list(dict.fromkeys(uid for uid in user_ids if uid))
@@ -688,6 +777,11 @@ class ProfileStorage:
             if until_iso:
                 time_clauses.append("sent_at <= ?")
                 params.append(until_iso)
+            if idol_username:
+                clean_idol = idol_username.lstrip("@").strip().lower()
+                if clean_idol:
+                    time_clauses.append("LOWER(idol_username) LIKE ?")
+                    params.append(f"%{clean_idol}%")
             time_clause = (" AND " + " AND ".join(time_clauses)) if time_clauses else ""
 
             rows = self._conn.execute(
@@ -829,6 +923,7 @@ class ProfileStorage:
         self,
         search: str = "",
         contacted_by: str = "",
+        idol_username: Optional[str] = None,
         period: str = "all",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
@@ -847,6 +942,11 @@ class ProfileStorage:
         if contacted_by and contacted_by.lower() != "all":
             clauses.append("LOWER(c.contacted_by) = ?")
             params.append(contacted_by.strip().lower())
+        if idol_username:
+            clean_idol = idol_username.lstrip("@").strip().lower()
+            if clean_idol:
+                clauses.append("LOWER(COALESCE(g.idols, '') || ',' || COALESCE(u.idol_username, '')) LIKE ?")
+                params.append(f"%{clean_idol}%")
         if search:
             q = f"%{search.strip().lower()}%"
             clauses.append(
@@ -1934,6 +2034,7 @@ class ProfileStorage:
         has_contact: bool = False,
         country: Optional[str] = None,
         gender: Optional[str] = None,
+        idol_username: Optional[str] = None,
         exclude_creators: bool = False,
         sort_by: str = "score",
         limit: int = 200,
@@ -1942,6 +2043,7 @@ class ProfileStorage:
         Tổng hợp và chấm điểm 'Khách hàng tiềm năng' (0-100 điểm) từ bảng users + gifts + room_supporters
         theo khoảng thời gian tuần / tháng / tùy chọn từ ngày đến ngày.
         """
+        clean_idol_filter = (idol_username or "").lstrip("@").strip().lower()
         since_iso, until_iso = _resolve_time_bounds(period=period, date_from=date_from, date_to=date_to)
         gift_clauses: list[str] = []
         gift_params: list = []
@@ -1951,6 +2053,9 @@ class ProfileStorage:
         if until_iso:
             gift_clauses.append("sent_at <= ?")
             gift_params.append(until_iso)
+        if clean_idol_filter:
+            gift_clauses.append("LOWER(idol_username) LIKE ?")
+            gift_params.append(f"%{clean_idol_filter}%")
         gift_where = f"WHERE {' AND '.join(gift_clauses)}" if gift_clauses else ""
 
         # 1. Gom tổng donate theo user_id trong kỳ (tuần / tháng / tùy chọn / all)
@@ -1990,6 +2095,9 @@ class ProfileStorage:
         if until_iso:
             sup_clauses.append("updated_at <= ?")
             sup_params.append(until_iso)
+        if clean_idol_filter:
+            sup_clauses.append("LOWER(idol_username) LIKE ?")
+            sup_params.append(f"%{clean_idol_filter}%")
         sup_where = f"WHERE {' AND '.join(sup_clauses)}" if sup_clauses else ""
 
         sup_map: dict[str, dict] = {}
@@ -2183,6 +2291,10 @@ class ProfileStorage:
                 _merge_csv_tokens(u["idol_username"] if u else "", g["gift_idols"] if g else ""),
                 s["sup_idols"] if s else "",
             )
+            if clean_idol_filter:
+                idol_tokens_low = [t.strip().lower() for t in idols_merged.split(",") if t.strip()]
+                if not any(clean_idol_filter in tok for tok in idol_tokens_low):
+                    continue
             idol_count = len([t for t in idols_merged.split(",") if t.strip()])
             if min_idols > 0 and idol_count < min_idols:
                 continue
@@ -2400,6 +2512,7 @@ class ProfileStorage:
             [item["user_id"] for item in top_leads if item["period_coins"] > 0 or item["period_gifts"] > 0],
             since_iso=since_iso,
             until_iso=until_iso,
+            idol_username=clean_idol_filter or None,
         )
         for item in top_leads:
             bd = breakdowns.get(item["user_id"])
@@ -2698,8 +2811,15 @@ class ProfileStorage:
             params.append(int(min_coins))
         if idol_username:
             cleaned = idol_username.lstrip("@").strip().lower()
-            clauses.append("(',' || REPLACE(LOWER(u.idol_username), ' ', '') || ',') LIKE ?")
-            params.append(f"%,{cleaned},%")
+            if cleaned:
+                clauses.append(
+                    "(LOWER(u.idol_username) LIKE ? OR EXISTS ("
+                    "SELECT 1 FROM gifts gf WHERE gf.user_id = u.user_id AND LOWER(gf.idol_username) LIKE ?"
+                    ") OR EXISTS ("
+                    "SELECT 1 FROM room_supporters rs WHERE rs.user_id = u.user_id AND LOWER(rs.idol_username) LIKE ?"
+                    "))"
+                )
+                params.extend([f"%{cleaned}%", f"%{cleaned}%", f"%{cleaned}%"])
         if verified_public_only:
             clauses.append("u.privacy_status = 'public_confirmed'")
             clauses.append("COALESCE(u.is_private, 0) = 0")

@@ -16,9 +16,12 @@ import {
 } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
 import { DateRangeBar } from "./DateRangeBar";
+import { RoomFilterSelect } from "./RoomFilterSelect";
 
 interface GiftsTabProps {
   liveGiftSignal: RecentGift | null;
+  roomFilter?: string;
+  onRoomFilterChange?: (room: string) => void;
   onSelectGifter: (userId: string) => void;
   onCopy: (txt: string) => void;
   onNotify?: (msg: string) => void;
@@ -27,6 +30,8 @@ interface GiftsTabProps {
 
 export function GiftsTab({
   liveGiftSignal,
+  roomFilter,
+  onRoomFilterChange,
   onSelectGifter,
   onCopy,
   onNotify,
@@ -35,7 +40,9 @@ export function GiftsTab({
   const [period, setPeriod] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [idol, setIdol] = useState("");
+  const [localIdol, setLocalIdol] = useState("");
+  const idol = roomFilter !== undefined ? roomFilter : localIdol;
+  const setIdol = onRoomFilterChange || setLocalIdol;
   const [minCoins, setMinCoins] = useState("0");
   const [regionMode, setRegionMode] = useState("all");
   const [country, setCountry] = useState("");
@@ -141,12 +148,7 @@ export function GiftsTab({
       {/* Clean Primary Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            value={idol}
-            onChange={(e) => setIdol(e.target.value)}
-            placeholder="🔍 Lọc phòng Idol..."
-            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-44"
-          />
+          <RoomFilterSelect value={idol} onChange={setIdol} placeholder="Tất cả Room Phòng" />
           <CountryQuickChips value={country} onChange={setCountry} />
         </div>
 
@@ -412,7 +414,7 @@ export function GiftsTab({
                         <GiftChips summary={g.gifts_summary} breakdown={g.gifts_breakdown} />
                       </td>
                       <td className="px-3 py-2.5">
-                        <IdolPills idols={g.idols} />
+                        <IdolPills idols={g.idols} activeIdol={idol} onSelectIdol={setIdol} />
                       </td>
                     </tr>
                   ))
@@ -470,7 +472,18 @@ export function GiftsTab({
                             {g.gift_name} <span className="text-sky-600 font-mono font-bold">×{g.repeat_count}</span>
                           </span>
                           <span className="text-slate-400">→</span>
-                          <span className="text-slate-600 font-medium">@{g.idol_username}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const clean = (g.idol_username || "").replace(/^@+/, "").trim();
+                              setIdol(idol.toLowerCase() === clean.toLowerCase() ? "" : clean);
+                            }}
+                            title={`Lọc riêng phòng @${g.idol_username}`}
+                            className="text-slate-700 hover:text-rose-600 font-semibold hover:underline cursor-pointer"
+                          >
+                            @{g.idol_username}
+                          </button>
                         </div>
                       </div>
                     </div>

@@ -47,6 +47,7 @@ export interface AppState {
   running: boolean;
   started_at: string | null;
   active_idols: string[];
+  active_room_viewers?: Record<string, number>;
   pool_size: number;
   stats: LiveStats;
   logs: string[];

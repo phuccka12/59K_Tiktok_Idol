@@ -1,16 +1,29 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download, ExternalLink } from "lucide-react";
+import { Download, ExternalLink, Filter } from "lucide-react";
 import { apiFetch, formatNumber } from "@/lib/api";
 import type { IdolRanking, RoomSupporter } from "@/lib/types";
 import { CountryBadge, LevelBadge, UserAvatar } from "./Badges";
 import { DateRangeBar } from "./DateRangeBar";
+import { RoomFilterSelect } from "./RoomFilterSelect";
 
-export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) => void }) {
+export function IdolsTab({
+  roomFilter,
+  onRoomFilterChange,
+  onJumpToRoomLeads,
+  onSelectGifter,
+}: {
+  roomFilter?: string;
+  onRoomFilterChange?: (room: string) => void;
+  onJumpToRoomLeads?: (room: string) => void;
+  onSelectGifter: (userId: string) => void;
+}) {
   const [idols, setIdols] = useState<IdolRanking[]>([]);
   const [supporters, setSupporters] = useState<RoomSupporter[]>([]);
-  const [idolFilter, setIdolFilter] = useState("");
+  const [localIdol, setLocalIdol] = useState("");
+  const idolFilter = roomFilter !== undefined ? roomFilter : localIdol;
+  const setIdolFilter = onRoomFilterChange || setLocalIdol;
   const [minScore, setMinScore] = useState("100");
   const [regionMode, setRegionMode] = useState("all");
   const [period, setPeriod] = useState("all");
@@ -54,12 +67,7 @@ export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) 
     <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2.5 mb-4">
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            value={idolFilter}
-            onChange={(e) => setIdolFilter(e.target.value)}
-            placeholder="🔍 Lọc Top phòng theo Idol..."
-            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-48"
-          />
+          <RoomFilterSelect value={idolFilter} onChange={setIdolFilter} placeholder="Tất cả Room Phòng" />
           <select
             value={minScore}
             onChange={(e) => setMinScore(e.target.value)}
@@ -142,14 +150,45 @@ export function IdolsTab({ onSelectGifter }: { onSelectGifter: (userId: string) 
                   <tr key={r.idol_username} className="hover:bg-sky-50/50">
                     <td className="px-3 py-2.5 font-mono text-slate-500 font-bold">{i + 1}</td>
                     <td className="px-3 py-2.5">
-                      <a
-                        href={r.idol_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-bold text-slate-900 hover:text-sky-600 inline-flex items-center gap-1"
-                      >
-                        @{r.idol_username} <ExternalLink className="w-3 h-3 text-slate-400" />
-                      </a>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIdolFilter(
+                              idolFilter.toLowerCase() === r.idol_username.toLowerCase()
+                                ? ""
+                                : r.idol_username
+                            )
+                          }
+                          title="Bấm để lọc Top Đóng Góp của phòng này ở bảng bên phải"
+                          className={`font-bold hover:text-sky-600 cursor-pointer ${
+                            idolFilter.toLowerCase() === r.idol_username.toLowerCase()
+                              ? "text-rose-600 underline"
+                              : "text-slate-900"
+                          }`}
+                        >
+                          @{r.idol_username}
+                        </button>
+                        <a
+                          href={r.idol_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Mở phòng LIVE TikTok"
+                          className="text-slate-400 hover:text-sky-600"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        {onJumpToRoomLeads && (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToRoomLeads(r.idol_username)}
+                            title={`Xem toàn bộ Đại Gia tiềm năng của phòng @${r.idol_username}`}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[10px] font-bold cursor-pointer"
+                          >
+                            <Filter className="w-2.5 h-2.5" /> Lọc khách
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 whitespace-nowrap">
                       <div className="font-mono font-extrabold text-amber-600">{formatNumber(r.total_coins)} xu</div>

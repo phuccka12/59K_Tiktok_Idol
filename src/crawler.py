@@ -10,6 +10,7 @@ import re
 import time
 from typing import Any, Callable, Optional
 
+import httpx
 from rich.console import Console
 from rich.table import Table
 from TikTokLive import TikTokLiveClient
@@ -146,6 +147,152 @@ class RoomSessionMetrics:
     last_big_gift_ts: float = 0.0
 
 
+_LOOP_LOCKS: dict[int, tuple[asyncio.Lock, asyncio.Lock]] = {}
+_GLOBAL_SIGN_PAUSE_UNTIL: float = 0.0
+_LIVE_ROOM_SNAPSHOTS: dict[str, dict[str, Any]] = {}
+
+
+def get_live_room_snapshots() -> dict[str, dict[str, Any]]:
+    return dict(_LIVE_ROOM_SNAPSHOTS)
+
+
+def update_live_room_snapshot(username: str, patch: dict[str, Any]) -> dict[str, Any]:
+    clean = (normalize_tiktok_username(username) or username).strip().lower()
+    if not clean:
+        return {}
+    cur = dict(_LIVE_ROOM_SNAPSHOTS.get(clean) or {"username": clean})
+    for k, v in patch.items():
+        if v is not None and v != "":
+            cur[k] = v
+        elif k in ("is_live", "viewer_count", "enter_count"):
+            cur[k] = v
+    cur["username"] = clean
+    cur["checked_at"] = utc_now_iso()
+    _LIVE_ROOM_SNAPSHOTS[clean] = cur
+    return cur
+
+
+def _extract_snapshot_from_room_api(idol_username: str, data: dict[str, Any]) -> dict[str, Any]:
+    user = data.get("user") or {}
+    stats = data.get("stats") or {}
+    live_room = data.get("liveRoom") or {}
+    lr_stats = live_room.get("liveRoomStats") or {}
+    status = int(live_room.get("status") or 0)
+    is_live = status == 2
+    vc = int(lr_stats.get("userCount") or 0) if is_live else 0
+    enter_cnt = int(lr_stats.get("enterCount") or 0)
+    followers = stats.get("followerCount")
+    nickname = str(user.get("nickname") or "").strip()
+    title = str(live_room.get("title") or "").strip()
+    avatar = str(user.get("avatarThumb") or user.get("avatarMedium") or live_room.get("squareCoverImg") or "").strip()
+    room_id_raw = user.get("roomId") or live_room.get("roomId")
+    assess = classify_user_nationality(
+        username=idol_username,
+        nickname=nickname,
+        bio=f"{user.get('signature') or ''} {title}",
+        avatar_url=avatar,
+        account_region=str(user.get("region") or ""),
+    )
+    return update_live_room_snapshot(
+        idol_username,
+        {
+            "nickname": nickname,
+            "title": title,
+            "avatar_url": avatar,
+            "is_live": is_live,
+            "viewer_count": vc,
+            "enter_count": enter_cnt,
+            "follower_count": int(followers) if isinstance(followers, int) else None,
+            "room_id": int(room_id_raw) if room_id_raw else None,
+            "start_time": int(live_room.get("startTime") or 0),
+            "nationality_status": assess.status,
+            "detected_country": assess.detected_country,
+        },
+    )
+
+
+async def probe_tiktok_live_room(idol_username: str) -> dict[str, Any]:
+    """Kiểm tra trực tiếp 1 phòng có đang LIVE không + lấy số người đang xem (viewer_count), tiêu đề, follower."""
+    clean = normalize_tiktok_username(idol_username)
+    if not clean:
+        return {}
+    connect_lock, _ = _get_global_locks()
+    client = TikTokLiveClient(unique_id=f"@{clean}")
+    try:
+        async with connect_lock:
+            try:
+                resp = await FetchRoomIdAPIRoute.fetch_user_room_data(client.web, clean)
+                await asyncio.sleep(0.45)
+                data = resp.get("data") or {}
+                if data:
+                    return _extract_snapshot_from_room_api(clean, data)
+            except Exception:
+                pass
+            fb_rid, fb_status = await _fetch_room_id_from_html_fallback(clean)
+            await asyncio.sleep(0.45)
+            is_live = bool(fb_rid and (fb_status is None or fb_status == 2))
+            assess = classify_user_nationality(username=clean)
+            return update_live_room_snapshot(
+                clean,
+                {
+                    "is_live": is_live,
+                    "room_id": fb_rid,
+                    "viewer_count": _LIVE_ROOM_SNAPSHOTS.get(clean.lower(), {}).get("viewer_count", 0) if is_live else 0,
+                    "nationality_status": assess.status,
+                    "detected_country": assess.detected_country,
+                },
+            )
+    finally:
+        try:
+            await client.web.close()
+        except Exception:
+            pass
+
+
+def _get_global_locks() -> tuple[asyncio.Lock, asyncio.Lock]:
+    loop = asyncio.get_running_loop()
+    lid = id(loop)
+    pair = _LOOP_LOCKS.get(lid)
+    if pair is None:
+        pair = (asyncio.Lock(), asyncio.Lock())
+        _LOOP_LOCKS[lid] = pair
+    return pair
+
+
+async def _fetch_room_id_from_html_fallback(idol_username: str) -> tuple[Optional[int], Optional[int]]:
+    """
+    Fallback lấy (room_id, live_status) trực tiếp từ HTML trang /@idol/live khi API JSON
+    /api-live/user/room/ của TikTok trả về chuỗi rỗng (gây JSONDecodeError).
+    """
+    url = f"https://www.tiktok.com/@{idol_username}/live"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as hc:
+            resp = await hc.get(url)
+            if resp.status_code != 200 or not resp.text:
+                return None, None
+            html = resp.text
+            m_room = re.search(r'"roomId"\s*:\s*"(\d{10,25})"', html)
+            if not m_room:
+                return None, None
+            rid = int(m_room.group(1))
+            # Tìm status gần liveRoomInfo / liveRoom (2 = đang live, 4 = đã tắt live)
+            m_status = re.search(r'"liveRoom[^"]*"\s*:\s*\{[^{}]{0,600}?"status"\s*:\s*(\d+)', html)
+            if not m_status:
+                m_status = re.search(r'"LiveRoomInfo"\s*:\s*\{[^{}]{0,600}?"status"\s*:\s*(\d+)', html)
+            status = int(m_status.group(1)) if m_status else 2
+            return rid, status
+    except Exception:
+        return None, None
+
+
 class TikTokLiveLevelCrawler:
     """Theo dõi 1 hoặc nhiều phòng live idol và lọc profile user theo khoảng cấp độ."""
 
@@ -170,6 +317,7 @@ class TikTokLiveLevelCrawler:
         self._room_metrics: dict[str, RoomSessionMetrics] = {}
         self._stop_event = asyncio.Event()
         self._clients: list[TikTokLiveClient] = []
+        self._clients_by_idol: dict[str, TikTokLiveClient] = {}
         self._watcher_tasks: set[asyncio.Task] = set()
         self._known_idols: set[str] = {u.lower() for u in config.idols}
         self._active_idols: set[str] = set()
@@ -224,6 +372,37 @@ class TikTokLiveLevelCrawler:
     @property
     def active_idols(self) -> list[str]:
         return sorted(self._active_idols)
+
+    @property
+    def active_room_viewers(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for k in self._active_idols:
+            rm = self._room_metrics.get(k)
+            vc = (rm.viewer_count if rm and rm.viewer_count > 0 else 0) or int(
+                _LIVE_ROOM_SNAPSHOTS.get(k, {}).get("viewer_count") or 0
+            )
+            out[k] = vc
+        return out
+
+    def is_idol_connected(self, raw_idol: str) -> bool:
+        key = (normalize_tiktok_username(raw_idol) or raw_idol).strip().lower()
+        client = self._clients_by_idol.get(key)
+        return bool(client is not None and getattr(client, "connected", False))
+
+    async def yield_idol_for_solo(self, raw_idol: str) -> None:
+        """Tạm nhường kết nối 1 phòng từ bể 24/7 sang Tab Crawl Phòng Lẻ để không trùng 2 WebSocket."""
+        key = (normalize_tiktok_username(raw_idol) or raw_idol).strip().lower()
+        if not key:
+            return
+        self._idol_cooldown_until[key] = time.monotonic() + 14400
+        client = self._clients_by_idol.get(key)
+        if client is not None:
+            await self._safe_disconnect(client)
+
+    def resume_idol_after_solo(self, raw_idol: str) -> None:
+        key = (normalize_tiktok_username(raw_idol) or raw_idol).strip().lower()
+        if key:
+            self._idol_cooldown_until.pop(key, None)
 
     @property
     def pool_size(self) -> int:
@@ -734,8 +913,10 @@ class TikTokLiveLevelCrawler:
         async def on_room_ranks(event: RoomUserSeqEvent) -> None:
             rm = self._room_metrics.get(idol_username.lower())
             total_viewers = int(getattr(event, "total", 0) or 0)
-            if rm is not None and total_viewers > 0:
-                rm.viewer_count = total_viewers
+            if total_viewers > 0:
+                if rm is not None:
+                    rm.viewer_count = total_viewers
+                update_live_room_snapshot(idol_username, {"is_live": True, "viewer_count": total_viewers})
 
             contributors = list(getattr(event, "ranks", None) or []) + list(getattr(event, "seats", None) or [])
             for idx, contributor in enumerate(contributors, start=1):
@@ -854,26 +1035,44 @@ class TikTokLiveLevelCrawler:
 
     async def _resolve_room_id_safely(self, client: TikTokLiveClient, idol_username: str) -> int:
         """
-        Lấy room_id trực tiếp từ API (bỏ qua bước cào HTML vốn hay dính cookie chặn gây JSONDecodeError).
-        Giãn cách nhẹ giữa các phòng để tránh TikTok giới hạn tốc độ khi mở nhiều phòng cùng lúc.
+        Lấy room_id + xác minh trạng thái đang LIVE (status == 2) qua khoá điều phối toàn cục.
+        Nếu API /api-live/user/room/ của TikTok nghẽn trả rỗng (JSONDecodeError), tự động chuyển sang
+        fallback đọc HTML /@idol/live ngay lập tức mà không bao giờ văng lỗi đỏ JSONDecodeError.
         """
-        last_exc: Optional[Exception] = None
+        connect_lock, _ = _get_global_locks()
         for attempt in range(3):
-            async with self._connect_lock:
+            async with connect_lock:
                 if self._stop_event.is_set():
                     raise asyncio.CancelledError()
                 try:
-                    room_id = int(await client.web.fetch_room_id_from_api(idol_username))
-                    await asyncio.sleep(1.2)
-                    return room_id
-                except JSONDecodeError as exc:
-                    last_exc = exc
-                    await asyncio.sleep(2.0 * (attempt + 1))
-                except Exception:
-                    await asyncio.sleep(0.8)
+                    resp = await FetchRoomIdAPIRoute.fetch_user_room_data(client.web, idol_username)
+                    await asyncio.sleep(1.1)
+                    data = resp.get("data") or {}
+                    if not data and not resp.get("statusCode", 0) == 0:
+                        raise JSONDecodeError("Empty data", "", 0)
+                    user = data.get("user") or {}
+                    live_room = data.get("liveRoom") or {}
+                    if not user and not live_room:
+                        raise UserNotFoundError(idol_username)
+                    _extract_snapshot_from_room_api(idol_username, data)
+                    status = int(live_room.get("status") or 0)
+                    room_id_raw = user.get("roomId") or live_room.get("roomId")
+                    if status != 2 or not room_id_raw:
+                        raise UserOfflineError(f"@{idol_username} is offline (status={status})")
+                    return int(room_id_raw)
+                except (UserOfflineError, UserNotFoundError):
                     raise
-        assert last_exc is not None
-        raise last_exc
+                except Exception:
+                    # Fallback ngay sang HTML /@idol/live khi JSON API trả rỗng hoặc bị chặn tạm thời
+                    fb_rid, fb_status = await _fetch_room_id_from_html_fallback(idol_username)
+                    await asyncio.sleep(1.2)
+                    if fb_rid:
+                        if fb_status is not None and fb_status != 2:
+                            raise UserOfflineError(f"@{idol_username} is offline (html status={fb_status})")
+                        return fb_rid
+            await asyncio.sleep(1.8 * (attempt + 1))
+
+        raise UserOfflineError(f"Chưa lấy được phiên LIVE của @{idol_username} (TikTok tạm giới hạn tốc độ hoặc phòng đã tắt).")
 
     async def _check_idol_live_and_room_id(self, idol_username: str) -> Optional[int]:
         """
@@ -881,14 +1080,24 @@ class TikTokLiveLevelCrawler:
         (tránh lãng phí lượt ký EulerStream cho các phòng đang offline).
         Trả về room_id nếu đang live (status == 2), ngược lại trả về None.
         """
+        connect_lock, _ = _get_global_locks()
         client = TikTokLiveClient(unique_id=f"@{idol_username}")
         try:
-            async with self._connect_lock:
+            async with connect_lock:
                 if self._stop_event.is_set():
                     return None
-                resp = await FetchRoomIdAPIRoute.fetch_user_room_data(client.web, idol_username)
-                await asyncio.sleep(1.0)
+                try:
+                    resp = await FetchRoomIdAPIRoute.fetch_user_room_data(client.web, idol_username)
+                    await asyncio.sleep(1.0)
+                except JSONDecodeError:
+                    fb_rid, fb_status = await _fetch_room_id_from_html_fallback(idol_username)
+                    await asyncio.sleep(1.0)
+                    if fb_rid and (fb_status is None or fb_status == 2):
+                        return fb_rid
+                    return None
             data = resp.get("data") or {}
+            if data:
+                _extract_snapshot_from_room_api(idol_username, data)
             live_room = data.get("liveRoom") or {}
             user = data.get("user") or {}
             if live_room.get("status") == 2 and user.get("roomId"):
@@ -946,9 +1155,10 @@ class TikTokLiveLevelCrawler:
                         ready_candidates.append(candidate)
 
                 if ready_candidates:
-                    # Ưu tiên phòng có lịch sử nhiều xu ngoại nhất (cộng điểm khám phá nhẹ cho phòng mới chưa test)
+                    # Ưu tiên phòng đông người đang xem + lịch sử nhiều xu ngoại nhất
                     ready_candidates.sort(
-                        key=lambda u: self._idol_scores.get(u.lower(), 250),
+                        key=lambda u: self._idol_scores.get(u.lower(), 250)
+                        + int(_LIVE_ROOM_SNAPSHOTS.get(u.lower(), {}).get("viewer_count") or 0) * 6,
                         reverse=True,
                     )
                     picked = ready_candidates[0]
@@ -1037,24 +1247,28 @@ class TikTokLiveLevelCrawler:
         return "dừng phiên"
 
     async def _watch_idol(self, idol_username: str, initial_room_id: Optional[int] = None) -> None:
+        global _GLOBAL_SIGN_PAUSE_UNTIL
         idol_key = idol_username.lower()
         self._active_idols.add(idol_key)
         self._room_metrics[idol_key] = RoomSessionMetrics()
         pending_room_id = initial_room_id
+        device_block_retries = 0
         try:
             while not self._stop_event.is_set():
                 client = self._build_client(idol_username)
                 self._clients.append(client)
+                self._clients_by_idol[idol_key] = client
                 try:
-                    had_verified_room = pending_room_id is not None
                     resolved_room_id = pending_room_id or await self._resolve_room_id_safely(
                         client, idol_username
                     )
                     pending_room_id = None
 
-                    # Cổng điều phối ký WebSocket toàn cục (tránh dồn dập khi EulerStream báo 429)
-                    async with self._sign_lock:
-                        wait_pause = self._sign_pause_until - time.monotonic()
+                    # Cổng điều phối ký WebSocket toàn cục (chia sẻ giữa bể 24/7 và Tab Phòng Lẻ)
+                    _, sign_lock = _get_global_locks()
+                    async with sign_lock:
+                        pause_until = max(self._sign_pause_until, _GLOBAL_SIGN_PAUSE_UNTIL)
+                        wait_pause = pause_until - time.monotonic()
                         if wait_pause > 0:
                             await asyncio.wait_for(self._stop_event.wait(), timeout=wait_pause)
                         if self._stop_event.is_set():
@@ -1063,9 +1277,9 @@ class TikTokLiveLevelCrawler:
                             room_id=resolved_room_id,
                             fetch_room_info=False,
                             fetch_gift_info=False,
-                            fetch_live_check=not had_verified_room,
+                            fetch_live_check=False,
                         )
-                        await asyncio.sleep(0.6)
+                        await asyncio.sleep(0.8)
 
                     stop_waiter = asyncio.create_task(self._stop_event.wait())
                     wait_tasks: set[asyncio.Task] = {task, stop_waiter}
@@ -1136,6 +1350,7 @@ class TikTokLiveLevelCrawler:
                         wait_sec = max(suggested, 65)
                         limit_kind = "PHÚT"
                     self._sign_pause_until = max(self._sign_pause_until, time.monotonic() + wait_sec)
+                    _GLOBAL_SIGN_PAUSE_UNTIL = max(_GLOBAL_SIGN_PAUSE_UNTIL, self._sign_pause_until)
                     self._log(
                         f"[yellow][GIỚI HẠN EULERSTREAM ({limit_kind})][/yellow] @{idol_username} → "
                         f"tạm dừng ký mới toàn cục {wait_sec}s rồi tự chạy tiếp [dim](đăng ký key miễn phí tại eulerstream.com/pricing dán vào ô EulerStream Key trên web)[/dim]"
@@ -1156,11 +1371,27 @@ class TikTokLiveLevelCrawler:
                     await self._safe_disconnect(client)
                     raise
                 except Exception as exc:
-                    self._log(f"[red][LỖI][/red] @{idol_username}: {type(exc).__name__}: {exc}")
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    if "DEVICE_BLOCKED" in err_str or "WebcastBlockedError" in err_str:
+                        device_block_retries += 1
+                        if device_block_retries <= 2 and not self._stop_event.is_set():
+                            self._log(
+                                f"[yellow][ĐỔI PHIÊN KẾT NỐI][/yellow] TikTok tạm chặn phiên ẩn danh vào @{idol_username} "
+                                f"→ tự tạo phiên mới thử lại sau {4 * device_block_retries}s..."
+                            )
+                            await asyncio.sleep(4.0 * device_block_retries)
+                            continue
+                        self._log(
+                            f"[yellow][TẠM BỎ QUA][/yellow] @{idol_username} đang giới hạn truy cập khách ẩn danh (DEVICE_BLOCKED)."
+                        )
+                        return
+                    self._log(f"[red][LỖI][/red] @{idol_username}: {err_str}")
                     if self.config.continuous_rotate or self.config.retry_offline_seconds <= 0:
                         return
                 finally:
                     await self._safe_disconnect(client)
+                    if self._clients_by_idol.get(idol_key) is client:
+                        self._clients_by_idol.pop(idol_key, None)
                     if client in self._clients:
                         self._clients.remove(client)
 

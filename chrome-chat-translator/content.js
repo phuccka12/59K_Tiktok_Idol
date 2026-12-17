@@ -97,13 +97,15 @@
     useGemini: true,
     aiProvider: "xkiro",
     xkiroModel: "qwen/qwen3.8-omni-flash:free",
+    kiroAwsModel: "claude-sonnet-4-5",
     aiTone: "friendly",
     dockAnchor: "bottom-right",
     dockCustomPos: null,
     drawerCustomPos: null,
     keepDrawerOpen: false,
     hasGeminiKey: false,
-    hasXkiroKey: false
+    hasXkiroKey: false,
+    hasKiroAwsKey: false
   };
 
   function isStudioPage() {
@@ -1392,6 +1394,7 @@
           <span id="ct-contact-pill" class="ct-contact-pill" title="Đang nhớ hồ sơ riêng cho khách này"></span>
         </div>
         <div class="ct-pos-bar">
+          <button id="ct-harvest-live" class="ct-btn ct-btn-ghost" style="display:none;padding:3px 7px;font-size:10.5px;color:#fda4af;border-color:rgba(244,63,94,0.38);" title="Quét toàn bộ link LIVE đang hiện trên trang TikTok này & gửi thẳng về Radar Săn LIVE của TikTok Studio">📡 LIVE</button>
           <button id="ct-close-drawer" class="ct-btn ct-btn-ghost" style="padding:3px 8px;" title="Đóng bảng (Alt + Q)">✕</button>
         </div>
       </div>
@@ -1497,7 +1500,11 @@
   const $fabBtn = shadow.getElementById("ct-fab-btn");
   const $drawer = shadow.getElementById("ct-drawer");
   const $drawerHead = shadow.getElementById("ct-drawer-head");
+  const $btnHarvestLive = shadow.getElementById("ct-harvest-live");
   const $btnCloseDrawer = shadow.getElementById("ct-close-drawer");
+  if ($btnHarvestLive && location.hostname.toLowerCase().includes("tiktok.com")) {
+    $btnHarvestLive.style.display = "inline-flex";
+  }
   const $vipCard = shadow.getElementById("ct-vip-card");
   const $vipCc = shadow.getElementById("ct-vip-cc");
   const $vipStatus = shadow.getElementById("ct-vip-status");
@@ -1648,6 +1655,81 @@
   }
 
   $btnVipSaveNote.addEventListener("click", saveCurrentVipNote);
+
+  function parseCompactViewerNumber(raw) {
+    const s = String(raw || "").trim().replace(/\s+/g, "").toUpperCase();
+    if (!s) return 0;
+    const m = s.match(/^(\d+(?:[.,]\d+)?)([KM])?$/);
+    if (!m) return 0;
+    let num = parseFloat(m[1].replace(",", "."));
+    if (Number.isNaN(num)) return 0;
+    if (m[2] === "K") num *= 1000;
+    else if (m[2] === "M") num *= 1000000;
+    return Math.round(num);
+  }
+
+  function harvestTikTokLiveRoomsOnPage() {
+    const map = new Map();
+    const addRoom = (username, extra = {}) => {
+      const u = String(username || "").trim().replace(/^@+/, "").toLowerCase();
+      if (!u || !/^[a-z0-9._]{2,40}$/.test(u)) return;
+      const prev = map.get(u) || { username: u, viewer_count: 0, title: "", source: "extension" };
+      if ((extra.viewer_count || 0) > prev.viewer_count) prev.viewer_count = extra.viewer_count;
+      if (extra.title && !prev.title) prev.title = String(extra.title).slice(0, 120);
+      map.set(u, prev);
+    };
+
+    // 1. Current page if watching @username/live
+    const curMatch = location.pathname.match(/^\/@([A-Za-z0-9._]{2,40})\/live/i);
+    if (curMatch) {
+      let curViewers = 0;
+      const vEl = document.querySelector('[data-e2e="live-people-count"], [class*="DivViewerCount"], [class*="SpanViewerCount"]');
+      if (vEl?.textContent) curViewers = parseCompactViewerNumber(vEl.textContent);
+      addRoom(curMatch[1], { viewer_count: curViewers, title: document.title || "" });
+    }
+
+    // 2. All LIVE cards / links on tiktok.com/live, search/live, sidebar recommendations
+    document.querySelectorAll('a[href*="/@"]').forEach((a) => {
+      const href = String(a.getAttribute("href") || "");
+      const m = href.match(/\/@([A-Za-z0-9._]{2,40})\/live/i);
+      if (!m) return;
+      let viewers = 0;
+      const card = a.closest('[data-e2e*="live"], [class*="LiveCard"], [class*="ItemContainer"]') || a;
+      const txt = String(card?.innerText || "").trim();
+      const vm = txt.match(/\b(\d+(?:[.,]\d+)?[KMkm]?)\s*(?:viewers|người xem|watching)?\b/);
+      if (vm) viewers = parseCompactViewerNumber(vm[1]);
+      addRoom(m[1], { viewer_count: viewers });
+    });
+
+    return Array.from(map.values());
+  }
+
+  if ($btnHarvestLive) {
+    $btnHarvestLive.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rooms = harvestTikTokLiveRoomsOnPage();
+      if (!rooms.length) {
+        showToast("⚠️ Chưa thấy link @idol/live nào trên trang này (hãy mở tiktok.com/live hoặc tìm LIVE)!");
+        return;
+      }
+      const prev = $btnHarvestLive.textContent;
+      $btnHarvestLive.textContent = `⏳ ${rooms.length}`;
+      chrome.runtime.sendMessage({ type: "STUDIO_INGEST_RADAR", rooms }, (res) => {
+        $btnHarvestLive.textContent = prev;
+        if (chrome.runtime?.lastError || !res?.ok) {
+          showToast(`❌ ${res?.error || "Chưa gửi được về Studio"}`);
+          return;
+        }
+        if (!res.relayedTo) {
+          const clip = rooms.map((r) => `https://www.tiktok.com/@${r.username}/live`).join("\n");
+          navigator.clipboard?.writeText(clip).catch(() => {});
+          showToast(`📋 Đã gom & copy ${rooms.length} link LIVE (mở tab TikTok Studio để tự đồng bộ)!`);
+        } else {
+          showToast(`📡 Đã bắn ${rooms.length} phòng LIVE sang Radar TikTok Studio để đo người xem!`);
+        }
+      });
+    });
+  }
   $vipNote.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -1846,14 +1928,22 @@
 
   function isAiProvider(providerStr) {
     const s = String(providerStr || "").toLowerCase();
-    return s.startsWith("gemini") || s.startsWith("xkiro");
+    return s.startsWith("gemini") || s.startsWith("xkiro") || s.startsWith("kiro-aws") || s.startsWith("kiro_aws");
+  }
+
+  function resolveUiActiveProvider() {
+    if (settings.aiProvider === "kiro_aws" && settings.hasKiroAwsKey) return "kiro_aws";
+    if (settings.aiProvider === "xkiro" && settings.hasXkiroKey) return "xkiro";
+    if (settings.aiProvider === "gemini" && settings.hasGeminiKey) return "gemini";
+    if (settings.hasKiroAwsKey) return "kiro_aws";
+    if (settings.hasXkiroKey) return "xkiro";
+    if (settings.hasGeminiKey) return "gemini";
+    return settings.aiProvider || "xkiro";
   }
 
   function isAiCurrentlyActive() {
-    const isXk =
-      settings.aiProvider === "xkiro" || (!settings.hasGeminiKey && settings.hasXkiroKey);
-    const hasKey = isXk ? settings.hasXkiroKey : settings.hasGeminiKey || settings.hasXkiroKey;
-    return Boolean(settings.useGemini && hasKey);
+    const hasAny = Boolean(settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
+    return Boolean(settings.useGemini && hasAny);
   }
 
   function syncDockUI() {
@@ -1863,24 +1953,36 @@
     $drawerLang.value = settings.targetLang;
     $autoChat.checked = Boolean(settings.autoTranslateChat);
     $tone.value = settings.aiTone || "friendly";
-    const isXk =
-      settings.aiProvider === "xkiro" || (!settings.hasGeminiKey && settings.hasXkiroKey);
-    const hasKey = isXk ? settings.hasXkiroKey : settings.hasGeminiKey || settings.hasXkiroKey;
+    const activeProv = resolveUiActiveProvider();
+    const hasKey = Boolean(settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
     const aiOn = Boolean(settings.useGemini && hasKey);
     const shortXk = String(settings.xkiroModel || "xKiro")
       .split("/")
       .pop()
       .replace(/:free$/i, "")
       .slice(0, 16);
-    $engineBadge.textContent = aiOn ? (isXk ? `⚡ ${shortXk}` : "🧠 Gemini AI") : "⚡ Free";
+    const shortAws = String(settings.kiroAwsModel || "Kiro AWS")
+      .split("/")
+      .pop()
+      .replace(/^us\.anthropic\./i, "")
+      .slice(0, 16);
+    $engineBadge.textContent = aiOn
+      ? activeProv === "kiro_aws"
+        ? `☁️ ${shortAws}`
+        : activeProv === "xkiro"
+          ? `⚡ ${shortXk}`
+          : "🧠 Gemini AI"
+      : "⚡ Free";
     $engineBadge.style.background = aiOn ? "rgba(168,85,247,0.28)" : "rgba(14,165,233,0.2)";
     $engineBadge.style.color = aiOn ? "#e9d5ff" : "#7dd3fc";
     $engineBadge.title = aiOn
-      ? isXk
-        ? `Đang chạy xKiro (${settings.xkiroModel})`
-        : "Đang chạy bộ não Gemini AI"
+      ? activeProv === "kiro_aws"
+        ? `Đang chạy Kiro AWS (${settings.kiroAwsModel}) · Bấm để chuyển bộ não AI`
+        : activeProv === "xkiro"
+          ? `Đang chạy xKiro (${settings.xkiroModel}) · Bấm để chuyển bộ não AI`
+          : "Đang chạy bộ não Gemini AI · Bấm để chuyển bộ não AI"
       : !hasKey
-        ? `Chưa lưu thấy ${isXk ? "xKiro" : "Gemini"} API Key — bấm icon Extension trên thanh Chrome để dán Key`
+        ? "Chưa lưu API Key — bấm icon ChatTrans trên thanh Chrome để dán Key Kiro AWS / xKiro / Gemini"
         : "Đang tắt công tắc AI trong Popup";
     if (activeContactId && settings.rememberContactLang) {
       const shortName = activeContactId.includes(":")
@@ -2103,11 +2205,14 @@
       const ok = await replaceEditableText(el, res.translatedText);
       const info = getLangInfo(settings.targetLang);
       const detInfo = getLangInfo(res.detectedLang || "vi");
-      const via = String(res.provider || "").startsWith("xkiro")
-        ? "⚡ xKiro"
-        : isAiProvider(res.provider)
-          ? "🧠 Gemini"
-          : "⚡ Free";
+      const pStr = String(res.provider || "");
+      const via = pStr.startsWith("kiro-aws")
+        ? "☁️ Kiro AWS"
+        : pStr.startsWith("xkiro")
+          ? "⚡ xKiro"
+          : isAiProvider(pStr)
+            ? "🧠 Gemini"
+            : "⚡ Free";
       if (ok) {
         markActiveVipContactedIfAny();
         showToast(`${via} · ${detInfo.flag} → ${info.flag} ${info.label}`, {
@@ -2149,11 +2254,19 @@
 
   $engineBadge.addEventListener("click", (e) => {
     e.stopPropagation();
-    const next = settings.aiProvider === "xkiro" ? "gemini" : "xkiro";
+    const order = ["xkiro", "kiro_aws", "gemini"];
+    const curIdx = order.indexOf(settings.aiProvider);
+    const next = order[(curIdx + 1) % order.length];
     settings.aiProvider = next;
     safeStorageSet({ aiProvider: next, v26ProviderMigrated: true });
     syncDockUI();
-    showToast(next === "xkiro" ? `⚡ Đã chuyển sang xKiro (${settings.xkiroModel})` : "🧠 Đã chuyển sang Gemini AI");
+    const msg =
+      next === "kiro_aws"
+        ? `☁️ Đã chuyển sang Kiro AWS (${settings.kiroAwsModel})`
+        : next === "xkiro"
+          ? `⚡ Đã chuyển sang xKiro (${settings.xkiroModel})`
+          : "🧠 Đã chuyển sang Gemini AI";
+    showToast(msg);
     if ($scratch.value.trim()) runScratchTranslate(true);
   });
 
@@ -2251,11 +2364,14 @@
     lastScratchTranslated = res.translatedText;
     lastAltTranslated = res.altText || "";
     const isGemini = isAiProvider(res.provider);
-    const via = String(res.provider || "").startsWith("xkiro")
-      ? "⚡ xKiro"
-      : isGemini
-        ? "🧠 Gemini"
-        : "⚡ Google";
+    const pStr = String(res.provider || "");
+    const via = pStr.startsWith("kiro-aws")
+      ? "☁️ Kiro AWS"
+      : pStr.startsWith("xkiro")
+        ? "⚡ xKiro"
+        : isGemini
+          ? "🧠 Gemini"
+          : "⚡ Google";
     const ctxTag = ctx && isGemini ? " · 📖 Ngữ cảnh" : "";
     const detCode = String(res.detectedLang || "auto").toLowerCase();
     const detInfo = getLangInfo(detCode);
@@ -2739,6 +2855,16 @@
         },
         "*"
       );
+    } else if (msg?.type === "INGEST_RADAR_ROOMS" && isStudioPage()) {
+      window.postMessage(
+        {
+          source: "CHATTRANS_EXTENSION",
+          type: "INGEST_RADAR_ROOMS",
+          rooms: msg.rooms || [],
+          rawText: msg.rawText || ""
+        },
+        "*"
+      );
     }
   });
 
@@ -3083,7 +3209,7 @@
   let activeBatchFlushes = 0;
   const MAX_CONCURRENT_BATCHES = 2;
 
-  function renderSingleBubbleSubtitle(it, res) {
+  function renderSingleBubbleSubtitle(it, res, opts = {}) {
     if (!document.contains(it.node) || getRawNodeTextWithoutSub(it.node) !== it.text) {
       it.placeholder?.remove();
       delete it.node.dataset.chattransSrc;
@@ -3097,7 +3223,19 @@
       res.translatedText.trim().toLowerCase() === it.text.toLowerCase();
 
     if (invalid) {
-      it.placeholder?.remove();
+      if (res?.detectedLang === "vi" && looksVietnamese(it.text)) {
+        it.subtitleEl?.remove();
+        it.placeholder?.remove();
+        return "invalid";
+      }
+      // Keep loading placeholder during Stage 1 preview on slang ("wyd", "wkwk") so layout doesn't flash;
+      // and NEVER erase an already-rendered valid Stage 1 subtitle if Stage 2 AI times out!
+      if (!opts.isPreview && !it.hasRenderedValid) {
+        it.placeholder?.remove();
+        if (it.subtitleEl?.classList.contains("ct-loading")) {
+          it.subtitleEl.remove();
+        }
+      }
       return "invalid";
     }
 
@@ -3127,6 +3265,8 @@
 
     const sub = it.subtitleEl || it.placeholder || document.createElement("div");
     it.subtitleEl = sub;
+    it.hasRenderedValid = true;
+    it.placeholder = null;
     const roleCls = it.speaker === "me" ? " ct-me" : "";
     sub.className = `chattrans-inline-sub${roleCls}${it.surfaceDark ? " ct-dark" : ""}`;
     const info = getLangInfo(res.detectedLang);
@@ -3209,7 +3349,7 @@
             for (let k = 0; k < networkIndices.length; k++) {
               const fastRes = fastBatch.results[k];
               if (fastRes?.ok && fastRes.translatedText) {
-                renderSingleBubbleSubtitle(batchItems[networkIndices[k]], fastRes);
+                renderSingleBubbleSubtitle(batchItems[networkIndices[k]], fastRes, { isPreview: true });
               }
             }
           })
@@ -3491,6 +3631,7 @@
       {
         geminiApiKey: "",
         xkiroApiKey: "",
+        kiroAwsApiKey: "",
         [CONTACT_LANG_KEY]: {},
         [CONTACTS_V2_KEY]: {},
         [VIP_DOSSIERS_KEY]: {}
@@ -3504,7 +3645,8 @@
           ...settings,
           ...stored,
           hasGeminiKey: Boolean(String(localCfg.geminiApiKey || "").trim()),
-          hasXkiroKey: Boolean(String(localCfg.xkiroApiKey || "").trim())
+          hasXkiroKey: Boolean(String(localCfg.xkiroApiKey || "").trim()),
+          hasKiroAwsKey: Boolean(String(localCfg.kiroAwsApiKey || "").trim())
         };
         loadPerChatLang();
         const openedByVipHash = ingestVipHashFromUrl();
@@ -3527,6 +3669,10 @@
       }
       if (changes.xkiroApiKey) {
         settings.hasXkiroKey = Boolean(String(changes.xkiroApiKey.newValue || "").trim());
+        syncDockUI();
+      }
+      if (changes.kiroAwsApiKey) {
+        settings.hasKiroAwsKey = Boolean(String(changes.kiroAwsApiKey.newValue || "").trim());
         syncDockUI();
       }
       if (changes[CONTACTS_V2_KEY]?.newValue || changes[CONTACT_LANG_KEY]?.newValue) {

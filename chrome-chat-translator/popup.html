@@ -287,8 +287,8 @@
     .chip:hover { border-color: #a855f7; color: #fff; }
     .provider-switch {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 5px;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
       background: var(--bg);
       padding: 3px;
       border-radius: 10px;
@@ -338,7 +338,7 @@
     <div class="brand">
       <div class="logo">🧠</div>
       <div>
-        <div class="brand-name">ChatTrans AI <span style="font-size:10px;font-weight:700;color:#a855f7;">v3.1</span></div>
+        <div class="brand-name">ChatTrans AI <span style="font-size:10px;font-weight:700;color:#a855f7;">v3.2</span></div>
         <div class="brand-sub">Dịch chat 2 chiều · TikTok LIVE &amp; VIP CRM</div>
       </div>
     </div>
@@ -370,8 +370,71 @@
       </label>
 
       <div class="provider-switch">
-        <button type="button" class="prov-btn active" data-provider="xkiro">⚡ xKiro (Mọi Model)</button>
-        <button type="button" class="prov-btn" data-provider="gemini">🧠 Gemini AI</button>
+        <button type="button" class="prov-btn active" data-provider="xkiro">⚡ xKiro</button>
+        <button type="button" class="prov-btn" data-provider="kiro_aws">☁️ Kiro AWS</button>
+        <button type="button" class="prov-btn" data-provider="gemini">🧠 Gemini</button>
+      </div>
+
+      <!-- Kiro AWS Panel (Claude / kiro2api / kirocc / AWS Bedrock ABSK) -->
+      <div id="kiroAwsBox" style="display:none;flex-direction:column;gap:8px;">
+        <div class="input-group">
+          <div class="key-wrap">
+            <input id="kiroAwsApiKey" type="password" placeholder="Dán Kiro AWS Key (sk-..., ksk_..., ABSK...)..." autocomplete="off" />
+            <button id="toggleKiroAwsEye" class="eye-btn" type="button" title="Hiện / ẩn key">👁</button>
+          </div>
+          <button id="testKiroAwsBtn" class="btn-test" type="button">🧪 Test</button>
+        </div>
+        <div id="kiroAwsStatus" class="status-box"></div>
+        <div class="field">
+          <span class="field-label">Chọn Model Kiro AWS (Claude 4.5 / 4 / 3.7 / Bedrock)</span>
+          <select id="kiroAwsModelSelect">
+            <optgroup label="☁️ Kiro AWS Claude (Chuẩn Dịch & Gợi ý Chat)">
+              <option value="claude-sonnet-4-5">👑 Claude Sonnet 4.5 (Khuyên dùng · Tự nhiên nhất)</option>
+              <option value="claude-haiku-4-5">⚡ Claude Haiku 4.5 (Siêu nhanh · Độ trễ thấp)</option>
+              <option value="claude-sonnet-4-5-20250929">👑 Claude Sonnet 4.5 (20250929)</option>
+              <option value="claude-haiku-4-5-20251001">⚡ Claude Haiku 4.5 (20251001)</option>
+              <option value="claude-sonnet-4-20250514">✨ Claude Sonnet 4 (20250514)</option>
+              <option value="claude-opus-4-5">🧠 Claude Opus 4.5</option>
+              <option value="claude-3-7-sonnet-20250219">✨ Claude 3.7 Sonnet</option>
+              <option value="claude-3-5-sonnet-20241022">Claude 3.5 Sonnet v2</option>
+              <option value="claude-3-5-haiku-20241022">⚡ Claude 3.5 Haiku</option>
+            </optgroup>
+            <optgroup label="🔶 AWS Bedrock Direct (Cho Key ABSK...)">
+              <option value="us.anthropic.claude-sonnet-4-5-20250929-v1:0">Bedrock · Claude Sonnet 4.5 (US)</option>
+              <option value="us.anthropic.claude-haiku-4-5-20251001-v1:0">Bedrock · Claude Haiku 4.5 (US)</option>
+              <option value="us.anthropic.claude-sonnet-4-20250514-v1:0">Bedrock · Claude Sonnet 4 (US)</option>
+              <option value="us.anthropic.claude-3-7-sonnet-20250219-v1:0">Bedrock · Claude 3.7 Sonnet (US)</option>
+              <option value="us.anthropic.claude-3-5-haiku-20241022-v1:0">Bedrock · Claude 3.5 Haiku (US)</option>
+              <option value="us.amazon.nova-pro-v1:0">Bedrock · Amazon Nova Pro</option>
+              <option value="us.amazon.nova-lite-v1:0">Bedrock · Amazon Nova Lite</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <span class="field-label">Hoặc gõ tên Model</span>
+            <input id="kiroAwsModel" type="text" placeholder="claude-sonnet-4-5" autocomplete="off" />
+          </div>
+          <div class="field">
+            <span class="field-label">Base URL Kiro AWS Gateway</span>
+            <input id="kiroAwsBaseUrl" type="text" placeholder="https://.../v1 (để trống nếu ABSK)" autocomplete="off" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <span class="field-label">Chuẩn giao thức API</span>
+            <select id="kiroAwsProtocol">
+              <option value="auto">🔄 Tự nhận diện (Auto)</option>
+              <option value="anthropic">Anthropic (/v1/messages)</option>
+              <option value="openai">OpenAI (/v1/chat/completions)</option>
+              <option value="bedrock">AWS Bedrock (ABSK Converse)</option>
+            </select>
+          </div>
+          <div class="field">
+            <span class="field-label">AWS Region (nếu dùng ABSK)</span>
+            <input id="kiroAwsRegion" type="text" placeholder="us-east-1" autocomplete="off" />
+          </div>
+        </div>
       </div>
 
       <!-- Gemini Panel -->

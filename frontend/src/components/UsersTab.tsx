@@ -17,12 +17,15 @@ import { apiFetch, ApiError, COUNTRY_FILTER_OPTIONS, GENDER_FILTER_OPTIONS, form
 import { launchVipOutreach } from "@/lib/chattransBridge";
 import { loadDmTemplate, renderDmMessage } from "@/lib/dmTemplate";
 import type { CrawledUser } from "@/lib/types";
-import { CountryBadge, CountryQuickChips, GenderBadge, LevelBadge, UserAvatar } from "./Badges";
+import { CountryBadge, CountryQuickChips, GenderBadge, IdolPills, LevelBadge, UserAvatar } from "./Badges";
 import { GoogleSheetModal } from "./GoogleSheetModal";
 import { DateRangeBar } from "./DateRangeBar";
+import { RoomFilterSelect } from "./RoomFilterSelect";
 
 interface UsersTabProps {
   isAdmin: boolean;
+  roomFilter?: string;
+  onRoomFilterChange?: (room: string) => void;
   onSelectGifter: (userId: string) => void;
   onCopy: (txt: string) => void;
   onNotify: (msg: string) => void;
@@ -31,12 +34,17 @@ interface UsersTabProps {
 
 export function UsersTab({
   isAdmin,
+  roomFilter,
+  onRoomFilterChange,
   onSelectGifter,
   onCopy,
   onNotify,
   onCountChange,
 }: UsersTabProps) {
   const [search, setSearch] = useState("");
+  const [localIdol, setLocalIdol] = useState("");
+  const idol = roomFilter !== undefined ? roomFilter : localIdol;
+  const setIdol = onRoomFilterChange || setLocalIdol;
   const [contacted, setContacted] = useState("all");
   const [period, setPeriod] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
@@ -57,6 +65,7 @@ export function UsersTab({
   const buildQuery = useCallback(() => {
     const p = new URLSearchParams();
     if (search.trim()) p.set("search", search.trim());
+    if (idol.trim()) p.set("idol", idol.replace(/^@+/, "").trim());
     if (contacted !== "all") p.set("contacted", contacted);
     if (dateFrom) p.set("date_from", dateFrom);
     if (dateTo) p.set("date_to", dateTo);
@@ -67,7 +76,7 @@ export function UsersTab({
     p.set("sort_by", sortBy);
     p.set("limit", String(limit));
     return p.toString();
-  }, [search, contacted, period, dateFrom, dateTo, hasContact, country, gender, sortBy, limit]);
+  }, [search, idol, contacted, period, dateFrom, dateTo, hasContact, country, gender, sortBy, limit]);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -128,6 +137,7 @@ export function UsersTab({
 
   function resetFilters() {
     setSearch("");
+    setIdol("");
     setContacted("all");
     setPeriod("all");
     setDateFrom("");
@@ -144,11 +154,12 @@ export function UsersTab({
       {/* Clean 1-Row Main Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
+          <RoomFilterSelect value={idol} onChange={setIdol} placeholder="Tất cả Room Phòng" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="🔍 Tìm user, bio, idol..."
-            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-52"
+            placeholder="🔍 Tìm user, bio..."
+            className="rounded-xl border border-slate-300 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:border-sky-500 outline-none w-44"
           />
           <CountryQuickChips value={country} onChange={setCountry} />
         </div>
@@ -420,7 +431,9 @@ export function UsersTab({
                   <td className="px-3 py-2.5 whitespace-nowrap">
                     <CountryBadge country={u.detected_country || u.detected_language || u.nationality_status} />
                   </td>
-                  <td className="px-3 py-2.5 text-slate-600 font-medium">@{u.idol_username}</td>
+                  <td className="px-3 py-2.5">
+                    <IdolPills idols={u.idol_username} activeIdol={idol} onSelectIdol={setIdol} />
+                  </td>
                   <td className="px-3 py-2.5 text-center" onClick={(e) => e.stopPropagation()}>
                     <input
                       type="checkbox"
@@ -476,6 +489,7 @@ export function UsersTab({
         dataset="users"
         filters={{
           search,
+          idol: idol.replace(/^@+/, "").trim(),
           contacted,
           period: dateFrom || dateTo ? "all" : period,
           date_from: dateFrom,
