@@ -16,6 +16,7 @@ from src.foreign_filter import classify_user_nationality, estimate_user_gender
 from src.models import EXPORT_COLUMNS, UserProfile
 
 _STORAGE_SCHEMA_LOCK = threading.Lock()
+_PROFILE_WRITE_LOCK = threading.RLock()
 _INITIALIZED_PROFILE_DBS: set[str] = set()
 
 COUNTRY_GROUPS: dict[str, set[str]] = {
@@ -170,11 +171,17 @@ class ProfileStorage:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            self.db_path,
+            timeout=5.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=15000")
+        self._conn.execute("PRAGMA busy_timeout=3000")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
         self._conn.execute("PRAGMA temp_store=MEMORY")
         resolved_key = str(self.db_path.resolve())
         if resolved_key not in _INITIALIZED_PROFILE_DBS:
@@ -1225,6 +1232,7 @@ class ProfileStorage:
             ),
         )
         if cur.rowcount == 0:
+            self._conn.commit()
             return False
         self._conn.execute(
             """

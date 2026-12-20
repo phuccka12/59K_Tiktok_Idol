@@ -48,6 +48,7 @@ from src.clipboard_watcher import (
 )
 from src.discoverer import DiscoveredLiveRoom, save_discovered_to_idols_file
 from src.enricher import PublicProfileEnricher
+from src.gift_effects import gift_effects_manager
 from src.extractor import (
     extract_cohost_opponents,
     extract_gift_icon_url,
@@ -134,6 +135,8 @@ class PendingGiftStreak:
     max_repeat: int
     dedupe_key: str
     last_ts: float
+    effect_id: int = 0
+    last_emit_ts: float = 0.0
 
 
 @dataclass
@@ -541,6 +544,7 @@ class TikTokLiveLevelCrawler:
         repeat_count: int,
         unit_coins: int,
         dedupe_key: str = "",
+        effect_id: int = 0,
     ) -> None:
         if self._mark_seen_dedupe_key(dedupe_key):
             return
@@ -598,6 +602,7 @@ class TikTokLiveLevelCrawler:
                 "gift_id": gift_id,
                 "gift_name": gift_name,
                 "gift_icon_url": gift_icon_url,
+                "effect_id": int(effect_id or 0),
                 "repeat_count": repeat_count,
                 "unit_coins": unit_coins,
                 "total_coins": total_coins,
@@ -630,6 +635,7 @@ class TikTokLiveLevelCrawler:
                     repeat_count=st.max_repeat,
                     unit_coins=st.unit_coins,
                     dedupe_key=st.dedupe_key,
+                    effect_id=st.effect_id,
                 )
 
     async def _streak_sweeper_worker(self) -> None:
@@ -671,6 +677,14 @@ class TikTokLiveLevelCrawler:
         gift_id = int(getattr(gift, "id", 0) or 0)
         group_id = int(getattr(event, "group_id", 0) or 0)
         gift_icon_url = extract_gift_icon_url(gift)
+        raw_effect_id = int(getattr(gift, "primary_effect_id", 0) or 0)
+        effect_id = gift_effects_manager.register_live_gift(
+            gift_id=gift_id,
+            gift_name=gift_name,
+            unit_coins=unit_coins,
+            effect_id=raw_effect_id,
+            icon_url=gift_icon_url,
+        )
 
         order_id = str(getattr(event, "order_id", "") or getattr(event, "log_id", "") or "").strip()
         common = getattr(event, "common", None) or getattr(event, "base_message", None)
@@ -701,8 +715,37 @@ class TikTokLiveLevelCrawler:
                     repeat_count=prev.max_repeat,
                     unit_coins=prev.unit_coins,
                     dedupe_key=prev.dedupe_key,
+                    effect_id=prev.effect_id,
                 )
                 prev = None
+
+            now_mono = time.monotonic()
+            new_repeat = max(repeat_count, prev.max_repeat if prev else 0)
+            last_emit = prev.last_emit_ts if prev else 0.0
+            if now_mono - last_emit >= 0.30 and (profile.nationality_status != "vietnamese" or self.config.region_mode == "all"):
+                last_emit = now_mono
+                self._emit_event(
+                    "gift_streak",
+                    {
+                        "streak_id": f"{idol_key}:{profile.user_id}:{gift_id}:{group_id}",
+                        "user_id": profile.user_id,
+                        "username": profile.username or profile.user_id,
+                        "nickname": profile.nickname,
+                        "profile_url": profile.profile_url,
+                        "avatar_url": profile.avatar_url,
+                        "gifter_level": profile.gifter_level,
+                        "nationality_status": profile.nationality_status,
+                        "detected_country": profile.detected_country,
+                        "idol_username": idol_username,
+                        "gift_id": gift_id,
+                        "gift_name": gift_name,
+                        "gift_icon_url": gift_icon_url,
+                        "effect_id": effect_id,
+                        "repeat_count": new_repeat,
+                        "unit_coins": unit_coins,
+                        "total_coins": new_repeat * unit_coins,
+                    },
+                )
 
             self._active_streaks[streak_key] = PendingGiftStreak(
                 profile=profile,
@@ -711,15 +754,18 @@ class TikTokLiveLevelCrawler:
                 gift_name=gift_name,
                 gift_icon_url=gift_icon_url,
                 unit_coins=unit_coins,
-                max_repeat=max(repeat_count, prev.max_repeat if prev else 0),
+                max_repeat=new_repeat,
                 dedupe_key=dedupe_key,
-                last_ts=time.monotonic(),
+                last_ts=now_mono,
+                effect_id=effect_id,
+                last_emit_ts=last_emit,
             )
             return
 
         pending = self._active_streaks.pop(streak_key, None)
         final_repeat = max(repeat_count, pending.max_repeat if pending else 0)
         final_dedupe = dedupe_key or (pending.dedupe_key if pending else "")
+        final_effect = effect_id or (pending.effect_id if pending else 0)
         self._commit_gift_record(
             profile=profile,
             idol_username=idol_username,
@@ -729,6 +775,7 @@ class TikTokLiveLevelCrawler:
             repeat_count=final_repeat,
             unit_coins=unit_coins,
             dedupe_key=final_dedupe,
+            effect_id=final_effect,
         )
 
     async def _handle_raw_user(

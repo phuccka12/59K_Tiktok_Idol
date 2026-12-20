@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel
@@ -32,6 +32,7 @@ from src.crawler import (
 from src.discoverer import DiscoveredLiveRoom, discover_live_rooms, save_discovered_to_idols_file
 from src.enricher import PublicProfileEnricher
 from src.extractor import normalize_tiktok_username
+from src.gift_effects import gift_effects_manager
 from src.models import EXPORT_COLUMNS, UserProfile, utc_now_iso
 from src.storage import ProfileStorage
 
@@ -869,7 +870,7 @@ async def auth_middleware(request: Request, call_next):
     request.state.user = user
 
     path = request.url.path
-    if path in _PUBLIC_PATHS or not path.startswith("/api/"):
+    if path in _PUBLIC_PATHS or path.startswith("/api/gift-effects/video/") or not path.startswith("/api/"):
         return await call_next(request)
 
     if user is None:
@@ -1202,7 +1203,7 @@ async def stream_events(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/state")
-async def get_state(request: Request, include_logs: bool = Query(default=True)) -> dict:
+def get_state(request: Request, include_logs: bool = Query(default=True)) -> dict:
     today_prefix = datetime.now().strftime("%Y-%m-%d")
     st = _open_storage()
     try:
@@ -1292,7 +1293,7 @@ async def stop_crawl() -> dict:
 
 
 @app.get("/api/solo/state")
-async def get_solo_state(
+def get_solo_state(
     idol: str = Query(default=""),
     region_mode: str = Query(default=""),
     include_logs: bool = Query(default=True),
@@ -1392,7 +1393,7 @@ async def save_solo_room_to_pool(req: SoloSavePoolRequest) -> dict:
 
 
 @app.get("/api/radar/state")
-async def get_radar_state() -> dict:
+def get_radar_state() -> dict:
     pool_list = _parse_links_blob(_read_idols_file_text())
     pool_set = {u.lower() for u in pool_list}
 
@@ -1579,6 +1580,53 @@ async def sync_top_live_rooms_to_pool(req: RadarSyncPoolRequest) -> dict:
     }
 
 
+@app.get("/api/gift-effects/catalog")
+async def list_gift_effects_catalog() -> dict:
+    gifts = await gift_effects_manager.list_animated_gifts()
+    return {"total": len(gifts), "gifts": gifts}
+
+
+@app.get("/api/gift-effects/resolve")
+async def resolve_gift_effect(
+    effect_id: int = Query(default=0),
+    gift_id: int = Query(default=0),
+    gift_name: str = Query(default=""),
+) -> dict:
+    eid = gift_effects_manager.resolve_effect_id(
+        effect_id=effect_id,
+        gift_id=gift_id,
+        gift_name=gift_name,
+    )
+    if eid <= 0:
+        await gift_effects_manager.ensure_catalog_synced()
+        eid = gift_effects_manager.resolve_effect_id(
+            effect_id=effect_id,
+            gift_id=gift_id,
+            gift_name=gift_name,
+        )
+    if eid <= 0:
+        return {"ok": False, "effect": None}
+    meta = await gift_effects_manager.ensure_effect_cached(eid)
+    if not meta:
+        return {"ok": False, "effect": None}
+    return {"ok": True, "effect": meta}
+
+
+@app.get("/api/gift-effects/video/{effect_id}.mp4")
+async def stream_gift_effect_mp4(effect_id: int) -> FileResponse:
+    mp4_path = gift_effects_manager.get_cached_mp4_path(effect_id)
+    if mp4_path is None:
+        await gift_effects_manager.ensure_effect_cached(effect_id)
+        mp4_path = gift_effects_manager.get_cached_mp4_path(effect_id)
+    if mp4_path is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy video hiệu ứng 3D của món quà này.")
+    return FileResponse(
+        mp4_path,
+        media_type="video/mp4",
+        headers={"Cache-Control": "public, max-age=604800, immutable"},
+    )
+
+
 _COUNTRY_GROUPS: dict[str, set[str]] = {
     "WESTERN": {"US", "EU", "EU/US", "US/EU", "GB", "UK", "FR", "DE", "CA", "AU", "IT", "NO", "NL", "ES", "SE", "PL", "LT", "CH", "BE", "AT", "IE", "NZ", "EN/GLOBAL"},
     "EAST_ASIA": {"JP", "KR", "CN", "TW", "CN/TW", "HK"},
@@ -1663,7 +1711,7 @@ def _query_filtered_users(
 
 
 @app.get("/api/rooms")
-async def list_rooms() -> dict:
+def list_rooms() -> dict:
     active_idols: list[str] = []
     if manager.is_running and manager.crawler:
         active_idols = sorted(manager.crawler.active_idols)
@@ -1699,7 +1747,7 @@ async def list_rooms() -> dict:
 
 
 @app.get("/api/countries")
-async def list_detected_countries() -> dict:
+def list_detected_countries() -> dict:
     st = _open_storage()
     counts: dict[str, int] = {}
     try:
@@ -1717,7 +1765,7 @@ async def list_detected_countries() -> dict:
 
 
 @app.get("/api/users")
-async def list_users(
+def list_users(
     search: str = Query(default=""),
     idol: str = Query(default=""),
     contacted: str = Query(default="all"),
@@ -1757,7 +1805,7 @@ async def list_users(
 
 
 @app.patch("/api/users/{user_id}")
-async def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request) -> dict:
+def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request) -> dict:
     actor = request.state.user["username"] if request.state.user else "admin"
     st = _open_storage()
     try:
@@ -1778,7 +1826,7 @@ async def update_user_crm(user_id: str, req: UpdateCrmRequest, request: Request)
 
 
 @app.get("/api/crm/contacted")
-async def list_contacted_users(
+def list_contacted_users(
     search: str = Query(default=""),
     contacted_by: str = Query(default="all"),
     idol: str = Query(default=""),
@@ -1861,7 +1909,7 @@ async def delete_user(user_id: str) -> dict:
 
 
 @app.get("/api/gifts/top")
-async def get_top_gifters(
+def get_top_gifters(
     limit: int = Query(default=100),
     idol: str = Query(default=""),
     min_coins: int = Query(default=0),
@@ -1899,7 +1947,7 @@ async def get_top_gifters(
 
 
 @app.get("/api/gifts/recent")
-async def get_recent_gifts(
+def get_recent_gifts(
     limit: int = Query(default=100),
     idol: str = Query(default=""),
     min_coins: int = Query(default=0),
@@ -2314,7 +2362,7 @@ async def _try_llm_whale_insight(detail: dict) -> Optional[dict]:
 
 
 @app.get("/api/gifters/{user_id}")
-async def get_gifter_profile(user_id: str) -> dict:
+def get_gifter_profile(user_id: str) -> dict:
     st = _open_storage()
     try:
         detail = st.fetch_gifter_detail(user_id)
@@ -2358,7 +2406,7 @@ async def generate_gifter_ai_profile(user_id: str) -> dict:
 
 
 @app.get("/api/idols/rankings")
-async def get_idol_rankings(
+def get_idol_rankings(
     limit: int = Query(default=100),
     period: str = Query(default="all"),
     date_from: str = Query(default=""),
@@ -2378,7 +2426,7 @@ async def get_idol_rankings(
 
 
 @app.get("/api/room-supporters")
-async def get_room_supporters(
+def get_room_supporters(
     limit: int = Query(default=100),
     idol: str = Query(default=""),
     min_score: int = Query(default=0),
@@ -2477,7 +2525,7 @@ async def export_supporters_csv(
 
 
 @app.get("/api/leads")
-async def get_potential_leads(
+def get_potential_leads(
     period: str = Query(default="month"),
     date_from: str = Query(default=""),
     date_to: str = Query(default=""),

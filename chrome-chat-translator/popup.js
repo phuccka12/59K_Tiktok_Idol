@@ -4,7 +4,11 @@ const DEFAULTS = {
   targetLang: "en",
   selectionPopup: true,
   autoTranslateChat: false,
-  aiAutoChat: true,
+  aiAutoChat: false,
+  tokenSaverMode: true,
+  aiOnSendOnly: false,
+  rotateProviders: true,
+  rotationProviders: ["xkiro", "groq", "kiro_aws", "gemini"],
   showFloatingDock: true,
   showInputQuickBtn: true,
   rememberContactLang: true,
@@ -13,6 +17,8 @@ const DEFAULTS = {
   useGemini: true,
   aiProvider: "xkiro",
   geminiModel: "auto",
+  groqBaseUrl: "https://api.groq.com/openai/v1",
+  groqModel: "openai/gpt-oss-120b",
   xkiroBaseUrl: "https://api.xkiro.com/v1",
   xkiroModel: "qwen/qwen3.8-omni-flash:free",
   kiroAwsBaseUrl: "",
@@ -43,6 +49,7 @@ const $useGemini = document.getElementById("useGemini");
 const $providerBtns = Array.from(document.querySelectorAll(".prov-btn[data-provider]"));
 const $providerKeyLink = document.getElementById("providerKeyLink");
 const $geminiBox = document.getElementById("geminiBox");
+const $groqBox = document.getElementById("groqBox");
 const $xkiroBox = document.getElementById("xkiroBox");
 const $geminiModelField = document.getElementById("geminiModelField");
 const $geminiApiKey = document.getElementById("geminiApiKey");
@@ -50,6 +57,14 @@ const $toggleEye = document.getElementById("toggleEye");
 const $testKeyBtn = document.getElementById("testKeyBtn");
 const $testStatus = document.getElementById("testStatus");
 const $geminiModel = document.getElementById("geminiModel");
+
+const $groqApiKey = document.getElementById("groqApiKey");
+const $toggleGroqEye = document.getElementById("toggleGroqEye");
+const $testGroqBtn = document.getElementById("testGroqBtn");
+const $groqStatus = document.getElementById("groqStatus");
+const $groqModelSelect = document.getElementById("groqModelSelect");
+const $groqModel = document.getElementById("groqModel");
+const $groqBaseUrl = document.getElementById("groqBaseUrl");
 
 const $xkiroApiKey = document.getElementById("xkiroApiKey");
 const $toggleXkiroEye = document.getElementById("toggleXkiroEye");
@@ -78,6 +93,14 @@ const $glossary = document.getElementById("glossary");
 const $targetLang = document.getElementById("targetLang");
 const $autoTranslateChat = document.getElementById("autoTranslateChat");
 const $aiAutoChat = document.getElementById("aiAutoChat");
+const $tokenSaverMode = document.getElementById("tokenSaverMode");
+const $aiOnSendOnly = document.getElementById("aiOnSendOnly");
+const $rotateProviders = document.getElementById("rotateProviders");
+const $rotChipsBox = document.getElementById("rotChipsBox");
+const $rotChips = Array.from(document.querySelectorAll(".rot-chip[data-rot-provider]"));
+const $filterHealthyGatewaysBtn = document.getElementById("filterHealthyGatewaysBtn");
+const $rotStatus = document.getElementById("rotStatus");
+let rotationProvidersState = ["xkiro", "groq", "kiro_aws", "gemini"];
 const $rememberContactLang = document.getElementById("rememberContactLang");
 const $showInputQuickBtn = document.getElementById("showInputQuickBtn");
 const $autoAdaptLang = document.getElementById("autoAdaptLang");
@@ -166,6 +189,11 @@ $toggleEye.addEventListener("click", () => {
   $geminiApiKey.type = isPw ? "text" : "password";
   $toggleEye.textContent = isPw ? "🙈" : "👁";
 });
+$toggleGroqEye.addEventListener("click", () => {
+  const isPw = $groqApiKey.type === "password";
+  $groqApiKey.type = isPw ? "text" : "password";
+  $toggleGroqEye.textContent = isPw ? "🙈" : "👁";
+});
 $toggleXkiroEye.addEventListener("click", () => {
   const isPw = $xkiroApiKey.type === "password";
   $xkiroApiKey.type = isPw ? "text" : "password";
@@ -178,16 +206,28 @@ $toggleKiroAwsEye.addEventListener("click", () => {
 });
 
 function switchProviderUI(prov) {
-  currentProvider = prov === "kiro_aws" ? "kiro_aws" : prov === "xkiro" ? "xkiro" : "gemini";
+  currentProvider =
+    prov === "groq"
+      ? "groq"
+      : prov === "kiro_aws"
+        ? "kiro_aws"
+        : prov === "xkiro"
+          ? "xkiro"
+          : "gemini";
   $providerBtns.forEach((b) => b.classList.toggle("active", b.dataset.provider === currentProvider));
+  const isGroq = currentProvider === "groq";
   const isXk = currentProvider === "xkiro";
   const isAws = currentProvider === "kiro_aws";
   const isGem = currentProvider === "gemini";
   $geminiBox.style.display = isGem ? "flex" : "none";
   $geminiModelField.style.display = isGem ? "flex" : "none";
+  $groqBox.style.display = isGroq ? "flex" : "none";
   $xkiroBox.style.display = isXk ? "flex" : "none";
   $kiroAwsBox.style.display = isAws ? "flex" : "none";
-  if (isAws) {
+  if (isGroq) {
+    $providerKeyLink.href = "https://console.groq.com/keys";
+    $providerKeyLink.textContent = "Lấy Key Groq ↗";
+  } else if (isAws) {
     $providerKeyLink.href = "https://kiro.dev";
     $providerKeyLink.textContent = "Kiro AWS ↗";
   } else if (isXk) {
@@ -207,17 +247,177 @@ $providerBtns.forEach((btn) => {
   });
 });
 
+function splitKeysClient(raw) {
+  return Array.from(
+    new Set(
+      String(raw || "")
+        .split(/[,;\n|]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function firstKeyOf(raw) {
+  return splitKeysClient(raw)[0] || "";
+}
+
+function gatewayHasKey(prov) {
+  if (prov === "xkiro") return splitKeysClient($xkiroApiKey.value).length > 0;
+  if (prov === "groq") return splitKeysClient($groqApiKey.value).length > 0;
+  if (prov === "gemini") return splitKeysClient($geminiApiKey.value).length > 0;
+  if (prov === "kiro_aws") {
+    const k = firstKeyOf($kiroAwsApiKey.value);
+    return Boolean(k && ($kiroAwsBaseUrl.value.trim() || $kiroAwsProtocol.value === "bedrock" || k.startsWith("ABSK")));
+  }
+  return false;
+}
+
+function refreshRotationUI() {
+  const rotOn = $rotateProviders ? $rotateProviders.checked : true;
+  if ($rotChipsBox) {
+    $rotChipsBox.style.opacity = rotOn ? "1" : "0.48";
+  }
+  $rotChips.forEach((chip) => {
+    const prov = chip.dataset.rotProvider;
+    const hasKey = gatewayHasKey(prov);
+    const keyCount =
+      prov === "xkiro"
+        ? splitKeysClient($xkiroApiKey.value).length
+        : prov === "groq"
+          ? splitKeysClient($groqApiKey.value).length
+          : prov === "kiro_aws"
+            ? splitKeysClient($kiroAwsApiKey.value).length
+            : splitKeysClient($geminiApiKey.value).length;
+    const inPool = rotationProvidersState.includes(prov);
+    chip.classList.toggle("has-key", hasKey);
+    chip.classList.toggle("on", hasKey && inPool);
+    const baseLabel =
+      prov === "xkiro" ? "⚡ xKiro" : prov === "groq" ? "🚀 Groq" : prov === "kiro_aws" ? "☁️ Kiro" : "🧠 Gemini";
+    chip.textContent = keyCount > 1 ? `${baseLabel}×${keyCount}` : baseLabel;
+  });
+}
+
+$rotChips.forEach((chip) => {
+  chip.addEventListener("click", () => {
+    const prov = chip.dataset.rotProvider;
+    if (!gatewayHasKey(prov)) return;
+    if (rotationProvidersState.includes(prov)) {
+      if (rotationProvidersState.length <= 1) return;
+      rotationProvidersState = rotationProvidersState.filter((p) => p !== prov);
+    } else {
+      rotationProvidersState = [...rotationProvidersState, prov];
+    }
+    refreshRotationUI();
+    persistSync();
+  });
+});
+
+function showRotStatus(kind, msg) {
+  if (!$rotStatus) return;
+  $rotStatus.className = `status-box ${kind}`;
+  $rotStatus.textContent = msg;
+}
+
+$filterHealthyGatewaysBtn?.addEventListener("click", async () => {
+  const candidates = ["xkiro", "groq", "kiro_aws", "gemini"].filter((p) => gatewayHasKey(p));
+  if (!candidates.length) {
+    showRotStatus("err", "⚠ Chưa có cổng nào được nhập Key hợp lệ.");
+    return;
+  }
+  $filterHealthyGatewaysBtn.disabled = true;
+  $filterHealthyGatewaysBtn.textContent = "⏳ Đang test...";
+  showRotStatus("info", `⏳ Đang test song song ${candidates.length} cổng để lọc cổng sống...`);
+
+  const checks = await Promise.all(
+    candidates.map(async (p) => {
+      try {
+        if (p === "xkiro") {
+          await testXkiroDirect(
+            firstKeyOf($xkiroApiKey.value),
+            $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl,
+            $xkiroModel.value.trim() || DEFAULTS.xkiroModel
+          );
+          return { p, ok: true };
+        }
+        if (p === "groq") {
+          await testGroqDirect(
+            firstKeyOf($groqApiKey.value),
+            $groqBaseUrl.value.trim() || DEFAULTS.groqBaseUrl,
+            $groqModel.value.trim() || DEFAULTS.groqModel
+          );
+          return { p, ok: true };
+        }
+        if (p === "gemini") {
+          await testGeminiDirect(firstKeyOf($geminiApiKey.value), $geminiModel.value || "auto");
+          return { p, ok: true };
+        }
+        const awsRes = await new Promise((resolve) => {
+          chrome.runtime.sendMessage(
+            {
+              type: "TEST_KIRO_AWS",
+              payload: {
+                apiKey: firstKeyOf($kiroAwsApiKey.value),
+                baseUrl: $kiroAwsBaseUrl.value.trim(),
+                model: $kiroAwsModel.value.trim() || DEFAULTS.kiroAwsModel,
+                protocol: $kiroAwsProtocol.value || "auto",
+                region: $kiroAwsRegion.value.trim() || "us-east-1"
+              }
+            },
+            (r) => resolve(r || { ok: false, error: chrome.runtime?.lastError?.message || "Lỗi kết nối" })
+          );
+        });
+        return { p, ok: Boolean(awsRes?.ok), err: awsRes?.error };
+      } catch (e) {
+        return { p, ok: false, err: String(e?.message || e) };
+      }
+    })
+  );
+
+  const alive = checks.filter((c) => c.ok).map((c) => c.p);
+  const dead = checks.filter((c) => !c.ok);
+  const labels = { xkiro: "xKiro", groq: "Groq", kiro_aws: "Kiro", gemini: "Gemini" };
+
+  if (alive.length) {
+    rotationProvidersState = alive;
+    if (!alive.includes(currentProvider)) {
+      switchProviderUI(alive[0]);
+    }
+    $rotateProviders.checked = alive.length > 1;
+    persistSync();
+    updateBadge();
+    const deadTxt = dead.length ? ` · Đã tắt cổng lỗi: ${dead.map((d) => labels[d.p]).join(", ")}` : "";
+    showRotStatus("ok", `✅ Đang dùng cổng sống: ${alive.map((p) => labels[p]).join(", ")}${deadTxt}`);
+  } else {
+    showRotStatus("err", `❌ Cả ${dead.length} cổng đều đang lỗi/hết quota — kiểm tra lại Key hoặc dùng chế độ Free.`);
+  }
+  $filterHealthyGatewaysBtn.disabled = false;
+  $filterHealthyGatewaysBtn.textContent = "🧪 Lọc cổng sống";
+});
+
 function updateBadge() {
+  refreshRotationUI();
   const activeKey =
-    currentProvider === "kiro_aws"
-      ? $kiroAwsApiKey.value.trim()
-      : currentProvider === "xkiro"
-        ? $xkiroApiKey.value.trim()
-        : $geminiApiKey.value.trim();
-  const active = $useGemini.checked && Boolean(activeKey);
+    currentProvider === "groq"
+      ? $groqApiKey.value.trim()
+      : currentProvider === "kiro_aws"
+        ? $kiroAwsApiKey.value.trim()
+        : currentProvider === "xkiro"
+          ? $xkiroApiKey.value.trim()
+          : $geminiApiKey.value.trim();
+  const activeRotPool = ["xkiro", "groq", "kiro_aws", "gemini"].filter(
+    (p) => gatewayHasKey(p) && rotationProvidersState.includes(p)
+  );
+  const anyKey = Boolean(activeKey) || activeRotPool.length > 0;
+  const active = $useGemini.checked && anyKey;
   $engineBadge.className = `badge ${active ? "badge-ai" : "badge-free"}`;
   if (!active) {
     $engineBadge.textContent = "● Free Mode";
+  } else if ($rotateProviders?.checked && activeRotPool.length > 1) {
+    $engineBadge.textContent = `🔄 Xoay ${activeRotPool.length} cổng`;
+  } else if (currentProvider === "groq") {
+    const shortG = ($groqModel.value.trim() || "Groq").split("/").pop().slice(0, 16);
+    $engineBadge.textContent = `🚀 ${shortG}`;
   } else if (currentProvider === "kiro_aws") {
     const shortM = ($kiroAwsModel.value.trim() || "Kiro AWS").split("/").pop().replace(/^us\.anthropic\./, "").slice(0, 16);
     $engineBadge.textContent = `☁️ ${shortM}`;
@@ -241,6 +441,8 @@ function persistSync() {
       useGemini: $useGemini.checked,
       aiProvider: currentProvider,
       geminiModel: $geminiModel.value,
+      groqBaseUrl: $groqBaseUrl.value.trim() || DEFAULTS.groqBaseUrl,
+      groqModel: $groqModel.value.trim() || DEFAULTS.groqModel,
       xkiroBaseUrl: $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl,
       xkiroModel: $xkiroModel.value.trim() || DEFAULTS.xkiroModel,
       kiroAwsBaseUrl: $kiroAwsBaseUrl.value.trim(),
@@ -253,6 +455,10 @@ function persistSync() {
       targetLang: $targetLang.value,
       autoTranslateChat: $autoTranslateChat.checked,
       aiAutoChat: $aiAutoChat.checked,
+      tokenSaverMode: $tokenSaverMode.checked,
+      aiOnSendOnly: $aiOnSendOnly.checked,
+      rotateProviders: $rotateProviders.checked,
+      rotationProviders: rotationProvidersState,
       rememberContactLang: $rememberContactLang.checked,
       showInputQuickBtn: $showInputQuickBtn.checked,
       autoAdaptLang: $autoAdaptLang.checked,
@@ -280,6 +486,230 @@ function persistKey() {
     flashSaved();
   });
 }
+
+function persistGroqKey() {
+  const cleanKey = $groqApiKey.value.trim();
+  if (cleanKey && (!$useGemini.checked || currentProvider !== "groq")) {
+    $useGemini.checked = true;
+    switchProviderUI("groq");
+    persistSync();
+  }
+  chrome.storage.local.set({ groqApiKey: cleanKey }, () => {
+    updateBadge();
+    flashSaved();
+  });
+}
+
+function showGroqStatus(kind, msg) {
+  $groqStatus.className = `status-box ${kind}`;
+  $groqStatus.textContent = msg;
+}
+
+function rankGroqModel(id) {
+  const s = String(id || "").toLowerCase();
+  if (!s || /whisper|guard|safeguard|tts|playai|orpheus|embed|vision-preview|allam|compound/.test(s)) return -1;
+  let score = 10;
+  if (s.includes("gpt-oss-120b")) score += 60;
+  else if (s.includes("qwen3.8")) score += 55;
+  else if (s.includes("gpt-oss-20b")) score += 45;
+  else if (s.includes("qwen")) score += 35;
+  else if (s.includes("llama-3.3") || s.includes("llama-4")) score += 30;
+  else if (s.includes("llama")) score += 20;
+  else if (s.includes("kimi") || s.includes("deepseek")) score += 18;
+  return score;
+}
+
+function populateGroqSelect(models, currentVal) {
+  if (!Array.isArray(models) || !models.length) return;
+  const ranked = Array.from(new Set(models))
+    .filter((id) => rankGroqModel(id) > 0)
+    .sort((a, b) => rankGroqModel(b) - rankGroqModel(a));
+  if (!ranked.length) return;
+
+  $groqModelSelect.innerHTML = "";
+  const grp = document.createElement("optgroup");
+  grp.label = `✅ Model đang mở trên Key Groq (${ranked.length})`;
+  ranked.forEach((id) => {
+    const opt = document.createElement("option");
+    opt.value = id;
+    const prefix = id.includes("120b") ? "👑 " : id.includes("qwen") ? "🌐 " : id.includes("20b") || id.includes("instant") ? "⚡ " : "✨ ";
+    opt.textContent = prefix + id;
+    grp.appendChild(opt);
+  });
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "auto";
+  autoOpt.textContent = "✨ Tự chọn model Groq khả dụng nhanh nhất";
+  grp.appendChild(autoOpt);
+  $groqModelSelect.appendChild(grp);
+
+  if (currentVal === "auto" || ranked.includes(currentVal)) {
+    $groqModelSelect.value = currentVal;
+  } else {
+    $groqModelSelect.value = ranked[0];
+  }
+}
+
+$groqModelSelect.addEventListener("change", () => {
+  $groqModel.value = $groqModelSelect.value;
+  persistSync();
+});
+
+async function testGroqDirect(apiKey, baseUrl, modelId) {
+  const cleanBase = String(baseUrl || DEFAULTS.groqBaseUrl).trim().replace(/\/+$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`
+  };
+  let fetchedModels = [];
+  try {
+    const mRes = await fetch(`${cleanBase}/models`, { method: "GET", headers });
+    if (mRes.ok) {
+      const mData = await mRes.json();
+      const raw = Array.isArray(mData?.data) ? mData.data : [];
+      fetchedModels = raw
+        .map((m) => String(m?.id || "").trim())
+        .filter((id) => rankGroqModel(id) > 0)
+        .sort((a, b) => rankGroqModel(b) - rankGroqModel(a));
+      if (fetchedModels.length) {
+        chrome.storage.local.set({ groqModels: fetchedModels });
+        populateGroqSelect(fetchedModels, modelId);
+      }
+    }
+  } catch {
+    // ignore /models error
+  }
+
+  const candidates = [];
+  const requested = String(modelId || "").trim();
+  if (requested && requested !== "auto") {
+    if (!fetchedModels.length || fetchedModels.includes(requested)) {
+      candidates.push(requested);
+    }
+  }
+  for (const m of fetchedModels) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+  if (!candidates.length) candidates.push(DEFAULTS.groqModel);
+
+  let lastErr = "Không kết nối được Groq API.";
+  let autoSwitchedFrom = "";
+
+  for (const targetModel of candidates.slice(0, 5)) {
+    const isQwen3 = /\bqwen3/i.test(targetModel);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 14000);
+    let res;
+    try {
+      res = await fetch(`${cleanBase}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: targetModel,
+          messages: [
+            {
+              role: "user",
+              content:
+                'Reply ONLY strict JSON: {"translatedText":"Hey there!"}' +
+                (isQwen3 ? "\n/no_think" : "")
+            }
+          ],
+          temperature: 0.2,
+          max_tokens: 256
+        }),
+        signal: ctrl.signal
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      if (err?.name === "AbortError") throw new Error("Quá thời gian chờ (14s) — kiểm tra mạng / Base URL.");
+      throw new Error(`Lỗi mạng: ${err?.message || err}`);
+    }
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        detail = j?.error?.message || j?.message || detail;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`Groq Key không hợp lệ hoặc hết hạn (${detail})`);
+      }
+      if (res.status === 404 || /does not exist|not found|decommission/i.test(detail)) {
+        if (!autoSwitchedFrom) autoSwitchedFrom = targetModel;
+        lastErr = `Groq (${targetModel}): ${detail}`;
+        continue;
+      }
+      if (res.status === 429) {
+        lastErr = `Groq (${targetModel}) tạm hết quota (429)`;
+        continue;
+      }
+      throw new Error(`Groq (${targetModel}): ${detail}`);
+    }
+
+    const data = await res.json();
+    const raw = String(data?.choices?.[0]?.message?.content || "").trim();
+    let sample = "Hey there!";
+    try {
+      const cleaned = raw
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "")
+        .trim();
+      const parsed = JSON.parse(cleaned);
+      if (parsed?.translatedText) sample = parsed.translatedText;
+    } catch {
+      if (raw) sample = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim().slice(0, 60) || "OK";
+    }
+    const finalModel = data?.model || targetModel;
+    if (requested !== targetModel && requested !== "auto") {
+      autoSwitchedFrom = requested;
+    }
+    // Persist the verified working model so future translations never hit 404!
+    $groqModel.value = targetModel;
+    if (fetchedModels.length) populateGroqSelect(fetchedModels, targetModel);
+    else $groqModelSelect.value = targetModel;
+    chrome.storage.sync.set({ groqModel: targetModel });
+    updateBadge();
+    return {
+      model: finalModel,
+      sample,
+      totalModels: fetchedModels.length,
+      autoSwitchedFrom
+    };
+  }
+  throw new Error(lastErr);
+}
+
+$testGroqBtn.addEventListener("click", async () => {
+  const rawKeys = $groqApiKey.value.trim();
+  const apiKey = firstKeyOf(rawKeys);
+  const keyCount = splitKeysClient(rawKeys).length;
+  const baseUrl = $groqBaseUrl.value.trim() || DEFAULTS.groqBaseUrl;
+  const modelId = $groqModel.value.trim() || DEFAULTS.groqModel;
+  if (!apiKey) {
+    showGroqStatus("err", "⚠ Vui lòng dán Groq API Key (gsk_...) trước khi Test.");
+    return;
+  }
+  persistGroqKey();
+  $testGroqBtn.disabled = true;
+  $testGroqBtn.textContent = "⏳...";
+  showGroqStatus("info", "⏳ Đang tự dò model thật trên Key Groq & kiểm tra kết nối...");
+
+  try {
+    const res = await testGroqDirect(apiKey, baseUrl, modelId);
+    const countTxt = res.totalModels ? ` · đã nạp ${res.totalModels} model` : "";
+    const rotTxt = keyCount > 1 ? ` · xoay ${keyCount} Key` : "";
+    const switchTxt = res.autoSwitchedFrom ? ` (tự chuyển từ ${res.autoSwitchedFrom})` : "";
+    showGroqStatus("ok", `✅ Kết nối ${res.model}${switchTxt}${countTxt}${rotTxt} · Test: "${res.sample}"`);
+  } catch (err) {
+    showGroqStatus("err", `❌ ${err?.message || err}`);
+  } finally {
+    $testGroqBtn.disabled = false;
+    $testGroqBtn.textContent = "🧪 Test";
+  }
+});
 
 function persistXkiroKey() {
   const cleanKey = $xkiroApiKey.value.trim();
@@ -346,7 +776,7 @@ $kiroAwsModelSelect.addEventListener("change", () => {
 });
 
 $testKiroAwsBtn.addEventListener("click", () => {
-  const apiKey = $kiroAwsApiKey.value.trim();
+  const apiKey = firstKeyOf($kiroAwsApiKey.value.trim());
   const baseUrl = $kiroAwsBaseUrl.value.trim();
   const model = $kiroAwsModel.value.trim() || DEFAULTS.kiroAwsModel;
   const protocol = $kiroAwsProtocol.value || "auto";
@@ -500,7 +930,9 @@ async function testXkiroDirect(apiKey, baseUrl, modelId) {
 }
 
 $testXkiroBtn.addEventListener("click", async () => {
-  const apiKey = $xkiroApiKey.value.trim();
+  const rawKeys = $xkiroApiKey.value.trim();
+  const apiKey = firstKeyOf(rawKeys);
+  const keyCount = splitKeysClient(rawKeys).length;
   const baseUrl = $xkiroBaseUrl.value.trim() || DEFAULTS.xkiroBaseUrl;
   const modelId = $xkiroModel.value.trim() || DEFAULTS.xkiroModel;
   if (!apiKey) {
@@ -515,7 +947,8 @@ $testXkiroBtn.addEventListener("click", async () => {
   try {
     const res = await testXkiroDirect(apiKey, baseUrl, modelId);
     const countTxt = res.totalModels ? ` · đã nạp ${res.totalModels} model` : "";
-    showXkiroStatus("ok", `✅ Kết nối ${res.model}${countTxt} · Test: "${res.sample}"`);
+    const rotTxt = keyCount > 1 ? ` · xoay ${keyCount} Key` : "";
+    showXkiroStatus("ok", `✅ Kết nối ${res.model}${countTxt}${rotTxt} · Test: "${res.sample}"`);
   } catch (err) {
     showXkiroStatus("err", `❌ ${err?.message || err}`);
   } finally {
@@ -734,7 +1167,9 @@ async function testGeminiDirect(apiKey, preferredModel) {
 }
 
 $testKeyBtn.addEventListener("click", async () => {
-  const apiKey = $geminiApiKey.value.trim();
+  const rawKeys = $geminiApiKey.value.trim();
+  const apiKey = firstKeyOf(rawKeys);
+  const keyCount = splitKeysClient(rawKeys).length;
   const model = $geminiModel.value;
   if (!apiKey) {
     showTestStatus("err", "⚠ Vui lòng dán Gemini API Key (AIzaSy...) trước khi Test.");
@@ -747,9 +1182,10 @@ $testKeyBtn.addEventListener("click", async () => {
 
   try {
     const res = await testGeminiDirect(apiKey, model);
+    const rotTxt = keyCount > 1 ? ` · xoay ${keyCount} Key` : "";
     showTestStatus(
       "ok",
-      `✅ Thành công với ${res.model} (tìm thấy ${res.totalModels} model) · Test: "${res.sample}"`
+      `✅ Thành công với ${res.model} (tìm thấy ${res.totalModels} model)${rotTxt} · Test: "${res.sample}"`
     );
   } catch (err) {
     showTestStatus("err", `❌ ${err?.message || err}`);
@@ -762,6 +1198,12 @@ $testKeyBtn.addEventListener("click", async () => {
 // ===== Load Initial State =====
 chrome.storage.sync.get(DEFAULTS, (st) => {
   $useGemini.checked = st.useGemini !== false;
+  $groqBaseUrl.value = st.groqBaseUrl || DEFAULTS.groqBaseUrl;
+  $groqModel.value = st.groqModel || DEFAULTS.groqModel;
+  const groqSelectVals = new Set(Array.from($groqModelSelect.options).map((o) => o.value));
+  if (groqSelectVals.has($groqModel.value)) {
+    $groqModelSelect.value = $groqModel.value;
+  }
   $xkiroBaseUrl.value = st.xkiroBaseUrl || DEFAULTS.xkiroBaseUrl;
   $xkiroModel.value = st.xkiroModel || DEFAULTS.xkiroModel;
   $kiroAwsBaseUrl.value = st.kiroAwsBaseUrl || "";
@@ -777,7 +1219,14 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
   $glossary.value = st.glossary || "";
   $targetLang.value = st.targetLang || "en";
   $autoTranslateChat.checked = Boolean(st.autoTranslateChat);
-  $aiAutoChat.checked = st.aiAutoChat !== false;
+  $aiAutoChat.checked = Boolean(st.aiAutoChat);
+  $tokenSaverMode.checked = st.tokenSaverMode !== false;
+  $aiOnSendOnly.checked = Boolean(st.aiOnSendOnly);
+  $rotateProviders.checked = st.rotateProviders !== false;
+  rotationProvidersState =
+    Array.isArray(st.rotationProviders) && st.rotationProviders.length
+      ? st.rotationProviders
+      : [...DEFAULTS.rotationProviders];
   $rememberContactLang.checked = st.rememberContactLang !== false;
   $showInputQuickBtn.checked = st.showInputQuickBtn !== false;
   $autoAdaptLang.checked = Boolean(st.autoAdaptLang);
@@ -788,16 +1237,24 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
   highlightAnchor(st.dockAnchor || "bottom-right");
 
   chrome.storage.local.get(
-    { geminiApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "", discoveredModels: [], xkiroModels: [], kiroAwsModels: [] },
+    { geminiApiKey: "", groqApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "", discoveredModels: [], groqModels: [], xkiroModels: [], kiroAwsModels: [] },
     (localCfg) => {
       $geminiApiKey.value = localCfg.geminiApiKey || "";
+      $groqApiKey.value = localCfg.groqApiKey || "";
       $xkiroApiKey.value = localCfg.xkiroApiKey || "";
       $kiroAwsApiKey.value = localCfg.kiroAwsApiKey || "";
       let resolvedProvider = st.aiProvider || "xkiro";
-      if (resolvedProvider === "kiro_aws" && !localCfg.kiroAwsApiKey && (localCfg.xkiroApiKey || localCfg.geminiApiKey)) {
-        resolvedProvider = localCfg.xkiroApiKey ? "xkiro" : "gemini";
-      } else if (resolvedProvider === "gemini" && !localCfg.geminiApiKey) {
+      if (resolvedProvider === "groq" && !localCfg.groqApiKey) {
         if (localCfg.kiroAwsApiKey) resolvedProvider = "kiro_aws";
+        else if (localCfg.xkiroApiKey) resolvedProvider = "xkiro";
+        else if (localCfg.geminiApiKey) resolvedProvider = "gemini";
+      } else if (resolvedProvider === "kiro_aws" && !localCfg.kiroAwsApiKey) {
+        if (localCfg.groqApiKey) resolvedProvider = "groq";
+        else if (localCfg.xkiroApiKey) resolvedProvider = "xkiro";
+        else if (localCfg.geminiApiKey) resolvedProvider = "gemini";
+      } else if (resolvedProvider === "gemini" && !localCfg.geminiApiKey) {
+        if (localCfg.groqApiKey) resolvedProvider = "groq";
+        else if (localCfg.kiroAwsApiKey) resolvedProvider = "kiro_aws";
         else if (localCfg.xkiroApiKey) resolvedProvider = "xkiro";
       }
       switchProviderUI(resolvedProvider);
@@ -805,6 +1262,9 @@ chrome.storage.sync.get(DEFAULTS, (st) => {
         populateModelSelect(localCfg.discoveredModels, st.geminiModel || "auto");
       } else {
         $geminiModel.value = st.geminiModel || "auto";
+      }
+      if (Array.isArray(localCfg.groqModels) && localCfg.groqModels.length) {
+        populateGroqSelect(localCfg.groqModels, st.groqModel || DEFAULTS.groqModel);
       }
       if (Array.isArray(localCfg.xkiroModels) && localCfg.xkiroModels.length) {
         populateXkiroSelect(localCfg.xkiroModels, st.xkiroModel || DEFAULTS.xkiroModel);
@@ -824,6 +1284,11 @@ $geminiApiKey.addEventListener("change", persistKey);
 $geminiApiKey.addEventListener("blur", persistKey);
 $geminiApiKey.addEventListener("paste", () => setTimeout(persistKey, 10));
 
+$groqApiKey.addEventListener("input", persistGroqKey);
+$groqApiKey.addEventListener("change", persistGroqKey);
+$groqApiKey.addEventListener("blur", persistGroqKey);
+$groqApiKey.addEventListener("paste", () => setTimeout(persistGroqKey, 10));
+
 $xkiroApiKey.addEventListener("input", persistXkiroKey);
 $xkiroApiKey.addEventListener("change", persistXkiroKey);
 $xkiroApiKey.addEventListener("blur", persistXkiroKey);
@@ -835,7 +1300,7 @@ $kiroAwsApiKey.addEventListener("blur", persistKiroAwsKey);
 $kiroAwsApiKey.addEventListener("paste", () => setTimeout(persistKiroAwsKey, 10));
 
 let xkiroFieldTimer = null;
-[$xkiroModel, $xkiroBaseUrl, $kiroAwsModel, $kiroAwsBaseUrl, $kiroAwsRegion].forEach((el) => {
+[$groqModel, $groqBaseUrl, $xkiroModel, $xkiroBaseUrl, $kiroAwsModel, $kiroAwsBaseUrl, $kiroAwsRegion].forEach((el) => {
   el.addEventListener("input", () => {
     if (xkiroFieldTimer) clearTimeout(xkiroFieldTimer);
     xkiroFieldTimer = setTimeout(persistSync, 320);
@@ -863,6 +1328,9 @@ $glossary.addEventListener("blur", persistSync);
   $targetLang,
   $autoTranslateChat,
   $aiAutoChat,
+  $tokenSaverMode,
+  $aiOnSendOnly,
+  $rotateProviders,
   $rememberContactLang,
   $showInputQuickBtn,
   $autoAdaptLang,

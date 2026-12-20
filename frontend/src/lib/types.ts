@@ -114,11 +114,35 @@ export interface RecentGift {
   gift_id: number;
   gift_name: string;
   gift_icon_url?: string;
+  effect_id?: number;
   repeat_count: number;
   unit_coins: number;
   total_coins: number;
-  est_usd: number;
-  sent_at: string;
+  est_usd?: number;
+  sent_at?: string;
+  streak_id?: string;
+}
+
+export interface GiftEffectMeta {
+  effect_id: number;
+  video_url: string;
+  videoW: number;
+  videoH: number;
+  w: number;
+  h: number;
+  rgbFrame: [number, number, number, number];
+  aFrame: [number, number, number, number];
+  frames: number;
+  has_audio: boolean;
+}
+
+export interface CatalogAnimatedGift {
+  gift_id: number;
+  name: string;
+  coins: number;
+  effect_id: number;
+  icon_url: string;
+  cached?: boolean;
 }
 
 export interface CrawledUser {

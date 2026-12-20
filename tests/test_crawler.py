@@ -1315,3 +1315,40 @@ def test_live_radar_snapshots_and_api_extraction() -> None:
     all_snaps = get_live_room_snapshots()
     assert all_snaps["xd_elixa"]["viewer_count"] == 810
 
+
+def test_gift_effects_seed_and_alpha_normalization() -> None:
+    from src.gift_effects import GiftEffectsManager
+
+    mgr = GiftEffectsManager()
+    assert mgr.resolve_effect_id(gift_id=6369) == 6585
+    assert mgr.resolve_effect_id(gift_name="Lion") == 6585
+    assert mgr.resolve_effect_id(gift_name="TikTok Universe") == 7306
+    assert mgr.register_live_gift(
+        gift_id=9999991,
+        gift_name="Custom Event Dragon",
+        unit_coins=15000,
+        effect_id=88888,
+        icon_url="https://example.com/dragon.webp",
+    ) == 88888
+    assert mgr.resolve_effect_id(gift_id=9999991) == 88888
+
+    norm = mgr._normalize_alpha_config(
+        6585,
+        {
+            "portrait": {
+                "videoW": 1440,
+                "videoH": 1280,
+                "w": 720,
+                "h": 1280,
+                "rgbFrame": [0, 0, 720, 1280],
+                "aFrame": [720, 0, 720, 1280],
+                "f": 272,
+                "has_audio": 1,
+            }
+        },
+    )
+    assert norm["video_url"] == "/api/gift-effects/video/6585.mp4"
+    assert norm["rgbFrame"] == [0, 0, 720, 1280]
+    assert norm["aFrame"] == [720, 0, 720, 1280]
+    assert norm["has_audio"] is True
+

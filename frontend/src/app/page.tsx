@@ -44,6 +44,13 @@ import { AdminModal } from "@/components/AdminModal";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { UserAvatar } from "@/components/Badges";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import {
+  GiftEffectsControlPopover,
+  loadGiftFxSettings,
+  TikTokGiftEffectStage,
+  type GiftEffectStageHandle,
+  type GiftFxSettings,
+} from "@/components/TikTokGiftEffectStage";
 
 type NavId = "gifts" | "leads" | "users" | "contacted" | "idols" | "radar" | "solo" | "crawl";
 
@@ -161,9 +168,16 @@ export default function DashboardPage() {
     }
   }, [alertSound, whaleThreshold]);
   const [whaleMenuOpen, setWhaleMenuOpen] = useState(false);
-  const [whaleAlerts, setWhaleAlerts] = useState<WhaleToast[]>([]);
+  const pushWhaleAlert = useCallback(
+    (gift: RecentGift) => {
+      if (alertSound) playWhaleChime(gift.total_coins);
+    },
+    [alertSound]
+  );
   const [ticker, setTicker] = useState<RecentGift[]>([]);
   const [liveGiftSignal, setLiveGiftSignal] = useState<RecentGift | null>(null);
+  const [giftFxSettings, setGiftFxSettings] = useState<GiftFxSettings>(() => loadGiftFxSettings());
+  const giftFxStageRef = useRef<GiftEffectStageHandle | null>(null);
 
   const [tabCounts, setTabCounts] = useState({ gifts: 0, users: 0, leads: 0 });
   const handleGiftsCount = useCallback(
@@ -197,18 +211,6 @@ export default function DashboardPage() {
       notify(`📋 Đã copy: ${preview}`);
     },
     [notify]
-  );
-
-  const pushWhaleAlert = useCallback(
-    (gift: RecentGift, isDemo = false) => {
-      if (alertSound) playWhaleChime(gift.total_coins);
-      const id = Date.now() + Math.random();
-      setWhaleAlerts((prev) => [{ id, gift, isDemo }, ...prev].slice(0, 3));
-      setTimeout(() => {
-        setWhaleAlerts((prev) => prev.filter((a) => a.id !== id));
-      }, 6500);
-    },
-    [alertSound]
   );
 
   const loadState = useCallback(async (withLogsArg: boolean | unknown = true) => {
@@ -275,8 +277,18 @@ export default function DashboardPage() {
         setLiveGiftSignal(g);
         setTicker((prev) => [g, ...prev].slice(0, 10));
         if (whaleThresholdRef.current > 0 && g.total_coins >= whaleThresholdRef.current) {
-          pushWhaleRef.current(g, false);
+          pushWhaleRef.current(g);
         }
+        giftFxStageRef.current?.enqueueLiveGift(g, false);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("gift_streak", (ev) => {
+      try {
+        const g = JSON.parse((ev as MessageEvent).data) as RecentGift;
+        giftFxStageRef.current?.enqueueLiveGift(g, true);
       } catch {
         // ignore
       }
@@ -357,26 +369,27 @@ export default function DashboardPage() {
 
   function triggerDemoWhale() {
     setWhaleMenuOpen(false);
-    pushWhaleAlert(
-      {
-        user_id: "demo",
-        username: "king_whale_jp",
-        nickname: "King Whale 🇯🇵",
-        profile_url: "https://www.tiktok.com",
-        gifter_level: 34,
-        nationality_status: "foreign_confirmed",
-        detected_country: "JP",
-        idol_username: "glamgirls_27",
-        gift_id: 1,
-        gift_name: "Universe",
-        repeat_count: 1,
-        unit_coins: 5000,
-        total_coins: 5000,
-        est_usd: 25,
-        sent_at: new Date().toISOString(),
-      },
-      true
-    );
+    const demoGift: RecentGift = {
+      user_id: "demo_whale",
+      username: "king_whale_jp",
+      nickname: "King Whale 🇯🇵",
+      profile_url: "https://www.tiktok.com",
+      gifter_level: 34,
+      nationality_status: "foreign_confirmed",
+      detected_country: "JP",
+      idol_username: "glamgirls_27",
+      gift_id: 7168,
+      gift_name: "Money Gun",
+      gift_icon_url:
+        "https://p16-webcast.tiktokcdn.com/img/maliva/webcast-va/e0589e95a2b41970f0f30f6202f5fce6~tplv-obj.webp",
+      repeat_count: 5,
+      unit_coins: 500,
+      total_coins: 500,
+      est_usd: 2.5,
+      sent_at: new Date().toISOString(),
+    };
+    pushWhaleAlert(demoGift);
+    giftFxStageRef.current?.enqueueLiveGift(demoGift, true);
   }
 
   if (!authChecked || !state) {
@@ -700,6 +713,13 @@ export default function DashboardPage() {
 
           {/* Right Compact Controls */}
           <div className="flex items-center gap-2 shrink-0">
+            {/* Official TikTok 3D Gift Effects & Showcase Popover */}
+            <GiftEffectsControlPopover
+              settings={giftFxSettings}
+              onChange={setGiftFxSettings}
+              onPlayGift={(item) => giftFxStageRef.current?.playShowcaseGift(item)}
+            />
+
             {/* Whale Alert Popover */}
             <div className="relative">
               <button
@@ -1040,66 +1060,31 @@ export default function DashboardPage() {
         onNotify={notify}
       />
 
-      {/* Whale Alert Popups */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm">
-        {whaleAlerts.map(({ id, gift, isDemo }) => (
-          <div
-            key={id}
-            onClick={() =>
-              isDemo
-                ? notify("Đây là thông báo mẫu — khi có đơn thật bấm sẽ mở hồ sơ đại gia!")
-                : setSelectedUserId(gift.user_id)
-            }
-            className="rounded-2xl border-2 border-amber-400 bg-white p-4 shadow-2xl cursor-pointer hover:scale-[1.01] transition"
-          >
-            <div className="flex items-center justify-between text-[11px] font-extrabold text-amber-600 mb-2">
-              <span>{gift.total_coins >= 2000 ? "👑 SIÊU ĐẠI GIA NỔ ĐƠN!" : "🔥 NỔ ĐƠN TO!"}</span>
-              {isDemo && <span className="text-slate-400">DEMO</span>}
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <UserAvatar username={gift.username} avatarUrl={gift.avatar_url} />
-                <div className="min-w-0">
-                  <div className="text-sm font-extrabold text-slate-900 truncate">@{gift.username}</div>
-                  <div className="text-xs text-slate-600">
-                    {gift.gift_name} ×{gift.repeat_count} → @{gift.idol_username}
-                  </div>
-                  <div className="text-xs font-mono font-extrabold text-amber-600 mt-0.5">
-                    {formatNumber(gift.total_coins)} xu (~${Number(gift.est_usd || 0).toFixed(2)})
-                  </div>
-                </div>
-              </div>
-              {!isDemo && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    launchVipOutreach(
-                      {
-                        uid: gift.user_id,
-                        u: gift.username,
-                        n: gift.nickname,
-                        lv: gift.gifter_level,
-                        coins: gift.total_coins,
-                        gift: `${gift.gift_name} x${gift.repeat_count}`,
-                        idols: gift.idol_username,
-                        cc: gift.detected_country,
-                        gender: gift.gender,
-                        bio: "",
-                        note: "",
-                      },
-                      { onNotify: notify, onMarked: () => loadState(false) }
-                    );
-                  }}
-                  className="shrink-0 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-[#fe2c55] to-purple-600 text-white text-[11px] font-extrabold shadow-sm hover:brightness-110 cursor-pointer"
-                >
-                  ⚡ Nhắn ngay
-                </button>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
+      {/* Official TikTok 3D Gift AlphaPlayer & Combo Tray Overlay */}
+      <TikTokGiftEffectStage
+        ref={giftFxStageRef}
+        fxSettings={giftFxSettings}
+        onSelectGifter={setSelectedUserId}
+        onQuickVipOutreach={(gift) =>
+          launchVipOutreach(
+            {
+              uid: gift.user_id,
+              u: gift.username,
+              n: gift.nickname,
+              lv: gift.gifter_level,
+              coins: gift.total_coins,
+              gift: `${gift.gift_name} x${gift.repeat_count}`,
+              idols: gift.idol_username,
+              cc: gift.detected_country,
+              gender: gift.gender,
+              bio: "",
+              note: "",
+            },
+            { onNotify: notify, onMarked: () => loadState(false) }
+          )
+        }
+        onNotify={notify}
+      />
 
       {/* Toast */}
       {toastMsg && (

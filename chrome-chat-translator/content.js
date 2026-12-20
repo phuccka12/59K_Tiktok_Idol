@@ -89,6 +89,11 @@
     targetLang: "en",
     selectionPopup: true,
     autoTranslateChat: false,
+    aiAutoChat: false,
+    tokenSaverMode: true,
+    aiOnSendOnly: false,
+    rotateProviders: true,
+    rotationProviders: ["xkiro", "groq", "kiro_aws", "gemini"],
     showFloatingDock: true,
     showInputQuickBtn: true,
     rememberContactLang: true,
@@ -96,6 +101,7 @@
     autoAdaptLang: false,
     useGemini: true,
     aiProvider: "xkiro",
+    groqModel: "openai/gpt-oss-120b",
     xkiroModel: "qwen/qwen3.8-omni-flash:free",
     kiroAwsModel: "claude-sonnet-4-5",
     aiTone: "friendly",
@@ -104,6 +110,7 @@
     drawerCustomPos: null,
     keepDrawerOpen: false,
     hasGeminiKey: false,
+    hasGroqKey: false,
     hasXkiroKey: false,
     hasKiroAwsKey: false
   };
@@ -534,7 +541,9 @@
             chatContext: opts.chatContext || "",
             pronounStyle,
             contactNote,
-            bypassCache: Boolean(opts.bypassCache)
+            bypassCache: Boolean(opts.bypassCache),
+            forceAi: Boolean(opts.forceAi),
+            forceExtras: Boolean(opts.forceExtras)
           },
           (res) => {
             if (chrome.runtime.lastError) {
@@ -967,6 +976,11 @@
       }
       .ct-drawer.open { display: flex; animation: ctPopIn 0.16s ease-out; }
       .ct-contact-pill {
+        max-width: 112px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex-shrink: 1;
         display: none;
         max-width: 112px;
         overflow: hidden;
@@ -1022,7 +1036,9 @@
       .ct-pos-bar {
         display: flex;
         align-items: center;
-        gap: 3px;
+        gap: 4px;
+        flex-shrink: 0;
+        white-space: nowrap;
       }
       .ct-title {
         font-size: 13px;
@@ -1031,6 +1047,8 @@
         align-items: center;
         gap: 6px;
         white-space: nowrap;
+        min-width: 0;
+        overflow: hidden;
       }
       .ct-badge {
         font-size: 10px;
@@ -1394,7 +1412,7 @@
           <span id="ct-contact-pill" class="ct-contact-pill" title="Đang nhớ hồ sơ riêng cho khách này"></span>
         </div>
         <div class="ct-pos-bar">
-          <button id="ct-harvest-live" class="ct-btn ct-btn-ghost" style="display:none;padding:3px 7px;font-size:10.5px;color:#fda4af;border-color:rgba(244,63,94,0.38);" title="Quét toàn bộ link LIVE đang hiện trên trang TikTok này & gửi thẳng về Radar Săn LIVE của TikTok Studio">📡 LIVE</button>
+          <button id="ct-harvest-live" class="ct-btn ct-btn-ghost" style="display:none;padding:3px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;color:#fda4af;border-color:rgba(244,63,94,0.38);" title="Quét toàn bộ link LIVE đang hiện trên trang TikTok này & gửi thẳng về Radar Săn LIVE của TikTok Studio">📡 LIVE</button>
           <button id="ct-close-drawer" class="ct-btn ct-btn-ghost" style="padding:3px 8px;" title="Đóng bảng (Alt + Q)">✕</button>
         </div>
       </div>
@@ -1502,7 +1520,11 @@
   const $drawerHead = shadow.getElementById("ct-drawer-head");
   const $btnHarvestLive = shadow.getElementById("ct-harvest-live");
   const $btnCloseDrawer = shadow.getElementById("ct-close-drawer");
-  if ($btnHarvestLive && location.hostname.toLowerCase().includes("tiktok.com")) {
+  if (
+    $btnHarvestLive &&
+    location.hostname.toLowerCase().includes("tiktok.com") &&
+    !location.pathname.toLowerCase().startsWith("/messages")
+  ) {
     $btnHarvestLive.style.display = "inline-flex";
   }
   const $vipCard = shadow.getElementById("ct-vip-card");
@@ -1928,13 +1950,21 @@
 
   function isAiProvider(providerStr) {
     const s = String(providerStr || "").toLowerCase();
-    return s.startsWith("gemini") || s.startsWith("xkiro") || s.startsWith("kiro-aws") || s.startsWith("kiro_aws");
+    return (
+      s.startsWith("gemini") ||
+      s.startsWith("groq") ||
+      s.startsWith("xkiro") ||
+      s.startsWith("kiro-aws") ||
+      s.startsWith("kiro_aws")
+    );
   }
 
   function resolveUiActiveProvider() {
+    if (settings.aiProvider === "groq" && settings.hasGroqKey) return "groq";
     if (settings.aiProvider === "kiro_aws" && settings.hasKiroAwsKey) return "kiro_aws";
     if (settings.aiProvider === "xkiro" && settings.hasXkiroKey) return "xkiro";
     if (settings.aiProvider === "gemini" && settings.hasGeminiKey) return "gemini";
+    if (settings.hasGroqKey) return "groq";
     if (settings.hasKiroAwsKey) return "kiro_aws";
     if (settings.hasXkiroKey) return "xkiro";
     if (settings.hasGeminiKey) return "gemini";
@@ -1942,7 +1972,7 @@
   }
 
   function isAiCurrentlyActive() {
-    const hasAny = Boolean(settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
+    const hasAny = Boolean(settings.hasGroqKey || settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
     return Boolean(settings.useGemini && hasAny);
   }
 
@@ -1954,8 +1984,12 @@
     $autoChat.checked = Boolean(settings.autoTranslateChat);
     $tone.value = settings.aiTone || "friendly";
     const activeProv = resolveUiActiveProvider();
-    const hasKey = Boolean(settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
+    const hasKey = Boolean(settings.hasGroqKey || settings.hasKiroAwsKey || settings.hasXkiroKey || settings.hasGeminiKey);
     const aiOn = Boolean(settings.useGemini && hasKey);
+    const shortGroq = String(settings.groqModel || "Groq")
+      .split("/")
+      .pop()
+      .slice(0, 16);
     const shortXk = String(settings.xkiroModel || "xKiro")
       .split("/")
       .pop()
@@ -1966,23 +2000,42 @@
       .pop()
       .replace(/^us\.anthropic\./i, "")
       .slice(0, 16);
-    $engineBadge.textContent = aiOn
-      ? activeProv === "kiro_aws"
-        ? `☁️ ${shortAws}`
-        : activeProv === "xkiro"
-          ? `⚡ ${shortXk}`
-          : "🧠 Gemini AI"
-      : "⚡ Free";
+    const configuredCount = [
+      settings.hasXkiroKey ? "xkiro" : null,
+      settings.hasGroqKey ? "groq" : null,
+      settings.hasKiroAwsKey ? "kiro_aws" : null,
+      settings.hasGeminiKey ? "gemini" : null
+    ].filter(
+      (p) =>
+        p &&
+        (!Array.isArray(settings.rotationProviders) ||
+          !settings.rotationProviders.length ||
+          settings.rotationProviders.includes(p))
+    ).length;
+    const isRotating = aiOn && settings.rotateProviders !== false && configuredCount > 1;
+    $engineBadge.textContent = !aiOn
+      ? "⚡ Free"
+      : isRotating
+        ? `🔄 Xoay ${configuredCount} cổng`
+        : activeProv === "groq"
+          ? `🚀 ${shortGroq}`
+          : activeProv === "kiro_aws"
+            ? `☁️ ${shortAws}`
+            : activeProv === "xkiro"
+              ? `⚡ ${shortXk}`
+              : "🧠 Gemini AI";
     $engineBadge.style.background = aiOn ? "rgba(168,85,247,0.28)" : "rgba(14,165,233,0.2)";
     $engineBadge.style.color = aiOn ? "#e9d5ff" : "#7dd3fc";
     $engineBadge.title = aiOn
-      ? activeProv === "kiro_aws"
-        ? `Đang chạy Kiro AWS (${settings.kiroAwsModel}) · Bấm để chuyển bộ não AI`
-        : activeProv === "xkiro"
-          ? `Đang chạy xKiro (${settings.xkiroModel}) · Bấm để chuyển bộ não AI`
-          : "Đang chạy bộ não Gemini AI · Bấm để chuyển bộ não AI"
+      ? activeProv === "groq"
+        ? `Đang chạy Groq (${settings.groqModel}) · Bấm để chuyển bộ não AI`
+        : activeProv === "kiro_aws"
+          ? `Đang chạy Kiro AWS (${settings.kiroAwsModel}) · Bấm để chuyển bộ não AI`
+          : activeProv === "xkiro"
+            ? `Đang chạy xKiro (${settings.xkiroModel}) · Bấm để chuyển bộ não AI`
+            : "Đang chạy bộ não Gemini AI · Bấm để chuyển bộ não AI"
       : !hasKey
-        ? "Chưa lưu API Key — bấm icon ChatTrans trên thanh Chrome để dán Key Kiro AWS / xKiro / Gemini"
+        ? "Chưa lưu API Key — bấm icon ChatTrans trên thanh Chrome để dán Key Groq / Kiro AWS / xKiro / Gemini"
         : "Đang tắt công tắc AI trong Popup";
     if (activeContactId && settings.rememberContactLang) {
       const shortName = activeContactId.includes(":")
@@ -2206,13 +2259,15 @@
       const info = getLangInfo(settings.targetLang);
       const detInfo = getLangInfo(res.detectedLang || "vi");
       const pStr = String(res.provider || "");
-      const via = pStr.startsWith("kiro-aws")
-        ? "☁️ Kiro AWS"
-        : pStr.startsWith("xkiro")
-          ? "⚡ xKiro"
-          : isAiProvider(pStr)
-            ? "🧠 Gemini"
-            : "⚡ Free";
+      const via = pStr.startsWith("groq")
+        ? "🚀 Groq"
+        : pStr.startsWith("kiro-aws")
+          ? "☁️ Kiro AWS"
+          : pStr.startsWith("xkiro")
+            ? "⚡ xKiro"
+            : isAiProvider(pStr)
+              ? "🧠 Gemini"
+              : "⚡ Free";
       if (ok) {
         markActiveVipContactedIfAny();
         showToast(`${via} · ${detInfo.flag} → ${info.flag} ${info.label}`, {
@@ -2254,18 +2309,20 @@
 
   $engineBadge.addEventListener("click", (e) => {
     e.stopPropagation();
-    const order = ["xkiro", "kiro_aws", "gemini"];
+    const order = ["xkiro", "groq", "kiro_aws", "gemini"];
     const curIdx = order.indexOf(settings.aiProvider);
     const next = order[(curIdx + 1) % order.length];
     settings.aiProvider = next;
     safeStorageSet({ aiProvider: next, v26ProviderMigrated: true });
     syncDockUI();
     const msg =
-      next === "kiro_aws"
-        ? `☁️ Đã chuyển sang Kiro AWS (${settings.kiroAwsModel})`
-        : next === "xkiro"
-          ? `⚡ Đã chuyển sang xKiro (${settings.xkiroModel})`
-          : "🧠 Đã chuyển sang Gemini AI";
+      next === "groq"
+        ? `🚀 Đã chuyển sang Groq (${settings.groqModel})`
+        : next === "kiro_aws"
+          ? `☁️ Đã chuyển sang Kiro AWS (${settings.kiroAwsModel})`
+          : next === "xkiro"
+            ? `⚡ Đã chuyển sang xKiro (${settings.xkiroModel})`
+            : "🧠 Đã chuyển sang Gemini AI";
     showToast(msg);
     if ($scratch.value.trim()) runScratchTranslate(true);
   });
@@ -2282,10 +2339,12 @@
     }
   });
 
-  // Live Scratchpad Translate inside Drawer
+  // Live Scratchpad Translate inside Drawer (Eco-Smart 0-token typing + AI polish on pause/click)
   let scratchTimer = null;
+  let scratchAiTimer = null;
   let lastScratchTranslated = "";
   let lastAltTranslated = "";
+  let lastScratchIsAi = false;
   function showDetectBar(htmlText, { warn = false, actionLabel = "", onAction = null } = {}) {
     $detectBar.innerHTML = "";
     $detectBar.className = `ct-detect-bar show${warn ? " warn" : ""}`;
@@ -2302,12 +2361,13 @@
     }
   }
 
-  async function runScratchTranslate(bypassCache = false) {
+  async function runScratchTranslate(bypassCache = false, { preferFastOnly = false, forceAi = false } = {}) {
     const seq = ++scratchSeq;
     const txt = $scratch.value.trim();
     if (!txt) {
       lastScratchTranslated = "";
       lastAltTranslated = "";
+      lastScratchIsAi = false;
       $detectBar.className = "ct-detect-bar";
       $detectBar.innerHTML = "";
       $backCheck.style.display = "none";
@@ -2317,30 +2377,43 @@
     }
     const isOut = $dir.value === "out";
     const targetInfo = getLangInfo(settings.targetLang);
-    const { formatted: ctx } = extractRecentChatContext(6);
+    const blockedBySendOnly = Boolean(settings.aiOnSendOnly && !forceAi && !bypassCache);
+    const useAiCall =
+      isAiCurrentlyActive() &&
+      !preferFastOnly &&
+      !blockedBySendOnly &&
+      !(settings.tokenSaverMode !== false && !isOut && !bypassCache && !forceAi);
+    const { formatted: ctx } = useAiCall ? extractRecentChatContext(4) : { formatted: "" };
     showDetectBar(
       isOut
-        ? `⏳ Đang dịch sang ${targetInfo.flag} ${targetInfo.label}${ctx ? " (có ngữ cảnh chat)" : ""}...`
+        ? !useAiCall && isAiCurrentlyActive()
+          ? settings.aiOnSendOnly
+            ? `🎯 Đang gõ 0 token → ${targetInfo.flag} ${targetInfo.label} (bấm Điền hoặc ↻ để AI dịch)`
+            : `⚡ Đang tạm dịch (0 token) → ${targetInfo.flag} ${targetInfo.label}...`
+          : `⏳ Đang dịch sang ${targetInfo.flag} ${targetInfo.label}${ctx ? " (có ngữ cảnh chat)" : ""}...`
         : "⏳ Đang phát hiện ngôn ngữ khách & dịch sang 🇻🇳 Tiếng Việt..."
     );
-    $scratchOut.textContent = "...";
+    if (!lastScratchTranslated) $scratchOut.textContent = "...";
     $backCheck.style.display = "none";
     $altRow.style.display = "none";
 
     let aiSettled = false;
     const targetCode = isOut ? settings.targetLang : "vi";
-    const aiPromise = translateText(txt, "auto", targetCode, false, {
+    const aiPromise = translateText(txt, "auto", targetCode, !useAiCall, {
       chatContext: ctx,
-      bypassCache
+      bypassCache,
+      forceAi: Boolean(forceAi || bypassCache),
+      forceExtras: Boolean(bypassCache)
     });
 
     // Dual-Stage Instant Preview (~90ms) while AI polishes idioms & pronouns
-    if (isAiCurrentlyActive() && !bypassCache) {
+    if (useAiCall && !bypassCache) {
       setTimeout(() => {
         if (aiSettled || seq !== scratchSeq) return;
         translateText(txt, "auto", targetCode, true).then((fastRes) => {
           if (aiSettled || seq !== scratchSeq || !fastRes?.ok || !fastRes.translatedText) return;
           lastScratchTranslated = fastRes.translatedText;
+          lastScratchIsAi = false;
           $scratchOut.textContent = fastRes.translatedText;
           if (isOut) {
             rememberSentMeaning(fastRes.translatedText, txt, settings.targetLang, "google");
@@ -2364,14 +2437,21 @@
     lastScratchTranslated = res.translatedText;
     lastAltTranslated = res.altText || "";
     const isGemini = isAiProvider(res.provider);
+    lastScratchIsAi = isGemini;
     const pStr = String(res.provider || "");
-    const via = pStr.startsWith("kiro-aws")
-      ? "☁️ Kiro AWS"
-      : pStr.startsWith("xkiro")
-        ? "⚡ xKiro"
-        : isGemini
-          ? "🧠 Gemini"
-          : "⚡ Google";
+    const via = pStr.startsWith("groq")
+      ? `🚀 ${pStr.split(" ")[0]}`
+      : pStr.startsWith("kiro-aws")
+        ? `☁️ ${pStr.split(" ")[0]}`
+        : pStr.startsWith("xkiro")
+          ? `⚡ ${pStr.split(" ")[0]}`
+          : pStr === "local-0tok"
+            ? "🌿 0 token"
+            : isGemini
+              ? `🧠 ${pStr.split(" ")[0] || "gemini"}`
+              : (preferFastOnly || settings.aiOnSendOnly) && settings.tokenSaverMode !== false && isAiCurrentlyActive()
+                ? "🌿 Tạm dịch 0 token"
+                : "⚡ Google";
     const ctxTag = ctx && isGemini ? " · 📖 Ngữ cảnh" : "";
     const detCode = String(res.detectedLang || "auto").toLowerCase();
     const detInfo = getLangInfo(detCode);
@@ -2453,11 +2533,29 @@
     showToast("✨ Đã đổi sang phương án 2!");
   });
 
-  $btnRetranslate.addEventListener("click", () => runScratchTranslate(true));
+  $btnRetranslate.addEventListener("click", () => {
+    if (scratchTimer) clearTimeout(scratchTimer);
+    if (scratchAiTimer) clearTimeout(scratchAiTimer);
+    runScratchTranslate(true, { preferFastOnly: false, forceAi: true });
+  });
 
   $scratch.addEventListener("input", () => {
     if (scratchTimer) clearTimeout(scratchTimer);
-    scratchTimer = setTimeout(() => runScratchTranslate(false), 170);
+    if (scratchAiTimer) clearTimeout(scratchAiTimer);
+    if (settings.aiOnSendOnly && isAiCurrentlyActive()) {
+      // Absolute 0-token typing mode: Google instant preview only, AI waits for Điền ô chat or ↻
+      scratchTimer = setTimeout(() => runScratchTranslate(false, { preferFastOnly: true }), 180);
+    } else if (settings.tokenSaverMode !== false && isAiCurrentlyActive()) {
+      // Stage 1: Instant 0-token preview while user is still typing
+      scratchTimer = setTimeout(() => runScratchTranslate(false, { preferFastOnly: true }), 200);
+      // Stage 2: Call AI ONCE after user stops typing completely for 1.9s
+      if ($dir.value === "out") {
+        scratchAiTimer = setTimeout(() => runScratchTranslate(false, { preferFastOnly: false, forceAi: true }), 1900);
+      }
+    } else {
+      const delayMs = isAiCurrentlyActive() ? 520 : 180;
+      scratchTimer = setTimeout(() => runScratchTranslate(false), delayMs);
+    }
   });
   $scratch.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -2468,8 +2566,10 @@
   $dir.addEventListener("change", () => runScratchTranslate(false));
 
   $btnInsertScratch.addEventListener("click", async () => {
-    if (!lastScratchTranslated) {
-      await runScratchTranslate();
+    if (scratchTimer) clearTimeout(scratchTimer);
+    if (scratchAiTimer) clearTimeout(scratchAiTimer);
+    if (!lastScratchTranslated || ($dir.value === "out" && isAiCurrentlyActive() && !lastScratchIsAi)) {
+      await runScratchTranslate(false, { preferFastOnly: false, forceAi: true });
     }
     if (!lastScratchTranslated) return;
     markActiveVipContactedIfAny();
@@ -2802,11 +2902,12 @@
       const isVi = looksVietnamese(text);
       const sl = isVi ? "vi" : "auto";
       const tl = isVi ? settings.targetLang : "vi";
-      const { formatted: ctx } = extractRecentChatContext(6);
-      const aiActive = isAiCurrentlyActive();
+      const useAiForSel = isAiCurrentlyActive() && (isVi || settings.tokenSaverMode === false);
+      const { formatted: ctx } = useAiForSel ? extractRecentChatContext(4) : { formatted: "" };
+      const aiActive = useAiForSel;
 
       let aiSettled = false;
-      const aiPromise = translateText(text, sl, tl, false, { chatContext: ctx });
+      const aiPromise = translateText(text, sl, tl, !useAiForSel, { chatContext: ctx });
 
       // Dual-Stage Instant Preview: if AI doesn't resolve from 0ms cache within 25ms, fire fast preview concurrently!
       if (aiActive) {
@@ -3180,9 +3281,9 @@
       if (node.closest("#chattrans-shadow-host") || isEditableElement(node)) continue;
       if (shouldSkipDuplicateWrapperNode(node)) continue;
       const t = getRawNodeTextWithoutSub(node);
-      if (t.length < 2 || t.length > 320) continue;
+      if (t.length < 2 || t.length > 260) continue;
       if (/^[\d\s:.,/+-]+$/.test(t)) continue;
-      const clean = t.replace(/\s+/g, " ").trim();
+      const clean = t.replace(/\s+/g, " ").trim().slice(0, 120);
       const speaker = classifyBubbleSpeaker(node);
       let prefix = "[Them]";
       if (speaker === "me") {
@@ -3361,6 +3462,13 @@
       aiFinished = true;
 
       if (!batch?.ok || !Array.isArray(batch.results)) {
+        if (batch?.error && /tải lại Extension|F5|Extension context/i.test(batch.error)) {
+          showToast("🔄 Extension vừa cập nhật — bấm F5 để tiếp tục dịch!", {
+            duration: 9000,
+            actionLabel: "🔄 F5 ngay",
+            onAction: () => location.reload()
+          });
+        }
         for (const idx of networkIndices) {
           const it = batchItems[idx];
           if (it.subtitleEl?.classList.contains("ct-loading")) {
@@ -3630,6 +3738,7 @@
     chrome.storage.local.get(
       {
         geminiApiKey: "",
+        groqApiKey: "",
         xkiroApiKey: "",
         kiroAwsApiKey: "",
         [CONTACT_LANG_KEY]: {},
@@ -3645,6 +3754,7 @@
           ...settings,
           ...stored,
           hasGeminiKey: Boolean(String(localCfg.geminiApiKey || "").trim()),
+          hasGroqKey: Boolean(String(localCfg.groqApiKey || "").trim()),
           hasXkiroKey: Boolean(String(localCfg.xkiroApiKey || "").trim()),
           hasKiroAwsKey: Boolean(String(localCfg.kiroAwsApiKey || "").trim())
         };
@@ -3665,6 +3775,10 @@
     if (area === "local") {
       if (changes.geminiApiKey) {
         settings.hasGeminiKey = Boolean(String(changes.geminiApiKey.newValue || "").trim());
+        syncDockUI();
+      }
+      if (changes.groqApiKey) {
+        settings.hasGroqKey = Boolean(String(changes.groqApiKey.newValue || "").trim());
         syncDockUI();
       }
       if (changes.xkiroApiKey) {

@@ -5,7 +5,11 @@ const DEFAULT_SETTINGS = {
   targetLang: "en",
   selectionPopup: true,
   autoTranslateChat: false,
-  aiAutoChat: true,
+  aiAutoChat: false,
+  tokenSaverMode: true,
+  aiOnSendOnly: false,
+  rotateProviders: true,
+  rotationProviders: ["xkiro", "groq", "kiro_aws", "gemini"],
   showFloatingDock: true,
   showInputQuickBtn: true,
   rememberContactLang: true,
@@ -14,6 +18,8 @@ const DEFAULT_SETTINGS = {
   useGemini: true,
   aiProvider: "xkiro",
   geminiModel: "auto",
+  groqBaseUrl: "https://api.groq.com/openai/v1",
+  groqModel: "openai/gpt-oss-120b",
   xkiroBaseUrl: "https://api.xkiro.com/v1",
   xkiroModel: "qwen/qwen3.8-omni-flash:free",
   kiroAwsBaseUrl: "",
@@ -103,15 +109,52 @@ const PRONOUN_RULES = {
   }
 };
 
-function formatPronounAndNoteBlock(pronounStyle, contactNote, isToVietnamese = false) {
+function formatPronounAndNoteBlock(pronounStyle, contactNote, isToVietnamese = false, targetLang = "en") {
   let out = "";
   const pKey = String(pronounStyle || "auto").trim().toLowerCase();
   if (pKey && pKey !== "auto" && PRONOUN_RULES[pKey]) {
-    out += (isToVietnamese ? PRONOUN_RULES[pKey].inVi : PRONOUN_RULES[pKey].outForeign) + "\n\n";
+    if (isToVietnamese) {
+      out += PRONOUN_RULES[pKey].inVi + "\n";
+    } else {
+      const tl = String(targetLang || "en").toLowerCase();
+      let rule = "";
+      if (tl === "th") {
+        rule =
+          pKey === "em-anh"
+            ? 'Pronoun Em->Anh: use warm "พี่" & particles "ค่ะ/นะคะ" (never ฉัน/คุณ); backVi uses em/anh.'
+            : pKey === "em-chi"
+              ? 'Pronoun Em->Chi: use warm "พี่" & particles "ค่ะ/นะคะ"; backVi uses em/chị.'
+              : pKey === "anh-em"
+                ? 'Pronoun Anh->Em: use "พี่/น้อง" & "ครับ/นะครับ"; backVi uses anh/em.'
+                : 'Pronoun Minh->Ban: casual peer tone ("เรา/เธอ", "นะ"); backVi uses mình/bạn.';
+      } else if (tl === "ko") {
+        rule =
+          pKey === "em-anh"
+            ? "Pronoun Em->Anh: warm 해요체, use 오빠 where natural; backVi uses em/anh."
+            : pKey === "em-chi"
+              ? "Pronoun Em->Chi: warm 해요체, use 언니 where natural; backVi uses em/chị."
+              : pKey === "anh-em"
+                ? "Pronoun Anh->Em: warm older-brother 해요체; backVi uses anh/em."
+                : "Pronoun Minh->Ban: casual-polite 해요체; backVi uses mình/bạn.";
+      } else if (tl === "id" || tl === "ms") {
+        rule =
+          pKey === "em-anh"
+            ? 'Pronoun Em->Anh: warm "kak/abang" & "aku"; backVi uses em/anh.'
+            : pKey === "em-chi"
+              ? 'Pronoun Em->Chi: warm "kak/kakak" & "aku"; backVi uses em/chị.'
+              : pKey === "anh-em"
+                ? 'Pronoun Anh->Em: warm caring tone; backVi uses anh/em.'
+                : 'Pronoun Minh->Ban: casual "aku/kamu"; backVi uses mình/bạn.';
+      } else {
+        const pairMap = { "em-anh": "em/anh", "em-chi": "em/chị", "minh-ban": "mình/bạn", "anh-em": "anh/em" };
+        rule = `Tone relationship (${pKey}): natural warm texting; backVi uses ${pairMap[pKey] || pKey}.`;
+      }
+      out += rule + "\n";
+    }
   }
-  const cleanNote = String(contactNote || "").trim().slice(0, 400);
+  const cleanNote = String(contactNote || "").trim().slice(0, 180);
   if (cleanNote) {
-    out += `Customer CRM Note / Personal Context (tailor tone & references subtly to this): ${cleanNote}\n\n`;
+    out += `CRM Note: ${cleanNote}\n`;
   }
   return out;
 }
@@ -128,9 +171,16 @@ let cacheLoaded = false;
 let cacheLoadPromise = null;
 let diskFlushTimer = null;
 
-// ===== Model Cooldown Circuit Breaker (60s cooldown on 429 / 502 / 503 / Timeout) =====
+// ===== Model & Gateway Cooldown + Round-Robin Rotation =====
 const MODEL_COOLDOWN_MS = 60_000;
+const PROVIDER_COOLDOWN_MS = 60_000;
+const PROVIDER_AUTH_COOLDOWN_MS = 10 * 60_000;
+const ALL_GATEWAYS = ["xkiro", "groq", "kiro_aws", "gemini"];
 const modelCooldownUntil = new Map();
+const providerCooldownUntil = new Map();
+const keyCooldownUntil = new Map();
+const keyCursorByProvider = new Map();
+let providerRotateCursor = 0;
 
 function isModelCooledDown(modelKey) {
   const until = modelCooldownUntil.get(modelKey);
@@ -144,6 +194,58 @@ function isModelCooledDown(modelKey) {
 
 function markModelCooldown(modelKey, durationMs = MODEL_COOLDOWN_MS) {
   modelCooldownUntil.set(modelKey, Date.now() + durationMs);
+}
+
+function isProviderCooledDown(prov) {
+  const until = providerCooldownUntil.get(prov);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    providerCooldownUntil.delete(prov);
+    return false;
+  }
+  return true;
+}
+
+function markProviderCooldown(prov, durationMs = PROVIDER_COOLDOWN_MS) {
+  providerCooldownUntil.set(prov, Date.now() + durationMs);
+}
+
+function splitApiKeys(raw) {
+  const list = String(raw || "")
+    .split(/[,;\n|]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set(list));
+}
+
+function isKeyCooledDown(prov, key) {
+  const mapKey = `${prov}:${key.slice(0, 12)}:${key.length}`;
+  const until = keyCooldownUntil.get(mapKey);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    keyCooldownUntil.delete(mapKey);
+    return false;
+  }
+  return true;
+}
+
+function markKeyCooldown(prov, key, durationMs = PROVIDER_COOLDOWN_MS) {
+  if (!key) return;
+  const mapKey = `${prov}:${key.slice(0, 12)}:${key.length}`;
+  keyCooldownUntil.set(mapKey, Date.now() + durationMs);
+}
+
+function pickRotatedKey(prov, rawKeyString) {
+  const keys = splitApiKeys(rawKeyString);
+  if (!keys.length) return { key: "", idx: 0, total: 0 };
+  if (keys.length === 1) return { key: keys[0], idx: 0, total: 1 };
+  const healthy = keys.filter((k) => !isKeyCooledDown(prov, k));
+  const pool = healthy.length ? healthy : keys;
+  const cur = keyCursorByProvider.get(prov) || 0;
+  const picked = pool[cur % pool.length];
+  keyCursorByProvider.set(prov, (cur + 1) % 1000000);
+  const realIdx = keys.indexOf(picked);
+  return { key: picked, idx: realIdx >= 0 ? realIdx : 0, total: keys.length };
 }
 
 // ===== Tracked TikTok Studio Tabs (No extra "tabs" permission required!) =====
@@ -191,22 +293,22 @@ try {
 function formatGlossaryBlock(rawGlossary) {
   const lines = String(rawGlossary || "")
     .split(/[\n,;]+/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().slice(0, 80))
     .filter(Boolean)
-    .slice(0, 40);
+    .slice(0, 25);
   if (!lines.length) return "";
   return (
-    "Custom Glossary (STRICTLY follow these term locks / custom translations — never alter locked names/brands):\n" +
+    "Glossary (keep exact):\n" +
     lines
       .map((entry) => {
         if (entry.includes("=")) {
           const [k, ...rest] = entry.split("=");
-          return `- "${k.trim()}" => "${rest.join("=").trim()}"`;
+          return `- ${k.trim()}=>${rest.join("=").trim()}`;
         }
-        return `- Keep "${entry}" EXACTLY as written`;
+        return `- Keep "${entry}"`;
       })
       .join("\n") +
-    "\n\n"
+    "\n"
   );
 }
 
@@ -215,7 +317,7 @@ function getCacheKey(text, sl, tl, mode, tone, ctxHash = "") {
 }
 
 function getIncomingViSharedKey(text, aiActive, glossHash = "") {
-  return `in-vi-v3|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
+  return `in-vi-v4|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
 }
 
 function getBubbleViSharedKey(text, speaker = "them", pronounStyle = "auto", aiActive = true, glossHash = "") {
@@ -224,14 +326,16 @@ function getBubbleViSharedKey(text, speaker = "them", pronounStyle = "auto", aiA
   if (role === "them" && pKey === "auto") {
     return getIncomingViSharedKey(text, aiActive, glossHash);
   }
-  return `bub-vi-v31|${role}|${pKey}|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
+  return `bub-vi-v4|${role}|${pKey}|${aiActive ? "ai" : "free"}|${glossHash}|${text}`;
 }
 
 function getOutgoingPhraseSharedKey(text, sourceLang, targetLang, mode, tone, pronounStyle, glossHash, compact = false) {
   const sl = sourceLang || "auto";
   const tl = targetLang || "en";
   const pKey = String(pronounStyle || "auto").trim().toLowerCase() || "auto";
-  return `out-phr-v32|${compact ? "c" : "f"}|${mode}|${tone}|${sl}|${tl}|${pKey}|${glossHash}|${text}`;
+  // Normalize across rotated AI providers so switching xKiro/Groq/Kiro/Gemini shares cached phrases!
+  const normMode = mode === "free" ? "free" : "ai";
+  return `out-phr-v34|${compact ? "c" : "f"}|${normMode}|${tone}|${sl}|${tl}|${pKey}|${glossHash}|${text}`;
 }
 
 function formatBatchTwoWayPronounBlock(pronounStyle, contactNote) {
@@ -347,6 +451,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.geminiApiKey) {
       cachedConfig.geminiApiKey = String(changes.geminiApiKey.newValue || "").trim();
     }
+    if (changes.groqApiKey) {
+      cachedConfig.groqApiKey = String(changes.groqApiKey.newValue || "").trim();
+    }
     if (changes.xkiroApiKey) {
       cachedConfig.xkiroApiKey = String(changes.xkiroApiKey.newValue || "").trim();
     }
@@ -361,12 +468,13 @@ function getAllConfig() {
   if (configLoadPromise) return configLoadPromise.then((c) => ({ ...c }));
   configLoadPromise = Promise.all([
     new Promise((res) => chrome.storage.sync.get(DEFAULT_SETTINGS, res)),
-    new Promise((res) => chrome.storage.local.get({ geminiApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "" }, res))
+    new Promise((res) => chrome.storage.local.get({ geminiApiKey: "", groqApiKey: "", xkiroApiKey: "", kiroAwsApiKey: "" }, res))
   ]).then(([syncCfg, localCfg]) => {
     cachedConfig = {
       ...DEFAULT_SETTINGS,
       ...syncCfg,
       geminiApiKey: String(localCfg?.geminiApiKey || "").trim(),
+      groqApiKey: String(localCfg?.groqApiKey || "").trim(),
       xkiroApiKey: String(localCfg?.xkiroApiKey || "").trim(),
       kiroAwsApiKey: String(localCfg?.kiroAwsApiKey || "").trim()
     };
@@ -471,6 +579,7 @@ async function discoverGeminiModels(apiKey) {
 
 const modelsWithoutThinkingConfig = new Set();
 const modelsWithoutJsonFormat = new Set();
+const modelsWithoutReasoningEffort = new Set();
 
 async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6, timeoutMs = 11000, opts = {}) {
   const hasPreferred = Boolean(preferredModel && preferredModel !== "auto");
@@ -499,9 +608,10 @@ async function callGeminiJson(prompt, apiKey, preferredModel, temperature = 0.6,
   if (!candidates.length && pool.length) {
     candidates = [pool[0]];
   }
+  candidates = candidates.slice(0, 2);
 
   let lastErr = null;
-  for (let i = 0; i < candidates.length; i++) {
+  for (let i = 0; i < candidates.length && i < 2; i++) {
     const model = candidates[i];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const isFlash25 = /gemini-(2\.5|3).*flash/i.test(model) && !modelsWithoutThinkingConfig.has(model);
@@ -697,7 +807,7 @@ async function callXkiroJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6
   const primary = String(modelId || "").trim() || "qwen/qwen3.8-omni-flash:free";
   const pool = [primary, ...XKIRO_FREE_FALLBACKS.filter((m) => m !== primary)];
   const healthy = pool.filter((m) => !isModelCooledDown(`xkiro:${m}`));
-  const candidates = (healthy.length ? healthy : [primary]).slice(0, 4);
+  const candidates = (healthy.length ? healthy : [primary]).slice(0, 2);
 
   let lastErr = null;
   for (const model of candidates) {
@@ -905,9 +1015,13 @@ async function callKiroAwsJson(
   }
 
   let lastErr = null;
+  let attempts = 0;
   for (const proto of protoOrder) {
+    if (attempts >= 2) break;
     const endpoints = buildKiroAwsEndpointCandidates(cleanBase, proto);
     for (const ep of endpoints) {
+      if (attempts >= 2) break;
+      attempts++;
       let res;
       try {
         const bodyObj =
@@ -1076,19 +1190,293 @@ async function handleTestKiroAws(payload) {
   }
 }
 
+const GROQ_FALLBACKS = [
+  "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b"
+];
+
+let groqModelsCache = { keyHash: "", models: [], at: 0 };
+
+function rankGroqModel(id) {
+  const s = String(id || "").toLowerCase();
+  if (!s || /whisper|guard|safeguard|tts|playai|orpheus|embed|vision-preview|allam|compound/.test(s)) return -1;
+  let score = 10;
+  if (s.includes("gpt-oss-120b")) score += 60;
+  else if (s.includes("qwen3.8")) score += 55;
+  else if (s.includes("gpt-oss-20b")) score += 45;
+  else if (s.includes("qwen")) score += 35;
+  else if (s.includes("llama-3.3") || s.includes("llama-4")) score += 30;
+  else if (s.includes("llama")) score += 20;
+  else if (s.includes("kimi") || s.includes("deepseek")) score += 18;
+  return score;
+}
+
+async function discoverGroqModels(apiKey, cleanBase) {
+  const keyHash = `${cleanBase}|${apiKey.slice(0, 12)}:${apiKey.length}`;
+  if (
+    groqModelsCache.keyHash === keyHash &&
+    groqModelsCache.models.length > 0 &&
+    Date.now() - groqModelsCache.at < 10 * 60 * 1000
+  ) {
+    return groqModelsCache.models;
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${cleanBase}/models`,
+      { method: "GET", headers: { Authorization: `Bearer ${apiKey}` } },
+      6500
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const raw = Array.isArray(data?.data) ? data.data : [];
+    const usable = raw
+      .map((m) => String(m?.id || "").trim())
+      .filter((id) => rankGroqModel(id) > 0)
+      .sort((a, b) => rankGroqModel(b) - rankGroqModel(a));
+    if (usable.length) {
+      groqModelsCache = { keyHash, models: usable, at: Date.now() };
+      chrome.storage.local.set({ groqModels: usable });
+    }
+    return usable;
+  } catch {
+    return [];
+  }
+}
+
+async function callSingleGroqModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs = 8000, maxTokens = 560) {
+  const url = `${cleanBase}/chat/completions`;
+  const isQwen3 = /\bqwen3/i.test(model);
+  const isGptOss = /gpt-oss/i.test(model);
+  const sysPrompt =
+    "You are a precise, ultra-fast JSON API. Reply with valid JSON only, no markdown fences or extra commentary." +
+    (isQwen3 ? " /no_think" : "");
+  const makeBody = (withJsonFormat, withReasoningEffort) => {
+    const payload = {
+      model,
+      messages: [
+        { role: "system", content: sysPrompt },
+        { role: "user", content: isQwen3 ? `${prompt}\n/no_think` : prompt }
+      ],
+      temperature,
+      max_tokens: maxTokens || 560
+    };
+    if (withJsonFormat) {
+      payload.response_format = { type: "json_object" };
+    }
+    if (withReasoningEffort && isGptOss) {
+      payload.reasoning_effort = "low";
+    }
+    return JSON.stringify(payload);
+  };
+
+  const cacheTag = `groq:${model}`;
+  let useJsonFormat = !modelsWithoutJsonFormat.has(cacheTag);
+  let useReasoningEffort = isGptOss && !modelsWithoutReasoningEffort.has(cacheTag);
+  let res = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: makeBody(useJsonFormat, useReasoningEffort)
+    },
+    timeoutMs
+  );
+
+  if ((useJsonFormat || useReasoningEffort) && (res.status === 400 || res.status === 422)) {
+    if (useJsonFormat) modelsWithoutJsonFormat.add(cacheTag);
+    if (useReasoningEffort) modelsWithoutReasoningEffort.add(cacheTag);
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: makeBody(false, false)
+      },
+      timeoutMs
+    );
+  }
+
+  return res;
+}
+
+async function callGroqJson(prompt, apiKey, modelId, baseUrl, temperature = 0.6, timeoutMs = 8000, maxTokens = 560) {
+  const cleanBase = String(baseUrl || "https://api.groq.com/openai/v1").trim().replace(/\/+$/, "");
+  const requested = String(modelId || "").trim();
+  const primary = requested && requested !== "auto" ? requested : "openai/gpt-oss-120b";
+  let discovered = groqModelsCache.models.length > 0;
+  let pool = [primary, ...groqModelsCache.models.filter((m) => m !== primary), ...GROQ_FALLBACKS.filter((m) => m !== primary)];
+  pool = Array.from(new Set(pool));
+  const healthy = pool.filter((m) => !isModelCooledDown(`groq:${m}`));
+  const candidates = (healthy.length ? healthy : [primary]).slice(0, 2);
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length && i < 2; i++) {
+    const model = candidates[i];
+    let res;
+    try {
+      res = await callSingleGroqModel(prompt, apiKey, model, cleanBase, temperature, timeoutMs, maxTokens);
+    } catch (fetchErr) {
+      markModelCooldown(`groq:${model}`);
+      lastErr = new Error(`Groq (${model}): ${fetchErr?.message || fetchErr}`);
+      continue;
+    }
+
+    if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504 || res.status === 404) {
+      markModelCooldown(`groq:${model}`);
+      lastErr = new Error(`Groq (${model}): HTTP ${res.status}`);
+      if (!discovered) {
+        discovered = true;
+        const live = await discoverGroqModels(apiKey, cleanBase);
+        for (const lm of live) {
+          if (!candidates.includes(lm) && !isModelCooledDown(`groq:${lm}`)) {
+            candidates.push(lm);
+          }
+        }
+      }
+      continue;
+    }
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        detail = errJson?.error?.message || errJson?.message || detail;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`Groq Key không hợp lệ hoặc hết hạn (${detail})`);
+      }
+      if (/does not exist|not found|decommission/i.test(detail)) {
+        markModelCooldown(`groq:${model}`);
+        if (!discovered) {
+          discovered = true;
+          const live = await discoverGroqModels(apiKey, cleanBase);
+          for (const lm of live) {
+            if (!candidates.includes(lm) && !isModelCooledDown(`groq:${lm}`)) {
+              candidates.push(lm);
+            }
+          }
+        }
+      }
+      lastErr = new Error(`Groq (${model}): ${detail}`);
+      continue;
+    }
+
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    const rawText = Array.isArray(content)
+      ? content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("").trim()
+      : String(content || "").trim();
+    const text = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    if (!text) {
+      lastErr = new Error(`Groq (${model}) trả về nội dung trống.`);
+      continue;
+    }
+    try {
+      return { json: extractJsonObject(text), model: data?.model || model };
+    } catch (parseErr) {
+      lastErr = new Error(`Groq (${model}): ${parseErr?.message || parseErr}`);
+      continue;
+    }
+  }
+
+  throw lastErr || new Error("Không kết nối được Groq API — kiểm tra lại Key gsk_... nhé.");
+}
+
+async function handleTestGroq(payload) {
+  const apiKey = String(payload?.apiKey || "").trim();
+  const baseUrl = String(payload?.baseUrl || "https://api.groq.com/openai/v1").trim().replace(/\/+$/, "");
+  const modelId = String(payload?.model || "openai/gpt-oss-120b").trim();
+  if (!apiKey) {
+    return { ok: false, error: "Vui lòng dán Groq API Key (gsk_...) trước khi Test." };
+  }
+  const fetchedModels = await discoverGroqModels(apiKey, cleanBaseUrl(baseUrl));
+  try {
+    const out = await callGroqJson(
+      'Translate "Chào bạn, rất vui được làm quen!" into natural friendly English. Return strict JSON: {"translatedText": "..."}',
+      apiKey,
+      modelId,
+      baseUrl,
+      0.3,
+      12000,
+      256
+    );
+    return {
+      ok: true,
+      model: out.model,
+      sample: String(out.json?.translatedText || "Hey there, nice to meet you!"),
+      models: fetchedModels
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), models: fetchedModels };
+  }
+}
+
+function cleanBaseUrl(raw) {
+  return String(raw || "https://api.groq.com/openai/v1").trim().replace(/\/+$/, "");
+}
+
+function hasConfiguredGateway(cfg, prov) {
+  if (prov === "groq") return splitApiKeys(cfg.groqApiKey).length > 0;
+  if (prov === "xkiro") return splitApiKeys(cfg.xkiroApiKey).length > 0;
+  if (prov === "gemini") return splitApiKeys(cfg.geminiApiKey).length > 0;
+  if (prov === "kiro_aws") {
+    const keys = splitApiKeys(cfg.kiroAwsApiKey);
+    if (!keys.length) return false;
+    return Boolean(String(cfg.kiroAwsBaseUrl || "").trim() || cfg.kiroAwsProtocol === "bedrock" || keys[0].startsWith("ABSK"));
+  }
+  return false;
+}
+
 function resolveActiveProvider(cfg) {
   const pref = cfg.aiProvider;
-  if (pref === "kiro_aws" && cfg.kiroAwsApiKey) return "kiro_aws";
-  if (pref === "xkiro" && cfg.xkiroApiKey) return "xkiro";
-  if (pref === "gemini" && cfg.geminiApiKey) return "gemini";
-  if (cfg.kiroAwsApiKey) return "kiro_aws";
-  if (cfg.xkiroApiKey) return "xkiro";
-  if (cfg.geminiApiKey) return "gemini";
+  if (pref && hasConfiguredGateway(cfg, pref)) return pref;
+  for (const p of ALL_GATEWAYS) {
+    if (hasConfiguredGateway(cfg, p)) return p;
+  }
   return pref || "xkiro";
 }
 
 function hasAnyAiKey(cfg) {
-  return Boolean(cfg.kiroAwsApiKey || cfg.xkiroApiKey || cfg.geminiApiKey);
+  return ALL_GATEWAYS.some((p) => hasConfiguredGateway(cfg, p));
+}
+
+function getRotationOrder(cfg) {
+  const active = resolveActiveProvider(cfg);
+  const configured = ALL_GATEWAYS.filter((p) => hasConfiguredGateway(cfg, p));
+  if (!configured.length) return [];
+
+  if (cfg.rotateProviders !== false && configured.length > 1) {
+    const allowed = Array.isArray(cfg.rotationProviders) && cfg.rotationProviders.length
+      ? configured.filter((p) => cfg.rotationProviders.includes(p))
+      : configured;
+    const pool = allowed.length ? allowed : configured;
+    const healthy = pool.filter((p) => !isProviderCooledDown(p));
+    const finalPool = healthy.length ? healthy : pool;
+    const startIdx = providerRotateCursor % finalPool.length;
+    providerRotateCursor = (providerRotateCursor + 1) % 1000000;
+    const rotated = finalPool.slice(startIdx).concat(finalPool.slice(0, startIdx));
+    // Add at most 1 remaining healthy failover, capped at 2 attempts so dead keys never hang!
+    for (const p of configured) {
+      if (!rotated.includes(p) && !isProviderCooledDown(p)) rotated.push(p);
+    }
+    return rotated.slice(0, 2);
+  }
+
+  const ordered = [active, ...configured.filter((p) => p !== active)];
+  const healthy = ordered.filter((p) => !isProviderCooledDown(p));
+  return (healthy.length ? healthy : ordered).slice(0, 2);
+}
+
+function isAuthOrQuotaFatal(msg) {
+  return /401|403|402|404|invalid|expired|hết hạn|unauthorized|billing|insufficient|failed to fetch/i.test(String(msg || ""));
 }
 
 async function callActiveAiJson(
@@ -1098,28 +1486,47 @@ async function callActiveAiJson(
   { isBatch = false, compact = false, maxTokens: customMaxTokens = 0 } = {}
 ) {
   const isLongGen = isBatch || customMaxTokens >= 800;
-  const xkiroTimeout = compact ? 5500 : isLongGen ? 11000 : 8000;
-  const kiroAwsTimeout = compact ? 6500 : isLongGen ? 13000 : 9500;
-  const geminiTimeout = compact ? 6500 : isLongGen ? 12500 : 9500;
+  const order = getRotationOrder(cfg);
+  const fastFail = order.length > 1;
+  const groqTimeout = compact ? 4500 : isLongGen ? 8500 : fastFail ? 5500 : 7500;
+  const xkiroTimeout = compact ? 4500 : isLongGen ? 9000 : fastFail ? 5500 : 8000;
+  const kiroAwsTimeout = compact ? 5000 : isLongGen ? 10000 : fastFail ? 6000 : 9000;
+  const geminiTimeout = compact ? 5000 : isLongGen ? 10000 : fastFail ? 6000 : 9000;
   const maxTokens = customMaxTokens || (compact ? 260 : isBatch ? 1100 : 560);
   const gemOpts = { fastLiteFirst: Boolean(isBatch || compact), maxTokens };
-
-  const active = resolveActiveProvider(cfg);
-  const order = [active, "kiro_aws", "xkiro", "gemini"].filter(
-    (v, idx, arr) =>
-      arr.indexOf(v) === idx &&
-      ((v === "kiro_aws" && cfg.kiroAwsApiKey) ||
-        (v === "xkiro" && cfg.xkiroApiKey) ||
-        (v === "gemini" && cfg.geminiApiKey))
-  );
-
+  let firstErr = null;
   let lastErr = null;
+
   for (const prov of order) {
+    const rawKey =
+      prov === "groq"
+        ? cfg.groqApiKey
+        : prov === "kiro_aws"
+          ? cfg.kiroAwsApiKey
+          : prov === "xkiro"
+            ? cfg.xkiroApiKey
+            : cfg.geminiApiKey;
+    const picked = pickRotatedKey(prov, rawKey);
+    if (!picked.key) continue;
+    const keySuffix = picked.total > 1 ? `#${picked.idx + 1}` : "";
+
     try {
+      if (prov === "groq") {
+        const out = await callGroqJson(
+          prompt,
+          picked.key,
+          cfg.groqModel,
+          cfg.groqBaseUrl,
+          temperature,
+          groqTimeout,
+          maxTokens
+        );
+        return { ...out, providerLabel: `groq${keySuffix} (${out.model})` };
+      }
       if (prov === "kiro_aws") {
         const out = await callKiroAwsJson(
           prompt,
-          cfg.kiroAwsApiKey,
+          picked.key,
           cfg.kiroAwsModel,
           cfg.kiroAwsBaseUrl,
           cfg.kiroAwsProtocol,
@@ -1128,103 +1535,167 @@ async function callActiveAiJson(
           kiroAwsTimeout,
           maxTokens
         );
-        return { ...out, providerLabel: `kiro-aws (${out.model})` };
+        return { ...out, providerLabel: `kiro-aws${keySuffix} (${out.model})` };
       }
       if (prov === "xkiro") {
         const out = await callXkiroJson(
           prompt,
-          cfg.xkiroApiKey,
+          picked.key,
           cfg.xkiroModel,
           cfg.xkiroBaseUrl,
           temperature,
           xkiroTimeout,
           maxTokens
         );
-        return { ...out, providerLabel: `xkiro (${out.model})` };
+        return { ...out, providerLabel: `xkiro${keySuffix} (${out.model})` };
       }
       if (prov === "gemini") {
         const out = await callGeminiJson(
           prompt,
-          cfg.geminiApiKey,
+          picked.key,
           cfg.geminiModel,
           temperature,
           geminiTimeout,
           gemOpts
         );
-        return { ...out, providerLabel: `gemini (${out.model})` };
+        return { ...out, providerLabel: `gemini${keySuffix} (${out.model})` };
       }
     } catch (err) {
+      const msg = String(err?.message || err);
+      const authFatal = isAuthOrQuotaFatal(msg);
+      markKeyCooldown(prov, picked.key, authFatal ? PROVIDER_AUTH_COOLDOWN_MS : PROVIDER_COOLDOWN_MS);
+      // Only cool down whole gateway if single key or non-key gateway issue
+      if (picked.total <= 1 || !authFatal) {
+        markProviderCooldown(prov, authFatal ? PROVIDER_AUTH_COOLDOWN_MS : PROVIDER_COOLDOWN_MS);
+      }
+      if (!firstErr) firstErr = err;
       lastErr = err;
     }
   }
 
-  throw lastErr || new Error("Chưa cấu hình API Key AI hợp lệ.");
+  throw firstErr || lastErr || new Error("Chưa cấu hình API Key AI hợp lệ.");
 }
 
 async function translateViaGemini(text, sourceLang, targetLang, cfg, chatContext = "", opts = {}) {
   const targetName = LANG_NAMES[targetLang] || targetLang;
   const sourceName =
-    sourceLang && sourceLang !== "auto" ? LANG_NAMES[sourceLang] || sourceLang : "auto-detected language";
+    sourceLang && sourceLang !== "auto" ? LANG_NAMES[sourceLang] || sourceLang : "auto";
   const toneDesc = TONE_PROMPTS[cfg.aiTone] || TONE_PROMPTS.friendly;
-  const persona = cfg.aiPersona ? `User persona: ${cfg.aiPersona}\n` : "";
-  const glossaryBlock = formatGlossaryBlock(cfg.glossary);
   const isToVietnamese = targetLang === "vi";
-  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, isToVietnamese);
-  const ctxBlock = chatContext
-    ? `Recent conversation context ([Them] = other person/customer, [Me] = Vietnamese user — USE THIS to resolve pronouns, topics, and speaker roles accurately!):\n${chatContext}\n\n`
-    : "";
+  const personaMax = cfg.tokenSaverMode !== false ? 100 : 140;
+  const persona = !isToVietnamese && cfg.aiPersona ? `Persona: ${cfg.aiPersona.slice(0, personaMax)}\n` : "";
+  const glossaryBlock = formatGlossaryBlock(cfg.glossary);
+  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, isToVietnamese, targetLang);
+  const trimmedCtx = String(chatContext || "").trim().split("\n").slice(-4).map((l) => l.slice(0, 120)).join("\n");
+  const ctxBlock = trimmedCtx ? `Chat context:\n${trimmedCtx}\n` : "";
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+  const shortLenCap = cfg.tokenSaverMode !== false ? 42 : 24;
+  const shortWordCap = cfg.tokenSaverMode !== false ? 8 : 4;
+  const isShortOut = !isToVietnamese && !opts.forceExtras && (opts.compact || (text.length <= shortLenCap && wordCount <= shortWordCap));
 
   const prompt = isToVietnamese
-    ? `You are an elite multilingual chat translator who specializes in natural spoken Vietnamese.\n` +
-      `${glossaryBlock}` +
-      `${pronounBlock}` +
-      `${ctxBlock}` +
-      `Translate the foreign chat message below into natural, vivid spoken Vietnamese (NOT stiff Google-Translate Vietnamese).\n` +
-      `Rules:\n` +
-      `- Understand internet slang, abbreviations (lol, wyd, ngl, hmu, btw, wkwk, 555, jajajaja, etc.), sarcasm, and cultural nuance.\n` +
-      `- Use the conversation context and any locked pronoun rule above to resolve pronouns & references accurately.\n` +
-      `- If the message contains slang or an idiom worth knowing, put a super short Vietnamese note in "nuanceNote" (otherwise "").\n` +
-      `- Detect the original ISO 639-1 language code ("detectedLang", e.g. "en", "es", "th", "id", "ja", "ko", "zh-CN", "ar", "pt", "ru", "fr", "de", "tr", "tl", "ms", "vi").\n` +
-      `Return strict JSON: {"translatedText": "...", "detectedLang": "...", "nuanceNote": "..."}\n\n` +
-      `Message:\n"""${text}"""`
-    : `You are an elite native-level bilingual chat localizer.\n` +
-      `${persona}` +
-      `${glossaryBlock}` +
-      `${pronounBlock}` +
-      `${ctxBlock}` +
-      `Translate and localize the message below from ${sourceName} into ${targetName}.\n` +
-      `Style: ${toneDesc}.\n` +
-      `Critical Localization Rules:\n` +
-      `- Deeply understand Vietnamese slang, Southern/Northern dialect & Telex typos (e.g. "zạy/vậy", "nhóc con" -> could be a cute pet/baby/person depending on chat context!, "ko/không", "hong/không", "đc/được", "quá trời", "xỉu", "dễ thương quá zạy", "rảnh ko", "ngủ ngon nha").\n` +
-      `- Preserve Vietnamese warmth, politeness & locked relationship pronouns naturally in the target language (e.g., "em / anh + ạ" -> in Thai use warm polite particles "คะ/ค่ะ/นะคะ" and "พี่" for "anh", NEVER stiff "ฉัน/คุณ"; in Korean use natural 해요체 / 오빠 when locked to Em-Anh; in English use warm casual tone without stiff phrasing; in Indonesian use "kak/aku/kamu").\n` +
-      `- NEVER translate word-for-word awkwardly! Sound 100% like an authentic native speaker of ${targetName} texting.\n` +
-      `- Keep emojis, @mentions, and emotional warmth intact.\n` +
-      (opts.compact
-        ? `Return strict JSON: {"translatedText": "...", "detectedLang": "..."}\n\n`
-        : `- Provide:\n` +
-          `  1. "translatedText": the BEST primary natural version in ${targetName}.\n` +
-          `  2. "altText": a second alternative phrasing (slightly more expressive/playful or shorter) in ${targetName}.\n` +
-          `  3. "backVi": honest Vietnamese back-translation of "translatedText" (respecting locked Vietnamese pronouns!) so the Vietnamese sender can verify 100% what the foreign person will actually understand.\n` +
-          `  4. "detectedLang": ISO 639-1 code of the input text.\n` +
-          `Return strict JSON: {"translatedText": "...", "altText": "...", "backVi": "...", "detectedLang": "..."}\n\n`) +
-      `Message:\n"""${text}"""`;
+    ? `Translate chat message to natural spoken Vietnamese (understand slang/abbreviations). Reply strict JSON: {"translatedText":"...","detectedLang":"iso","nuanceNote":"short slang note or empty"}.\n` +
+      `${glossaryBlock}${pronounBlock}${ctxBlock}` +
+      `Msg: ${JSON.stringify(text)}`
+    : `Localize from ${sourceName} to natural native ${targetName} texting (${toneDesc}). Understand VN slang/typos (ko, hong, dc, zay, nha). Keep emojis/@.\n` +
+      `${persona}${glossaryBlock}${pronounBlock}${ctxBlock}` +
+      (isShortOut
+        ? `Reply strict JSON: {"translatedText":"...","detectedLang":"vi"}\n`
+        : `Reply strict JSON: {"translatedText":"best natural","altText":"shorter/playful alt","backVi":"VN meaning check","detectedLang":"vi"}\n`) +
+      `Msg: ${JSON.stringify(text)}`;
 
-  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, opts.compact ? 0.45 : 0.62, {
-    compact: Boolean(opts.compact)
+  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, isShortOut ? 0.45 : 0.62, {
+    compact: Boolean(isShortOut)
   });
-  const translatedText = String(json?.translatedText || "").trim();
+  const raw = String(json?.translatedText || "").trim();
   const detectedLang = String(json?.detectedLang || sourceLang || "auto").trim();
-  if (!translatedText) {
+  if (!raw) {
     throw new Error("AI dịch ra chuỗi rỗng.");
   }
+  if (isToVietnamese && !isValidVietnameseOutput(text, raw, detectedLang)) {
+    throw new Error(`AI trả nhầm tiếng nước ngoài thay vì Tiếng Việt (${detectedLang}).`);
+  }
   return {
-    translatedText,
+    translatedText: raw,
     altText: String(json?.altText || "").trim(),
     backVi: String(json?.backVi || "").trim(),
     nuanceNote: String(json?.nuanceNote || "").trim(),
     detectedLang,
     provider: providerLabel
   };
+}
+
+const VI_STRICT_DIACRITIC_RE = /[ăđơưạảằắặẳẵầấậẩẫẹẻẽềếệểễịỉĩọỏồốộổỗờớợởỡụủũừứựửữỳỵỷỹ]/i;
+const VI_COMMON_WORD_RE =
+  /\b(mình|bạn|anh|em|chị|tôi|cậu|tớ|nhà|đến|về|khi|của|không|được|rồi|này|kia|sẽ|đang|đã|chưa|làm|nói|vui|người|chào|cảm|ơn|nhé|nha|ơi|ạ|quá|lắm|cũng|thật|vào|xem|nhưng|nếu|để|cho|với|là|có|đi|ở|rất|một|ngày|hôm|nay|tối|mai)\b/gi;
+const FOREIGN_LATIN_STOP_RE =
+  /\b(estou|indo|vindo|para|casa|quando|chegar|entrarei|entro|voce|você|obrigado|obrigada|muito|tambem|também|quero|hola|gracias|estoy|estás|esta|pero|como|porque|muy|quiero|puedo|buenos|buenas|the|and|that|with|this|have|from|going|home|when|will|into|your|just|like|what|know|about|would|could|should|bonjour|merci|je|suis|avec|pour|dans|vous)\b/gi;
+
+function isValidVietnameseOutput(srcText, translatedText, detectedLang = "auto") {
+  const src = String(srcText || "").trim();
+  const out = String(translatedText || "").trim();
+  if (!out) return false;
+
+  const det = String(detectedLang || "auto").toLowerCase().trim();
+  // Pure emoji / numbers / @handles / short interjections (<= 3 letters) pass through
+  const srcLetters = src.replace(/[^a-zA-Z\p{L}]/gu, "");
+  if (srcLetters.length <= 3) return true;
+  if (det === "vi" || det.startsWith("vi-")) {
+    return true;
+  }
+  // If source already clearly looks Vietnamese with strict diacritics, echoing it is fine
+  if (VI_STRICT_DIACRITIC_RE.test(src)) return true;
+
+  const outHasViChar = VI_STRICT_DIACRITIC_RE.test(out);
+  const outViWords = (out.match(VI_COMMON_WORD_RE) || []).length;
+  const outForeignStops = (out.match(FOREIGN_LATIN_STOP_RE) || []).length;
+
+  // Reject exact echo of a foreign sentence (>= 2 words or >= 8 chars)
+  const normSrc = src.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const normOut = out.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  if (normSrc && normSrc === normOut && src.includes(" ")) {
+    return false;
+  }
+
+  // If output has zero Vietnamese-specific letters AND zero common VI words, reject non-Vietnamese phrases (including 1-2 word English/ES/PT like "I understand", "Thank you")
+  const outWords = normOut ? normOut.split(/\s+/).filter(Boolean) : [];
+  if (!outHasViChar && outViWords === 0) {
+    if (outForeignStops >= 1) return false;
+    if (outWords.length >= 2) return false;
+    if (
+      outWords.length === 1 &&
+      outWords[0].length >= 4 &&
+      !/^(ok|okay|haha|hehe|hihi|live|tiktok|zalo|tele|telegram|instagram|facebook|vip|pk|idol|game|music|love|cute|nice|cool|good|bye)$/i.test(
+        outWords[0]
+      )
+    ) {
+      return false;
+    }
+  }
+
+  // Word-overlap guard: catches paraphrased Portuguese/Spanish/English like
+  // "Estou indo pra casa..." -> "Estou vindo para casa, quando chegar lá entrarei no live"
+  const srcWords = new Set(
+    (normSrc ? normSrc.split(/\s+/) : []).filter((w) => w.length >= 3 && !/^(live|tiktok|http|www)$/.test(w))
+  );
+  if (srcWords.size >= 3 && outWords.length >= 3) {
+    let overlap = 0;
+    for (const w of outWords) {
+      if (w.length >= 3 && srcWords.has(w)) overlap++;
+    }
+    if (overlap / Math.min(srcWords.size, outWords.length) >= 0.45 && !outHasViChar) {
+      return false;
+    }
+    if (outForeignStops >= 2 && outViWords === 0) {
+      return false;
+    }
+  }
+
+  // Even if output contains an accented letter like 'á'/'ã'/'é' shared with PT/ES/FR, catch foreign sentences!
+  if (!outHasViChar && outForeignStops >= 2) {
+    return false;
+  }
+  return true;
 }
 
 async function translateBatchViaGemini(items, cfg, chatContext = "", opts = {}) {
@@ -1240,25 +1711,26 @@ async function translateBatchViaGemini(items, cfg, chatContext = "", opts = {}) 
     })
     .join("\n");
   const prompt =
-    `You are an elite multilingual chat translator translating BOTH incoming ([Them]) and outgoing ([Me]) foreign chat bubbles into natural spoken Vietnamese so the Vietnamese user ([Me]) can read the entire 2-way conversation clearly.\n` +
-    `${glossaryBlock}` +
-    `${pronounBlock}` +
-    `${ctxBlock}` +
-    `For EACH numbered message below:\n` +
-    `- Pay attention to whether the bubble belongs to [Them - received from partner] or [Me - sent by user] so Vietnamese pronouns ("anh/em/chị/mình/bạn") match the speaker's direction naturally!\n` +
-    `- Detect its ISO 639-1 language code ("detectedLang") and translate it into natural, fluent spoken Vietnamese ("translatedText", understanding slang like lol, wyd, wkwk, 555, jaja, etc. — never robotic!).\n` +
-    `- If a message is already Vietnamese, set "detectedLang": "vi" and repeat it unchanged.\n` +
-    `Return strict JSON: {"items": [{"idx": 0, "detectedLang": "en", "translatedText": "..."}]}\n\n` +
-    `Messages:\n${numbered}`;
+    `Translate ALL bubbles ([Them]/[Me]) into natural spoken Vietnamese (Tiếng Việt with proper diacritics). Never echo foreign text unless already Vietnamese. Match pronouns to [Them]/[Me].\n` +
+    `${glossaryBlock}${pronounBlock}${ctxBlock}` +
+    `JSON ONLY: {"items":[{"idx":0,"detectedLang":"iso","translatedText":"..."}]}\n` +
+    `Msgs:\n${numbered}`;
 
-  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.35, { isBatch: true });
+  const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.25, { isBatch: true });
   const out = Array.isArray(json?.items) ? json.items : [];
   const map = new Map();
   for (const row of out) {
     if (row && typeof row.idx === "number" && typeof row.translatedText === "string") {
+      const srcItem = items[row.idx];
+      const cleanedOut = row.translatedText.trim();
+      const detLang = String(row.detectedLang || "auto").trim();
+      if (srcItem && !isValidVietnameseOutput(srcItem.text, cleanedOut, detLang)) {
+        // Reject foreign-language echo/hallucination so Google Translate fallback handles it cleanly
+        continue;
+      }
       map.set(row.idx, {
-        translatedText: row.translatedText.trim(),
-        detectedLang: String(row.detectedLang || "auto").trim(),
+        translatedText: cleanedOut,
+        detectedLang: detLang,
         provider: providerLabel
       });
     }
@@ -1289,37 +1761,24 @@ async function suggestRepliesViaGemini(clientMessage, targetLang, cfg, chatConte
 
   const targetName = LANG_NAMES[targetLang] || targetLang;
   const toneDesc = TONE_PROMPTS[cfg.aiTone] || TONE_PROMPTS.friendly;
-  const persona = cfg.aiPersona ? `Sender ([Me]) persona: ${cfg.aiPersona}\n` : "";
+  const persona = cfg.aiPersona ? `Persona: ${cfg.aiPersona.slice(0, 140)}\n` : "";
   const glossaryBlock = formatGlossaryBlock(cfg.glossary);
-  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, false);
+  const pronounBlock = formatPronounAndNoteBlock(opts.pronounStyle, opts.contactNote, false, targetLang);
+  const trimmedCtx = ctx ? ctx.split("\n").slice(-5).map((l) => l.slice(0, 130)).join("\n") : "";
 
   const focusMsg = targetCustomerMsg
-    ? `Customer's ([Them]) latest message that [Me] MUST reply to (IMPORTANT: reply to THIS message from [Them], NEVER reply to [Me]'s own messages even if [Me] spoke last!):\n"""${targetCustomerMsg}"""\n`
-    : `Find the latest message from [Them] (or [@viewer]) in the chat history below and craft [Me]'s reply to [Them] (NEVER reply to [Me]'s own message!).\n`;
-  const ctxBlock = ctx
-    ? `Recent chat history (oldest -> newest, where [Them]/[@viewer] = customer/viewer and [Me] = you):\n${ctx}\n\n`
-    : "";
+    ? `Reply to [Them]: ${JSON.stringify(targetCustomerMsg)}\n`
+    : `Reply to the latest [Them]/[@viewer] message in context.\n`;
+  const ctxBlock = trimmedCtx ? `Chat history:\n${trimmedCtx}\n` : "";
 
   const prompt =
-    `You are an expert multilingual charm & conversation coach helping a Vietnamese user ([Me]) reply naturally to an international person ([Them]).\n` +
-    `${persona}` +
-    `${glossaryBlock}` +
-    `${pronounBlock}` +
-    `${ctxBlock}` +
-    `${focusMsg}` +
-    `Tasks:\n` +
-    `1. Detect [Them]'s language ISO code ("detectedLang") and translate [Them]'s latest message into natural Vietnamese ("incomingVi").\n` +
-    `2. Decide reply language ("replyLang"): match [Them]'s language if non-Vietnamese; otherwise use ${targetName}.\n` +
-    `3. Craft 3 genuinely natural, human-sounding, context-aware reply options from [Me] to [Them] in "replyLang" using ${toneDesc} (strictly honoring any locked pronoun/honorific rules above):\n` +
-    `   - Option 1: Warm & directly continues the exact topic [Them] mentioned\n` +
-    `   - Option 2: Engaging open question that keeps the conversation flowing naturally\n` +
-    `   - Option 3: Short, witty / playful / charming reaction\n` +
-    `4. For each reply, include a concise Vietnamese tag ("label") and natural Vietnamese meaning ("vi", strictly using the locked Vietnamese pronouns if specified).\n` +
-    `Return strict JSON:\n` +
-    `{"detectedLang": "...", "replyLang": "...", "incomingVi": "...", "suggestions": [{"label": "...", "reply": "...", "vi": "..."}]}`;
+    `Help Vietnamese user [Me] reply naturally to [Them] (${toneDesc}).\n` +
+    `${persona}${glossaryBlock}${pronounBlock}${ctxBlock}${focusMsg}` +
+    `Tasks: detect [Them] lang -> incomingVi (VN); pick replyLang (match [Them] if non-VN else ${targetName}); write 3 natural replies in replyLang (1: warm follow-up, 2: open question, 3: short playful) + short VN label + VN meaning.\n` +
+    `JSON: {"detectedLang":"","replyLang":"","incomingVi":"","suggestions":[{"label":"","reply":"","vi":""}]}`;
 
   try {
-    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.75, { maxTokens: 900 });
+    const { json, providerLabel } = await callActiveAiJson(prompt, cfg, 0.72, { maxTokens: 650 });
     const suggestions = Array.isArray(json?.suggestions)
       ? json.suggestions
           .filter((s) => s && typeof s.reply === "string" && s.reply.trim())
@@ -1586,33 +2045,84 @@ async function analyzeWhaleProfileViaAi(rawDetail, cfg, fallbackLang = "") {
   }
 }
 
-async function translateViaGoogle(text, sourceLang, targetLang) {
+let googleGtxCooldownUntil = 0;
+
+async function translateViaClients5Google(text, sourceLang, targetLang) {
   const sl = sourceLang || "auto";
   const tl = targetLang || "vi";
   const url =
-    "https://translate.googleapis.com/translate_a/single" +
-    `?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
-
+    "https://clients5.google.com/translate_a/t" +
+    `?client=dict-chrome-ex&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(text)}`;
   const res = await fetchWithTimeout(url, { method: "GET" }, 8000);
   if (!res.ok) {
-    throw new Error(`Google HTTP ${res.status}`);
+    throw new Error(`Google Mirror HTTP ${res.status}`);
   }
   const data = await res.json();
-  const segments = Array.isArray(data?.[0]) ? data[0] : [];
-  const translatedText = segments
-    .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-    .join("")
-    .trim();
-
-  const detectedLang = typeof data?.[2] === "string" ? data[2] : sl;
+  let translatedText = "";
+  let detectedLang = sl;
+  if (Array.isArray(data)) {
+    if (Array.isArray(data[0])) {
+      translatedText = String(data[0][0] || "").trim();
+      if (typeof data[0][1] === "string" && data[0][1]) {
+        detectedLang = data[0][1];
+      }
+    } else if (typeof data[0] === "string") {
+      translatedText = data[0].trim();
+    }
+  } else if (Array.isArray(data?.sentences)) {
+    translatedText = data.sentences.map((s) => String(s?.trans || "")).join("").trim();
+    if (typeof data?.src === "string" && data.src) detectedLang = data.src;
+  }
   if (!translatedText) {
-    throw new Error("Empty Google translation");
+    throw new Error("Empty Google Mirror translation");
   }
   return {
     translatedText,
     detectedLang,
     provider: "google"
   };
+}
+
+async function translateViaGoogle(text, sourceLang, targetLang) {
+  const sl = sourceLang || "auto";
+  const tl = targetLang || "vi";
+  if (Date.now() < googleGtxCooldownUntil) {
+    return translateViaClients5Google(text, sl, tl);
+  }
+  const url =
+    "https://translate.googleapis.com/translate_a/single" +
+    `?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
+
+  try {
+    const res = await fetchWithTimeout(url, { method: "GET" }, 7000);
+    if (!res.ok) {
+      if (res.status === 429 || res.status === 403 || res.status >= 500) {
+        googleGtxCooldownUntil = Date.now() + 90 * 1000;
+        return translateViaClients5Google(text, sl, tl);
+      }
+      throw new Error(`Google HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const segments = Array.isArray(data?.[0]) ? data[0] : [];
+    const translatedText = segments
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+      .join("")
+      .trim();
+
+    const detectedLang = typeof data?.[2] === "string" ? data[2] : sl;
+    if (!translatedText) {
+      throw new Error("Empty Google translation");
+    }
+    return {
+      translatedText,
+      detectedLang,
+      provider: "google"
+    };
+  } catch (err) {
+    return translateViaClients5Google(text, sl, tl).catch(() => {
+      throw err;
+    });
+  }
 }
 
 async function translateViaMyMemory(text, sourceLang, targetLang) {
@@ -1646,32 +2156,78 @@ async function translateBatchViaGoogleFast(texts) {
   const SEP = "\n[[#]]\n";
   const joined = texts.map((t) => String(t || "").replace(/\[\[#\]\]/g, "")).join(SEP);
   if (joined.length <= 1800) {
-    try {
-      const url =
-        "https://translate.googleapis.com/translate_a/single" +
-        `?client=gtx&sl=auto&tl=vi&dt=t&q=${encodeURIComponent(joined)}`;
-      const res = await fetchWithTimeout(url, { method: "GET" }, 5500);
-      if (res.ok) {
-        const data = await res.json();
-        const segments = Array.isArray(data?.[0]) ? data[0] : [];
-        const fullTranslated = segments
-          .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-          .join("");
-        const parts = fullTranslated.split(/\s*\[\[#\]\]\s*/);
-        const detectedLang = typeof data?.[2] === "string" ? data[2] : "auto";
-        if (parts.length === texts.length && parts.every((p) => p.trim().length > 0)) {
-          return parts.map((p) => ({
-            translatedText: p.trim(),
-            detectedLang,
-            provider: "google"
-          }));
+    if (Date.now() >= googleGtxCooldownUntil) {
+      try {
+        const url =
+          "https://translate.googleapis.com/translate_a/single" +
+          `?client=gtx&sl=auto&tl=vi&dt=t&q=${encodeURIComponent(joined)}`;
+        const res = await fetchWithTimeout(url, { method: "GET" }, 5500);
+        if (res.status === 429 || res.status === 403) {
+          googleGtxCooldownUntil = Date.now() + 90 * 1000;
+        } else if (res.ok) {
+          const data = await res.json();
+          const segments = Array.isArray(data?.[0]) ? data[0] : [];
+          const fullTranslated = segments
+            .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+            .join("");
+          const parts = fullTranslated.split(/\s*\[\[#\]\]\s*/);
+          const detectedLang = typeof data?.[2] === "string" ? data[2] : "auto";
+          if (parts.length === texts.length && parts.every((p) => p.trim().length > 0)) {
+            return parts.map((p) => ({
+              translatedText: p.trim(),
+              detectedLang,
+              provider: "google"
+            }));
+          }
         }
+      } catch {
+        // Fallback to clients5 mirror below
+      }
+    }
+
+    // Fallback: clients5.google.com batch
+    try {
+      const c5 = await translateViaClients5Google(joined, "auto", "vi");
+      const parts = c5.translatedText.split(/\s*\[\[#\]\]\s*/);
+      if (parts.length === texts.length && parts.every((p) => p.trim().length > 0)) {
+        return parts.map((p) => ({
+          translatedText: p.trim(),
+          detectedLang: c5.detectedLang || "auto",
+          provider: "google"
+        }));
       }
     } catch {
-      // Fallback to parallel per-item GTX calls below
+      // Fallback to parallel per-item calls below
     }
   }
   return Promise.all(texts.map((t) => translateViaGoogle(t, "auto", "vi")));
+}
+
+const TRIVIAL_ZERO_TOKEN_RE =
+  /^(?:ok|oke|oki|okay|kk|k+|haha+|hihi+|hehe+|huhu+|kkk+|555+|wkwk+|jaja+|lol|lmao|omg|wow|hi+|hello|hey+|bye+|bye bye|yes|no|yep|nope|yeah|nah|ty|thx|tysm|thanks|thank you|cảm ơn|cam on|dạ|da|vâng|vang|ừ|uh|uhm|hmm+|good|nice|cool|cute|love u|gn|gm)$/i;
+
+function isTrivialAckText(text) {
+  const stripped = String(text || "")
+    .trim()
+    .replace(/[\s!.,?~*\uFE0F\p{Emoji_Presentation}\p{Extended_Pictographic}]+$/gu, "")
+    .replace(/^[\s!.,?~*\uFE0F\p{Emoji_Presentation}\p{Extended_Pictographic}]+/gu, "")
+    .trim();
+  return Boolean(stripped && TRIVIAL_ZERO_TOKEN_RE.test(stripped));
+}
+
+function isNonLexicalText(text) {
+  const s = String(text || "").trim();
+  if (!s) return true;
+  const withoutUrlsOrMentions = s.replace(/https?:\/\/\S+|@[a-z0-9_.]+/gi, "").trim();
+  if (!/\p{L}/u.test(withoutUrlsOrMentions)) return true;
+  const hasNonAscii = /[\u0600-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(withoutUrlsOrMentions);
+  return !hasNonAscii && withoutUrlsOrMentions.length <= 1;
+}
+
+function shouldUseZeroTokenFastPath(text, cfg, opts = {}) {
+  if (opts.bypassCache || opts.forceAi) return false;
+  if (cfg.tokenSaverMode === false) return false;
+  return isTrivialAckText(text);
 }
 
 async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opts = {}) {
@@ -1679,10 +2235,21 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
   if (!clean) {
     return { ok: false, error: "Không có nội dung để dịch." };
   }
+  if (isNonLexicalText(clean)) {
+    return {
+      ok: true,
+      translatedText: clean,
+      detectedLang: "auto",
+      provider: "local-0tok",
+      cached: true
+    };
+  }
 
   await ensureCacheLoaded();
   const cfg = await getAllConfig();
+  const trivialSkipAi = shouldUseZeroTokenFastPath(clean, cfg, opts);
   const shouldUseAi =
+    !trivialSkipAi &&
     Boolean(cfg.useGemini) &&
     hasAnyAiKey(cfg) &&
     opts.preferFast !== true;
@@ -1690,11 +2257,13 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
 
   const activeProv = resolveActiveProvider(cfg);
   const mode = shouldUseAi
-    ? activeProv === "kiro_aws"
-      ? `kiro_aws:${cfg.kiroAwsModel}`
-      : activeProv === "xkiro"
-        ? `xkiro:${cfg.xkiroModel}`
-        : `gemini:${cfg.geminiModel}`
+    ? activeProv === "groq"
+      ? `groq:${cfg.groqModel}`
+      : activeProv === "kiro_aws"
+        ? `kiro_aws:${cfg.kiroAwsModel}`
+        : activeProv === "xkiro"
+          ? `xkiro:${cfg.xkiroModel}`
+          : `gemini:${cfg.geminiModel}`
     : "free";
   const tone = shouldUseAi ? cfg.aiTone : "std";
   const ctx = shouldUseAi ? String(opts.chatContext || "").trim() : "";
@@ -1735,17 +2304,26 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
     }
     // Unified incoming auto -> vi cache: shares results with batch auto-translate in 0ms!
     if (isIncomingAutoVi && isDefaultPronoun) {
+      const checkViCache = (k) => {
+        const hit = getCacheHit(k);
+        if (hit && !isValidVietnameseOutput(clean, hit.translatedText, hit.detectedLang)) {
+          translationCache.delete(k);
+          scheduleDiskFlush();
+          return null;
+        }
+        return hit;
+      };
       if (shouldUseAi) {
-        const sharedAiHit = getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash));
+        const sharedAiHit = checkViCache(getIncomingViSharedKey(clean, true, aiGlossHash));
         if (sharedAiHit) {
           return { ok: true, cached: true, ...sharedAiHit };
         }
       } else {
-        const sharedAiHit = getCacheHit(getIncomingViSharedKey(clean, true, aiGlossHash));
+        const sharedAiHit = checkViCache(getIncomingViSharedKey(clean, true, aiGlossHash));
         if (sharedAiHit) {
           return { ok: true, cached: true, ...sharedAiHit };
         }
-        const sharedFreeHit = getCacheHit(getIncomingViSharedKey(clean, false, ""));
+        const sharedFreeHit = checkViCache(getIncomingViSharedKey(clean, false, ""));
         if (sharedFreeHit) {
           return { ok: true, cached: true, ...sharedFreeHit };
         }
@@ -1763,7 +2341,8 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
         const aiRes = await translateViaGemini(clean, sourceLang, targetLang, cfg, ctx, {
           pronounStyle,
           contactNote,
-          compact: isCompact
+          compact: isCompact,
+          forceExtras: Boolean(opts.forceExtras)
         });
         setCache(key, aiRes);
         if (canShareOutPhrase) {
@@ -1789,10 +2368,22 @@ async function handleTranslate(text, sourceLang = "auto", targetLang = "vi", opt
             fallbackReason: String(aiErr?.message || aiErr)
           };
         } catch (gErr) {
-          return {
-            ok: false,
-            error: `Lỗi AI (${aiErr?.message}) & Google (${gErr?.message})`
-          };
+          try {
+            const mmRes = await translateViaMyMemory(clean, sourceLang, targetLang);
+            if (isIncomingAutoVi) {
+              setCache(getIncomingViSharedKey(clean, false, ""), mmRes);
+            }
+            return {
+              ok: true,
+              ...mmRes,
+              fallbackReason: String(aiErr?.message || aiErr)
+            };
+          } catch {
+            return {
+              ok: false,
+              error: `Lỗi AI (${aiErr?.message}) & Google (${gErr?.message})`
+            };
+          }
         }
       }
     }
@@ -1837,11 +2428,13 @@ async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
   const contactNote = String(opts.contactNote || "").trim();
   const activeBatchProv = resolveActiveProvider(cfg);
   const mode = useAi
-    ? activeBatchProv === "kiro_aws"
-      ? `kiro_aws-batch:${cfg.kiroAwsModel}`
-      : activeBatchProv === "xkiro"
-        ? `xkiro-batch:${cfg.xkiroModel}`
-        : `gemini-batch:${cfg.geminiModel}`
+    ? activeBatchProv === "groq"
+      ? `groq-batch:${cfg.groqModel}`
+      : activeBatchProv === "kiro_aws"
+        ? `kiro_aws-batch:${cfg.kiroAwsModel}`
+        : activeBatchProv === "xkiro"
+          ? `xkiro-batch:${cfg.xkiroModel}`
+          : `gemini-batch:${cfg.geminiModel}`
     : "free";
   const glossHash = useAi ? hashContext(cfg.glossary || "") : "";
   const aiGlossHash = hashContext(cfg.glossary || "");
@@ -1863,18 +2456,32 @@ async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
   for (let i = 0; i < normalizedList.length; i++) {
     const { text: clean, speaker } = normalizedList[i];
     if (!clean) continue;
+    if (isNonLexicalText(clean)) {
+      results[i] = { ok: true, translatedText: clean, detectedLang: "auto", provider: "local-0tok", cached: true };
+      continue;
+    }
 
     const sharedKey = getBubbleViSharedKey(clean, speaker, pronounStyle, useAi, glossHash);
     const legacyKey =
       speaker === "them" && pronounStyle === "auto"
         ? getCacheKey(clean, "auto", "vi", mode, "std", glossHash)
         : "";
+    const checkBatchHit = (cacheKey) => {
+      if (!cacheKey) return null;
+      const candidate = getCacheHit(cacheKey);
+      if (candidate && !isValidVietnameseOutput(clean, candidate.translatedText, candidate.detectedLang)) {
+        translationCache.delete(cacheKey);
+        scheduleDiskFlush();
+        return null;
+      }
+      return candidate;
+    };
     const hit =
-      getCacheHit(sharedKey) ||
+      checkBatchHit(sharedKey) ||
       (!useAi
-        ? getCacheHit(getBubbleViSharedKey(clean, speaker, pronounStyle, true, aiGlossHash))
+        ? checkBatchHit(getBubbleViSharedKey(clean, speaker, pronounStyle, true, aiGlossHash))
         : null) ||
-      (legacyKey ? getCacheHit(legacyKey) : null);
+      (legacyKey ? checkBatchHit(legacyKey) : null);
 
     if (hit) {
       results[i] = { ok: true, cached: true, ...hit };
@@ -1894,16 +2501,20 @@ async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
     return { ok: true, results };
   }
 
-  if (useAi) {
+  const aiCandidates = useAi
+    ? uniqueMisses.filter((m) => !(cfg.tokenSaverMode !== false && isTrivialAckText(m.text)))
+    : [];
+
+  if (useAi && aiCandidates.length) {
     try {
       const batchMap = await translateBatchViaGemini(
-        uniqueMisses.map((m) => ({ text: m.text, speaker: m.speaker })),
+        aiCandidates.map((m) => ({ text: m.text, speaker: m.speaker })),
         cfg,
         chatContext,
         { pronounStyle, contactNote }
       );
-      for (let j = 0; j < uniqueMisses.length; j++) {
-        const m = uniqueMisses[j];
+      for (let j = 0; j < aiCandidates.length; j++) {
+        const m = aiCandidates[j];
         const hit = batchMap.get(j);
         if (hit && hit.translatedText) {
           setCache(m.sharedKey, hit);
@@ -1936,6 +2547,28 @@ async function handleBatchAutoTranslate(rawItems, chatContext = "", opts = {}) {
         }
       }
     } catch (err) {
+      if (!useAi && hasAnyAiKey(cfg) && cfg.useGemini) {
+        try {
+          const aiBatch = await translateBatchViaGemini(
+            remaining.map((m) => ({ text: m.text, speaker: m.speaker })),
+            cfg,
+            chatContext,
+            { pronounStyle, contactNote }
+          );
+          for (let j = 0; j < remaining.length; j++) {
+            const m = remaining[j];
+            const hit = aiBatch.get(j);
+            if (hit && hit.translatedText) {
+              setCache(getBubbleViSharedKey(m.text, m.speaker, pronounStyle, true, aiGlossHash), hit);
+              for (const idx of m.indices) {
+                results[idx] = { ok: true, ...hit };
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
       for (const m of remaining) {
         for (const idx of m.indices) {
           if (!results[idx]) {
@@ -2154,6 +2787,10 @@ chrome.runtime.onInstalled.addListener(() => {
       next.aiProvider = "xkiro";
       next.v26ProviderMigrated = true;
     }
+    if (!existing.v33AutoChatSafeMigrated) {
+      next.aiAutoChat = false;
+      next.v33AutoChatSafeMigrated = true;
+    }
     chrome.storage.sync.set(next);
   });
 
@@ -2244,7 +2881,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       chatContext: msg.chatContext || "",
       pronounStyle: msg.pronounStyle || "auto",
       contactNote: msg.contactNote || "",
-      bypassCache: Boolean(msg.bypassCache)
+      bypassCache: Boolean(msg.bypassCache),
+      forceAi: Boolean(msg.forceAi),
+      forceExtras: Boolean(msg.forceExtras)
     })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
@@ -2290,6 +2929,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "TEST_KIRO_AWS") {
     handleTestKiroAws(msg.payload || msg)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "TEST_GROQ") {
+    handleTestGroq(msg.payload || msg)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;
