@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.auth import AuthError, AuthStorage
 from src.crawler import (
@@ -1893,6 +1893,878 @@ async def export_contacted_csv(
         content=("\ufeff" + buf.getvalue()).encode("utf-8"),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="contacted_users_{ts}.csv"'},
+    )
+
+
+class InboxReportSyncRequest(BaseModel):
+    items: list[dict] = Field(default_factory=list)
+    own_idols: str = ""
+    sync_crm: bool = True
+
+
+class InboxReportUpdateRequest(BaseModel):
+    stage: Optional[str] = None
+    note: Optional[str] = None
+    first_message_time: Optional[str] = None
+    last_message_time: Optional[str] = None
+    manual_entered_live: Optional[int] = None
+    manual_coins: Optional[int] = None
+
+
+@app.post("/api/inbox-report/sync")
+def sync_inbox_report(req: InboxReportSyncRequest, request: Request) -> dict:
+    user = getattr(request.state, "user", None)
+    actor = str(user["username"]) if user else "extension"
+    st = _open_storage()
+    try:
+        res = st.save_inbox_reports_batch(
+            items=req.items,
+            actor=actor,
+            own_idols=req.own_idols or None,
+            sync_crm=req.sync_crm,
+        )
+    finally:
+        st.close()
+    return {"ok": True, **res}
+
+
+@app.get("/api/inbox-report")
+def get_inbox_report(
+    stage: str = Query(default="all"),
+    customer_tier: str = Query(default="all"),
+    search: str = Query(default=""),
+    own_idols: str = Query(default=""),
+    only_gifted: bool = Query(default=False),
+    only_need_reply: bool = Query(default=False),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    sort_by: str = Query(default="coins"),
+    limit: int = Query(default=500),
+) -> dict:
+    st = _open_storage()
+    try:
+        res = st.fetch_inbox_report(
+            stage=stage,
+            customer_tier=customer_tier,
+            search=search,
+            own_idols=own_idols or None,
+            only_gifted=only_gifted,
+            only_need_reply=only_need_reply,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            sort_by=sort_by,
+            limit=limit,
+        )
+    finally:
+        st.close()
+    return {"ok": True, **res}
+
+
+class InboxReportImportRequest(BaseModel):
+    filename: str = ""
+    content_base64: str = ""
+    own_idols: str = ""
+    sync_crm: bool = True
+
+
+@app.post("/api/inbox-report/import")
+def import_inbox_report_file(req: InboxReportImportRequest, request: Request) -> dict:
+    import base64
+    from openpyxl import load_workbook
+
+    user = getattr(request.state, "user", None)
+    actor = str(user["username"]) if user else "import"
+    raw_b64 = str(req.content_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        data_bytes = base64.b64decode(raw_b64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="File không hợp lệ (lỗi base64).")
+
+    reverse_stage = {
+        "đã nhắn - chưa rep": "sent_no_reply",
+        "đã rep - chờ phản hồi": "replied_waiting",
+        "khách nhắn - cần rep": "need_reply",
+        "đang nói chuyện": "chatting",
+        "đang thân thiết": "close_bond",
+        "khóa dm": "dm_locked",
+        "chưa rõ": "new_unclassified",
+    }
+
+    def _pick(row_map: dict, *names: str) -> str:
+        for nm in names:
+            v = row_map.get(nm.lower())
+            if v is not None and str(v).strip() != "":
+                return str(v).strip()
+        return ""
+
+    def _parse_int(val: str) -> int:
+        digits = "".join(ch for ch in str(val or "") if ch.isdigit())
+        return int(digits) if digits else 0
+
+    rows_dicts: list[dict] = []
+    fname = str(req.filename or "").lower()
+    if fname.endswith(".xlsx"):
+        try:
+            wb = load_workbook(io.BytesIO(data_bytes), read_only=True, data_only=True)
+            ws = wb["Chi tiết"] if "Chi tiết" in wb.sheetnames else wb.active
+            all_rows = list(ws.iter_rows(values_only=True))
+            if all_rows:
+                headers = [str(h or "").strip().lower() for h in all_rows[0]]
+                for r in all_rows[1:]:
+                    if not r:
+                        continue
+                    rows_dicts.append({headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers))})
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Không đọc được file Excel: {exc}")
+    else:
+        try:
+            text = data_bytes.decode("utf-8-sig", errors="replace")
+            reader = csv.DictReader(io.StringIO(text))
+            for r in reader:
+                rows_dicts.append({str(k or "").strip().lower(): v for k, v in r.items()})
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Không đọc được file CSV: {exc}")
+
+    items_to_save: list[dict] = []
+    for rm in rows_dicts:
+        uname = _pick(rm, "username").lstrip("@").lower()
+        nick = _pick(rm, "tên hiển thị", "nickname")
+        if not uname and not nick:
+            continue
+        raw_st = _pick(rm, "trạng thái", "phan_loai").lower()
+        stage_code = "new_unclassified"
+        for k_lbl, k_code in reverse_stage.items():
+            if k_lbl in raw_st:
+                stage_code = k_code
+                break
+        last_who_raw = _pick(rm, "người cuối", "người nhắn cuối", "nguoi_nhan_cuoi").lower()
+        last_sender = "me" if ("mình" in last_who_raw or last_who_raw == "me") else ("them" if ("khách" in last_who_raw or last_who_raw == "them") else "")
+        ai_raw = _pick(rm, "điểm ai", "điểm ai thân thiết", "diem_ai_than_thiet")
+        items_to_save.append({
+            "platform": "tiktok",
+            "username": uname,
+            "nickname": nick,
+            "profile_url": _pick(rm, "link tiktok", "link_profile") or (f"https://www.tiktok.com/@{uname}" if uname else ""),
+            "stage": stage_code,
+            "stage_manual": stage_code != "new_unclassified",
+            "my_msg_count": _parse_int(_pick(rm, "tin mình", "so_tin_minh")),
+            "their_msg_count": _parse_int(_pick(rm, "tin khách", "so_tin_khach")),
+            "turn_count": _parse_int(_pick(rm, "số lượt", "số lượt chat", "so_luot_chat")),
+            "last_sender": last_sender,
+            "last_message": _pick(rm, "tin nhắn cuối", "tin_nhan_cuoi"),
+            "first_message_time": _pick(rm, "bắt đầu nhắn", "ngày giờ bắt đầu nhắn", "ngay_gio_bat_dau_nhan"),
+            "last_message_time": _pick(rm, "tin cuối lúc", "ngày giờ tin cuối", "ngay_gio_tin_cuoi"),
+            "chat_days_count": _parse_int(_pick(rm, "số ngày nhắn", "so_ngay_nhan")),
+            "message_dates": _pick(rm, "các ngày nhắn", "cac_ngay_nhan"),
+            "manual_entered_live": (
+                2 if "nhà mình" in _pick(rm, "đã vào live nhà mình", "đã vào live").lower()
+                else (1 if "có" in _pick(rm, "đã vào live").lower() else 0)
+            ),
+            "manual_coins": _parse_int(_pick(rm, "xu vào live", "tổng xu", "tong_xu")),
+            "manual_live_override": True,
+            "dm_locked": stage_code == "dm_locked",
+            "ai_bond_score": _parse_int(ai_raw) if ai_raw else None,
+            "ai_reason": _pick(rm, "lý do ai", "ly_do_ai"),
+            "note": _pick(rm, "ghi chú", "ghi_chu"),
+        })
+
+    if not items_to_save:
+        raise HTTPException(status_code=400, detail="Không tìm thấy dòng dữ liệu hợp lệ trong file.")
+
+    st = _open_storage()
+    try:
+        res = st.save_inbox_reports_batch(
+            items=items_to_save,
+            actor=actor,
+            own_idols=req.own_idols or None,
+            sync_crm=req.sync_crm,
+        )
+    finally:
+        st.close()
+    return {"ok": True, "imported": len(items_to_save), **res}
+
+
+@app.delete("/api/inbox-report")
+def clear_inbox_report() -> dict:
+    st = _open_storage()
+    try:
+        deleted = st.clear_inbox_reports()
+    finally:
+        st.close()
+    return {"ok": True, "deleted": deleted}
+
+
+@app.patch("/api/inbox-report/{user_key:path}")
+def update_inbox_report(user_key: str, req: InboxReportUpdateRequest, request: Request) -> dict:
+    user = getattr(request.state, "user", None)
+    actor = str(user["username"]) if user else "admin"
+    st = _open_storage()
+    try:
+        ok = st.update_inbox_report_item(
+            user_key=user_key,
+            stage=req.stage,
+            note=req.note,
+            first_message_time=req.first_message_time,
+            last_message_time=req.last_message_time,
+            manual_entered_live=req.manual_entered_live,
+            manual_coins=req.manual_coins,
+            actor=actor,
+        )
+    finally:
+        st.close()
+    if not ok:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại trong báo cáo.")
+    return {"ok": True, "actor": actor}
+
+
+@app.get("/api/export/inbox-report-csv")
+async def export_inbox_report_csv(
+    stage: str = Query(default="all"),
+    customer_tier: str = Query(default="all"),
+    search: str = Query(default=""),
+    own_idols: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    sort_by: str = Query(default="coins"),
+    only_gifted: bool = Query(default=False),
+    only_need_reply: bool = Query(default=False),
+) -> Response:
+    st = _open_storage()
+    try:
+        res = st.fetch_inbox_report(
+            stage=stage,
+            customer_tier=customer_tier,
+            search=search,
+            own_idols=own_idols or None,
+            only_gifted=only_gifted,
+            only_need_reply=only_need_reply,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            sort_by=sort_by,
+            limit=2000,
+        )
+    finally:
+        st.close()
+
+    stage_labels = {
+        "sent_no_reply": "Đã nhắn - Chưa rep",
+        "replied_waiting": "Đã rep - Chờ phản hồi",
+        "need_reply": "Khách nhắn - Cần rep",
+        "chatting": "Đang nói chuyện",
+        "close_bond": "Đang thân thiết",
+        "dm_locked": "Khóa DM",
+        "new_unclassified": "Chưa rõ",
+    }
+    headers = [
+        "STT", "Hạng khách", "Điểm cứng", "Trạng thái", "Username", "Tên hiển thị", "Cấp độ", "Quốc gia",
+        "Tổng tin", "Tin mình", "Tin khách", "Số lượt chat", "Số ngày nhắn", "Các ngày nhắn",
+        "Người nhắn cuối", "Tin nhắn cuối",
+        "Ngày giờ bắt đầu nhắn", "Ngày giờ tin cuối", "Cần rep",
+        "Đã vào live", "Đã vào live nhà mình", "Xu vào live", "Ước tính ($)",
+        "Xu sau khi nhắn", "Quà lớn nhất", "Chi tiết quà", "Các phòng Idol",
+        "Điểm AI thân thiết", "Lý do AI", "Ghi chú", "Người phụ trách",
+        "Ngày giờ ghi nhận", "Link TikTok",
+    ]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    for idx, it in enumerate(res.get("items") or [], start=1):
+        st_lbl = stage_labels.get(str(it.get("stage") or ""), str(it.get("stage") or ""))
+        last_who = "Mình" if it.get("last_sender") == "me" else ("Khách" if it.get("last_sender") == "them" else "")
+        uname = f"@{it['username']}" if it.get("username") else ""
+        dates_disp = ", ".join(f"{d[8:10]}/{d[5:7]}/{d[0:4]}" for d in (it.get("message_dates") or []) if len(d) >= 10)
+        writer.writerow([
+            idx, it.get("customer_tier_label") or "", int(it.get("hardness_score") or 0),
+            st_lbl, uname, it.get("nickname") or "",
+            it.get("gifter_level") if it.get("gifter_level") is not None else "",
+            it.get("detected_country") or "",
+            int(it.get("total_msgs") or 0),
+            int(it.get("my_msg_count") or 0),
+            int(it.get("their_msg_count") or 0),
+            int(it.get("turn_count") or 0),
+            int(it.get("chat_days_count") or 0),
+            dates_disp,
+            last_who,
+            it.get("last_message") or "",
+            it.get("first_message_time") or it.get("contacted_at") or "",
+            it.get("last_message_time") or "",
+            "Có" if it.get("need_reply") else "Không",
+            "Có" if it.get("entered_live") else "Không",
+            "Có" if it.get("entered_own_live") else "Không",
+            int(it.get("total_coins") or 0),
+            float(it.get("est_usd") or 0),
+            int(it.get("coins_after_contact") or 0),
+            it.get("biggest_gift") or "",
+            it.get("gifts_summary") or "",
+            it.get("idols") or "",
+            it.get("ai_bond_score") if it.get("ai_bond_score") is not None else "",
+            it.get("ai_reason") or "",
+            it.get("note") or "",
+            it.get("contacted_by") or "",
+            it.get("scanned_at") or "",
+            it.get("profile_url") or "",
+        ])
+    ts = datetime.now().strftime("%Y-%m-%d_%Hh%M")
+    return Response(
+        content=("\ufeff" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="Bao_cao_inbox_{ts}.csv"'},
+    )
+
+
+@app.get("/api/export/inbox-report-xlsx")
+async def export_inbox_report_xlsx(
+    stage: str = Query(default="all"),
+    customer_tier: str = Query(default="all"),
+    search: str = Query(default=""),
+    own_idols: str = Query(default=""),
+    date_from: str = Query(default=""),
+    date_to: str = Query(default=""),
+    sort_by: str = Query(default="coins"),
+    only_gifted: bool = Query(default=False),
+    only_need_reply: bool = Query(default=False),
+) -> Response:
+    st = _open_storage()
+    try:
+        res = st.fetch_inbox_report(
+            stage=stage,
+            customer_tier=customer_tier,
+            search=search,
+            own_idols=own_idols or None,
+            only_gifted=only_gifted,
+            only_need_reply=only_need_reply,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            sort_by=sort_by,
+            limit=2000,
+        )
+    finally:
+        st.close()
+
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.styles import Alignment, Border, Side
+
+    stage_labels = {
+        "sent_no_reply": "Đã nhắn - Chưa rep",
+        "replied_waiting": "Đã rep - Chờ phản hồi",
+        "need_reply": "Khách nhắn - Cần rep",
+        "chatting": "Đang nói chuyện",
+        "close_bond": "Đang thân thiết",
+        "dm_locked": "Khóa DM",
+        "new_unclassified": "Chưa rõ",
+    }
+    stage_fills = {
+        "sent_no_reply": "FEF3C7",
+        "replied_waiting": "E0F2FE",
+        "need_reply": "FFE4E6",
+        "chatting": "EDE9FE",
+        "close_bond": "DCFCE7",
+        "dm_locked": "F1F5F9",
+        "new_unclassified": "F8FAFC",
+    }
+    stage_text_colors = {
+        "sent_no_reply": "92400E",
+        "replied_waiting": "075985",
+        "need_reply": "9F1239",
+        "chatting": "5B21B6",
+        "close_bond": "166534",
+        "dm_locked": "475569",
+        "new_unclassified": "64748B",
+    }
+    bond_fills = {
+        "vip_soulmate": ("DCFCE7", "166534"),
+        "close": ("FCE7F3", "9D174D"),
+        "warm": ("FEF3C7", "92400E"),
+        "warming": ("E0F2FE", "075985"),
+        "cold": ("F1F5F9", "475569"),
+    }
+
+    thin_side = Side(style="thin", color="E2E8F0")
+    med_indigo = Side(style="medium", color="0EA5E9")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    hdr_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    banner_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    sub_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+    total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+
+    hdr_font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Segoe UI", size=10, color="1E293B")
+    bold_font = Font(name="Segoe UI", size=10, bold=True, color="0F172A")
+    muted_font = Font(name="Segoe UI", size=9, color="64748B")
+
+    def _bar_str(pct: float, width: int = 10) -> str:
+        filled = max(0, min(width, round((pct / 100.0) * width)))
+        return "█" * filled + "░" * (width - filled)
+
+    def _fmt_dt(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        if "T" in s and len(s) >= 16 and s[4:5] == "-":
+            return f"{s[8:10]}/{s[5:7]}/{s[0:4]} {s[11:16]}"
+        return s
+
+    wb = Workbook()
+    summary = res.get("summary") or {}
+    items = list(res.get("items") or [])
+    total_scanned = max(0, int(summary.get("total_scanned") or len(items)))
+    total_messaged = max(0, int(summary.get("total_messaged") or 0))
+    sc = summary.get("stage_counts") or {}
+    s_coins = summary.get("stage_coins") or {}
+    b_dist = summary.get("bond_distribution") or {}
+
+    # ===== SHEET 1: TỔNG QUAN (Executive Dashboard) =====
+    ws_sum = wb.active
+    ws_sum.title = "Tổng quan"
+    ws_sum.views.sheetView[0].showGridLines = False
+    ws_sum.sheet_properties.tabColor = "0EA5E9"
+
+    # Banner
+    ws_sum.merge_cells("A1:H1")
+    ws_sum["A1"] = "BÁO CÁO TỔNG QUAN CHĂM SÓC KHÁCH & DOANH THU XU"
+    ws_sum["A1"].font = Font(name="Segoe UI", size=16, bold=True, color="FFFFFF")
+    ws_sum["A1"].fill = banner_fill
+    ws_sum["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_sum.row_dimensions[1].height = 38
+
+    ws_sum.merge_cells("A2:H2")
+    sub_parts = [f"Xuất lúc: {datetime.now().strftime('%d/%m/%Y %H:%M')}"]
+    if own_idols.strip():
+        sub_parts.append(f"Phòng nhà mình: {own_idols.strip()}")
+    if date_from or date_to:
+        sub_parts.append(f"Khoảng ngày: {date_from or '...'} → {date_to or '...'}")
+    ws_sum["A2"] = "   |   ".join(sub_parts)
+    ws_sum["A2"].font = Font(name="Segoe UI", size=9.5, color="475569")
+    ws_sum["A2"].fill = sub_fill
+    ws_sum["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_sum.row_dimensions[2].height = 20
+
+    # KPI Cards (2 rows x 4 cards across A..H)
+    kpi_cards = [
+        ("A4:B4", "A5:B5", "A6:B6", "TIN NHẮN / ĐÃ NHẮN", f"{total_messaged:,} / {total_scanned:,}", f"Khóa DM: {int(sc.get('dm_locked') or 0):,} người", "F8FAFC", "0F172A", "64748B"),
+        ("C4:D4", "C5:D5", "C6:D6", "TỶ LỆ KHÁCH PHẢN HỒI", f"{summary.get('reply_rate_pct') or 0}%", f"{int(summary.get('replied_count') or 0):,} khách đã rep", "E0F2FE", "0369A1", "0284C7"),
+        ("E4:F4", "E5:F5", "E6:F6", "ĐIỂM THÂN THIẾT TB", f"{summary.get('avg_bond_score') or 0} / 100", f"Thân thiết: {int(summary.get('close_count') or 0):,} ({summary.get('close_rate_pct') or 0}%)", "FCE7F3", "BE185D", "DB2777"),
+        ("G4:H4", "G5:H5", "G6:H6", "TIẾN ĐỘ CHĂM SÓC TB", f"{summary.get('avg_care_progress') or 0}%", f"Cần rep ngay: {int(summary.get('need_reply_total') or 0):,} khách", "EDE9FE", "6D28D9", "7C3AED"),
+        ("A8:B8", "A9:B9", "A10:B10", "KHÁCH ĐÃ VÀO LIVE", f"{int(summary.get('entered_live_count') or 0):,}", f"Nhà mình: {int(summary.get('entered_own_live_count') or 0):,} ({summary.get('live_rate_pct') or 0}%)", "DCFCE7", "15803D", "16A34A"),
+        ("C8:D8", "C9:D9", "C10:D10", "USER TẶNG XU VÀO LIVE", f"{int(summary.get('gifted_count') or 0):,}", f"Tỷ lệ chuyển đổi: {summary.get('gift_rate_pct') or 0}%", "FEF3C7", "B45309", "D97706"),
+        ("E8:F8", "E9:F9", "E10:F10", "TỔNG XU VÀO LIVE", f"{int(summary.get('total_coins') or 0):,} xu", f"Ước tính ~${float(summary.get('total_est_usd') or 0):,.2f}", "FEF9C3", "A16207", "CA8A04"),
+        ("G8:H8", "G9:H9", "G10:H10", "XU TỰ NHẬP", f"+{int(summary.get('total_coins_after_contact') or 0):,} xu", "Tổng hợp từ số user tự nhập", "D1FAE5", "047857", "059669"),
+    ]
+    ws_sum.row_dimensions[3].height = 10
+    ws_sum.row_dimensions[4].height = 18
+    ws_sum.row_dimensions[5].height = 28
+    ws_sum.row_dimensions[6].height = 16
+    ws_sum.row_dimensions[7].height = 8
+    ws_sum.row_dimensions[8].height = 18
+    ws_sum.row_dimensions[9].height = 28
+    ws_sum.row_dimensions[10].height = 16
+    ws_sum.row_dimensions[11].height = 12
+
+    for r_lbl, r_val, r_sub, lbl, val, sub, bg_hex, val_col, accent_col in kpi_cards:
+        fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
+        top_b = Side(style="medium", color=accent_col)
+        ws_sum.merge_cells(r_lbl)
+        ws_sum.merge_cells(r_val)
+        ws_sum.merge_cells(r_sub)
+        tl = ws_sum[r_lbl.split(":")[0]]
+        vl = ws_sum[r_val.split(":")[0]]
+        sl = ws_sum[r_sub.split(":")[0]]
+        tl.value, vl.value, sl.value = lbl, val, sub
+        tl.font = Font(name="Segoe UI", size=8.5, bold=True, color="475569")
+        vl.font = Font(name="Segoe UI", size=16, bold=True, color=val_col)
+        sl.font = Font(name="Segoe UI", size=8.5, color="64748B")
+        tl.alignment = Alignment(horizontal="center", vertical="bottom")
+        vl.alignment = Alignment(horizontal="center", vertical="center")
+        sl.alignment = Alignment(horizontal="center", vertical="top")
+        for rng_str, b_top, b_bot in [(r_lbl, top_b, None), (r_val, None, None), (r_sub, None, thin_side)]:
+            c_start, c_end = rng_str.split(":")
+            for row_cells in ws_sum[f"{c_start}:{c_end}"]:
+                for cc in row_cells:
+                    cc.fill = fill
+                    cc.border = Border(
+                        left=thin_side,
+                        right=thin_side,
+                        top=b_top,
+                        bottom=b_bot,
+                    )
+
+    # Table 1: Phân bổ theo trạng thái (A12:F21)
+    ws_sum.merge_cells("A12:F12")
+    ws_sum["A12"] = "PHÂN BỔ THEO TRẠNG THÁI CHĂM SÓC"
+    ws_sum["A12"].font = Font(name="Segoe UI", size=11, bold=True, color="0F172A")
+    ws_sum.row_dimensions[12].height = 24
+
+    st_headers = ["Trạng thái", "Số khách", "Tỷ trọng", "Tiến độ", "Tổng xu", "Ước tính ($)"]
+    ws_sum.row_dimensions[13].height = 24
+    for c_idx, h in enumerate(st_headers, start=1):
+        cell = ws_sum.cell(row=13, column=c_idx, value=h)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = cell_border
+        cell.alignment = Alignment(horizontal="center" if c_idx > 1 else "left", vertical="center")
+
+    denom_total = max(1, total_scanned)
+    for offset, (skey, slbl) in enumerate(stage_labels.items(), start=14):
+        cnt = int(sc.get(skey) or 0)
+        coins = int(s_coins.get(skey) or 0)
+        pct = round(cnt * 100.0 / denom_total, 1)
+        ws_sum.row_dimensions[offset].height = 21
+        vals = [slbl, cnt, pct / 100.0, _bar_str(pct), coins, round(coins * 0.005, 2)]
+        for ci, v in enumerate(vals, start=1):
+            c = ws_sum.cell(row=offset, column=ci, value=v)
+            c.border = cell_border
+            if ci == 1:
+                c.fill = PatternFill(start_color=stage_fills.get(skey, "FFFFFF"), end_color=stage_fills.get(skey, "FFFFFF"), fill_type="solid")
+                c.font = Font(name="Segoe UI", size=9.5, bold=True, color=stage_text_colors.get(skey, "0F172A"))
+                c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            elif ci == 2:
+                c.number_format = "#,##0"
+                c.font = bold_font
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 3:
+                c.number_format = "0.0%"
+                c.font = body_font
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 4:
+                c.font = Font(name="Consolas", size=9, color=stage_text_colors.get(skey, "0EA5E9"))
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 5:
+                c.number_format = "#,##0"
+                c.font = bold_font
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                c.number_format = "$#,##0.00"
+                c.font = body_font
+                c.alignment = Alignment(horizontal="right", vertical="center")
+
+    # Total row
+    tot_row = 14 + len(stage_labels)
+    ws_sum.row_dimensions[tot_row].height = 22
+    ws_sum.cell(row=tot_row, column=1, value="TỔNG CỘNG").font = bold_font
+    ws_sum.cell(row=tot_row, column=2, value=f"=SUM(B14:B{tot_row - 1})").number_format = "#,##0"
+    ws_sum.cell(row=tot_row, column=3, value=f"=SUM(C14:C{tot_row - 1})").number_format = "0.0%"
+    ws_sum.cell(row=tot_row, column=4, value="")
+    ws_sum.cell(row=tot_row, column=5, value=f"=SUM(E14:E{tot_row - 1})").number_format = "#,##0"
+    ws_sum.cell(row=tot_row, column=6, value=f"=SUM(F14:F{tot_row - 1})").number_format = "$#,##0.00"
+    for ci in range(1, 7):
+        cc = ws_sum.cell(row=tot_row, column=ci)
+        cc.fill = total_fill
+        cc.border = cell_border
+        cc.font = bold_font
+        cc.alignment = Alignment(horizontal="right" if ci >= 5 else ("center" if ci > 1 else "left"), vertical="center", indent=1 if ci == 1 else 0)
+
+    # BarChart beside/below Table 1 (placed at G12:H21? Better: cleanly below at A23:H36!)
+    # Table 2: Phân bổ độ thân thiết (A23:D29)
+    ws_sum.row_dimensions[22].height = 10
+    ws_sum.merge_cells("A23:D23")
+    ws_sum["A23"] = "PHÂN BỔ ĐỘ THÂN THIẾT (0–100)"
+    ws_sum["A23"].font = Font(name="Segoe UI", size=11, bold=True, color="0F172A")
+    ws_sum.row_dimensions[23].height = 24
+    for ci, h in enumerate(["Mức thân thiết", "Số khách", "Tỷ trọng", "Biểu đồ"], start=1):
+        cell = ws_sum.cell(row=24, column=ci, value=h)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = cell_border
+        cell.alignment = Alignment(horizontal="center" if ci > 1 else "left", vertical="center")
+    bond_rows_meta = [
+        ("vip_soulmate", "Tri kỷ / VIP (85–100)"),
+        ("close", "Thân thiết (70–84)"),
+        ("warm", "Ấm / Hợp gu (50–69)"),
+        ("warming", "Mới quen (25–49)"),
+        ("cold", "Lạnh (0–24)"),
+    ]
+    for idx_b, (bkey, blbl) in enumerate(bond_rows_meta, start=25):
+        cnt_b = int(b_dist.get(bkey) or 0)
+        pct_b = round(cnt_b * 100.0 / denom_total, 1)
+        bg_b, fg_b = bond_fills[bkey]
+        ws_sum.row_dimensions[idx_b].height = 21
+        c1 = ws_sum.cell(row=idx_b, column=1, value=blbl)
+        c1.fill = PatternFill(start_color=bg_b, end_color=bg_b, fill_type="solid")
+        c1.font = Font(name="Segoe UI", size=9.5, bold=True, color=fg_b)
+        c1.border = cell_border
+        c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        c2 = ws_sum.cell(row=idx_b, column=2, value=cnt_b)
+        c2.number_format = "#,##0"
+        c2.font = bold_font
+        c2.border = cell_border
+        c2.alignment = Alignment(horizontal="center", vertical="center")
+        c3 = ws_sum.cell(row=idx_b, column=3, value=pct_b / 100.0)
+        c3.number_format = "0.0%"
+        c3.font = body_font
+        c3.border = cell_border
+        c3.alignment = Alignment(horizontal="center", vertical="center")
+        c4 = ws_sum.cell(row=idx_b, column=4, value=_bar_str(pct_b))
+        c4.font = Font(name="Consolas", size=9, color=fg_b)
+        c4.border = cell_border
+        c4.alignment = Alignment(horizontal="center", vertical="center")
+
+    # Embedded native Excel BarChart
+    chart = BarChart()
+    chart.type = "bar"
+    chart.style = 10
+    chart.title = "Số khách theo trạng thái"
+    chart.y_axis.title = None
+    chart.x_axis.title = None
+    chart.legend = None
+    data_ref = Reference(ws_sum, min_col=2, min_row=13, max_row=tot_row - 1)
+    cats_ref = Reference(ws_sum, min_col=1, min_row=14, max_row=tot_row - 1)
+    chart.add_data(data_ref, titles_from_data=True)
+    chart.set_categories(cats_ref)
+    chart.width = 16.5
+    chart.height = 8.2
+    ws_sum.add_chart(chart, "E23")
+
+    # Table 2B: Phân loại User Cứng & Thân thiết (A31:D36)
+    tier_fills = {
+        "khach_cung": ("FCE7F3", "BE185D"),
+        "than_thiet": ("DCFCE7", "15803D"),
+        "tiem_nang": ("E0F2FE", "0369A1"),
+        "lanh_im": ("F1F5F9", "475569"),
+    }
+    tier_counts_sum = summary.get("tier_counts") or {}
+    ws_sum.row_dimensions[30].height = 10
+    ws_sum.merge_cells("A31:D31")
+    ws_sum["A31"] = "PHÂN LOẠI USER CỨNG & NHẮN NHIỀU"
+    ws_sum["A31"].font = Font(name="Segoe UI", size=11, bold=True, color="0F172A")
+    ws_sum.row_dimensions[31].height = 24
+    for ci, h in enumerate(["Hạng khách", "Số khách", "Tỷ trọng", "Biểu đồ"], start=1):
+        cell = ws_sum.cell(row=32, column=ci, value=h)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = cell_border
+        cell.alignment = Alignment(horizontal="center" if ci > 1 else "left", vertical="center")
+    tier_rows_meta = [
+        ("khach_cung", "User Cứng / Ruột"),
+        ("than_thiet", "Thân thiết / Nhắn nhiều"),
+        ("tiem_nang", "Đang lên / Ấm"),
+        ("lanh_im", "Lạnh / Ít rep"),
+    ]
+    for idx_t, (tkey, tlbl) in enumerate(tier_rows_meta, start=33):
+        cnt_t = int(tier_counts_sum.get(tkey) or 0)
+        pct_t = round(cnt_t * 100.0 / denom_total, 1)
+        bg_t, fg_t = tier_fills[tkey]
+        ws_sum.row_dimensions[idx_t].height = 21
+        c1 = ws_sum.cell(row=idx_t, column=1, value=tlbl)
+        c1.fill = PatternFill(start_color=bg_t, end_color=bg_t, fill_type="solid")
+        c1.font = Font(name="Segoe UI", size=9.5, bold=True, color=fg_t)
+        c1.border = cell_border
+        c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        c2 = ws_sum.cell(row=idx_t, column=2, value=cnt_t)
+        c2.number_format = "#,##0"
+        c2.font = bold_font
+        c2.border = cell_border
+        c2.alignment = Alignment(horizontal="center", vertical="center")
+        c3 = ws_sum.cell(row=idx_t, column=3, value=pct_t / 100.0)
+        c3.number_format = "0.0%"
+        c3.font = body_font
+        c3.border = cell_border
+        c3.alignment = Alignment(horizontal="center", vertical="center")
+        c4 = ws_sum.cell(row=idx_t, column=4, value=_bar_str(pct_t))
+        c4.font = Font(name="Consolas", size=9, color=fg_t)
+        c4.border = cell_border
+        c4.alignment = Alignment(horizontal="center", vertical="center")
+
+    # Table 3: Top 10 khách nổi bật (ưu tiên xu -> thân thiết)
+    top_row_start = 38
+    ws_sum.merge_cells(f"A{top_row_start}:H{top_row_start}")
+    ws_sum[f"A{top_row_start}"] = "TOP 10 KHÁCH TIỀM NĂNG / ĐẬP XU & THÂN THIẾT NHẤT"
+    ws_sum[f"A{top_row_start}"].font = Font(name="Segoe UI", size=11, bold=True, color="0F172A")
+    ws_sum.row_dimensions[top_row_start].height = 24
+    top_hdrs = ["#", "Username", "Trạng thái", "Thân thiết", "Tiến độ", "Tin nhắn", "Tổng xu", "Gợi ý tiếp theo"]
+    for ci, h in enumerate(top_hdrs, start=1):
+        cell = ws_sum.cell(row=top_row_start + 1, column=ci, value=h)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.border = cell_border
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    top10 = sorted(
+        items,
+        key=lambda x: (int(x.get("total_coins") or 0), int(x.get("bond_score") or 0)),
+        reverse=True,
+    )[:10]
+    for i10, it in enumerate(top10, start=1):
+        rr = top_row_start + 1 + i10
+        ws_sum.row_dimensions[rr].height = 20
+        skey = str(it.get("stage") or "new_unclassified")
+        fill_r = zebra_fill if i10 % 2 == 0 else white_fill
+        u_txt = f"@{it['username']}" if it.get("username") else (it.get("nickname") or "—")
+        row_v = [
+            i10,
+            u_txt,
+            stage_labels.get(skey, skey),
+            f"{int(it.get('bond_score') or 0)} ({it.get('bond_label') or ''})",
+            int(it.get("care_progress") or 0) / 100.0,
+            f"{int(it.get('my_msg_count') or 0)} / {int(it.get('their_msg_count') or 0)}",
+            int(it.get("total_coins") or 0),
+            it.get("next_action") or "",
+        ]
+        for ci, v in enumerate(row_v, start=1):
+            c = ws_sum.cell(row=rr, column=ci, value=v)
+            c.border = cell_border
+            c.fill = PatternFill(start_color=stage_fills.get(skey, "FFFFFF"), end_color=stage_fills.get(skey, "FFFFFF"), fill_type="solid") if ci == 3 else fill_r
+            c.font = Font(name="Segoe UI", size=9.5, bold=(ci in (2, 3, 7)), color=stage_text_colors.get(skey, "0F172A") if ci == 3 else "1E293B")
+            if ci == 5:
+                c.number_format = "0%"
+            elif ci == 7:
+                c.number_format = "#,##0"
+            c.alignment = Alignment(horizontal="right" if ci == 7 else ("center" if ci in (1, 4, 5, 6) else "left"), vertical="center")
+            if ci == 2 and it.get("profile_url"):
+                c.hyperlink = it["profile_url"]
+                c.font = Font(name="Segoe UI", size=9.5, bold=True, color="2563EB", underline="single")
+
+    for col_ltr, width in [("A", 24), ("B", 18), ("C", 18), ("D", 16), ("E", 16), ("F", 15), ("G", 15), ("H", 22)]:
+        ws_sum.column_dimensions[col_ltr].width = width
+    ws_sum.page_setup.orientation = ws_sum.ORIENTATION_LANDSCAPE
+    ws_sum.page_setup.fitToWidth = 1
+    ws_sum.page_setup.fitToHeight = 0
+    ws_sum.sheet_properties.pageSetUpPr.fitToPage = True
+
+    def _populate_detail_sheet(ws_target, rows_list: list[dict], tab_color: str) -> None:
+        ws_target.sheet_properties.tabColor = tab_color
+        detail_headers = [
+            ("#", 5.5), ("Hạng khách", 21), ("Điểm cứng", 10), ("Trạng thái", 21),
+            ("Username", 20), ("Tên hiển thị", 19), ("Cấp", 7), ("Nước", 8),
+            ("Thân thiết", 11), ("Mức độ", 14), ("Tiến độ", 10), ("Gợi ý tiếp theo", 21),
+            ("Tổng tin", 9), ("Mình", 7), ("Khách", 7), ("Lượt", 7),
+            ("Số ngày nhắn", 12), ("Các ngày nhắn", 22), ("Cuối", 8), ("Tin nhắn cuối", 36),
+            ("Bắt user lúc", 18), ("Bắt đầu nhắn", 18), ("Tốc độ", 11), ("Tin cuối lúc", 17),
+            ("Cần rep", 9), ("Vào live", 9), ("Nhà mình", 10), ("Xu vào live", 12),
+            ("Ước tính ($)", 12), ("Xu sau nhắn", 12), ("Quà chính", 19),
+            ("Chi tiết quà", 26), ("Phòng Idol", 20), ("AI", 7),
+            ("Lý do AI", 22), ("Ghi chú", 26), ("Phụ trách", 12), ("Link TikTok", 28),
+        ]
+        ws_target.row_dimensions[1].height = 28
+        for col_i, (h, w) in enumerate(detail_headers, start=1):
+            cell = ws_target.cell(row=1, column=col_i, value=h)
+            cell.fill = hdr_fill
+            cell.font = hdr_font
+            cell.border = Border(left=thin_side, right=thin_side, top=med_indigo, bottom=med_indigo)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            ws_target.column_dimensions[cell.column_letter].width = w
+
+        for r_i, it in enumerate(rows_list, start=2):
+            ws_target.row_dimensions[r_i].height = 22
+            skey = str(it.get("stage") or "new_unclassified")
+            st_lbl = stage_labels.get(skey, skey)
+            ctier = str(it.get("customer_tier") or "lanh_im")
+            t_bg, t_fg = tier_fills.get(ctier, ("F1F5F9", "475569"))
+            btier = str(it.get("bond_tier") or "cold")
+            b_bg, b_fg = bond_fills.get(btier, ("F1F5F9", "475569"))
+            last_who = "Mình" if it.get("last_sender") == "me" else ("Khách" if it.get("last_sender") == "them" else "")
+            uname = f"@{it['username']}" if it.get("username") else ""
+            base_fill = zebra_fill if r_i % 2 == 1 else white_fill
+            dates_disp = ", ".join(f"{d[8:10]}/{d[5:7]}/{d[0:4]}" for d in (it.get("message_dates") or []) if len(d) >= 10)
+            row_vals = [
+                r_i - 1,
+                it.get("customer_tier_label") or "",
+                int(it.get("hardness_score") or 0),
+                st_lbl, uname, it.get("nickname") or "",
+                it.get("gifter_level") if it.get("gifter_level") is not None else "",
+                it.get("detected_country") or "",
+                int(it.get("bond_score") or 0),
+                it.get("bond_label") or "",
+                int(it.get("care_progress") or 0) / 100.0,
+                it.get("next_action") or "",
+                int(it.get("total_msgs") or 0),
+                int(it.get("my_msg_count") or 0),
+                int(it.get("their_msg_count") or 0),
+                int(it.get("turn_count") or 0),
+                int(it.get("chat_days_count") or 0),
+                dates_disp,
+                last_who,
+                it.get("last_message") or "",
+                _fmt_dt(it.get("user_first_seen_at") or ""),
+                _fmt_dt(it.get("first_message_time") or it.get("contacted_at") or ""),
+                it.get("contact_speed_label") or "",
+                _fmt_dt(it.get("last_message_time") or ""),
+                "Có" if it.get("need_reply") else "Không",
+                "Có" if it.get("entered_live") else "Không",
+                "Có" if it.get("entered_own_live") else "Không",
+                int(it.get("total_coins") or 0),
+                float(it.get("est_usd") or 0),
+                int(it.get("coins_after_contact") or 0),
+                it.get("biggest_gift") or "",
+                it.get("gifts_summary") or "",
+                it.get("idols") or "",
+                it.get("ai_bond_score") if it.get("ai_bond_score") is not None else "",
+                it.get("ai_reason") or "",
+                it.get("note") or "",
+                it.get("contacted_by") or "",
+                it.get("profile_url") or "",
+            ]
+            for c_i, val in enumerate(row_vals, start=1):
+                cell = ws_target.cell(row=r_i, column=c_i, value=val)
+                cell.border = cell_border
+                cell.fill = base_fill
+                cell.font = body_font
+                if c_i in (1, 3, 7, 8, 9, 11, 13, 14, 15, 16, 17, 19, 23, 25, 26, 27, 34):
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif c_i in (28, 29, 30):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                elif c_i in (18, 20, 36):
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+
+                if c_i == 2:
+                    cell.fill = PatternFill(start_color=t_bg, end_color=t_bg, fill_type="solid")
+                    cell.font = Font(name="Segoe UI", size=9.5, bold=True, color=t_fg)
+                elif c_i == 4:
+                    cell.fill = PatternFill(start_color=stage_fills.get(skey, "FFFFFF"), end_color=stage_fills.get(skey, "FFFFFF"), fill_type="solid")
+                    cell.font = Font(name="Segoe UI", size=9.5, bold=True, color=stage_text_colors.get(skey, "0F172A"))
+                elif c_i == 10:
+                    cell.fill = PatternFill(start_color=b_bg, end_color=b_bg, fill_type="solid")
+                    cell.font = Font(name="Segoe UI", size=9.5, bold=True, color=b_fg)
+                elif c_i == 11:
+                    cell.number_format = "0%"
+                    cell.font = bold_font
+                elif c_i == 25 and val == "Có":
+                    cell.fill = PatternFill(start_color="FFE4E6", end_color="FFE4E6", fill_type="solid")
+                    cell.font = Font(name="Segoe UI", size=9.5, bold=True, color="BE123C")
+                elif c_i in (28, 30):
+                    cell.number_format = "#,##0"
+                    if val:
+                        cell.font = bold_font
+                elif c_i == 29:
+                    cell.number_format = "$#,##0.00"
+                elif c_i == 38 and isinstance(val, str) and val.startswith("http"):
+                    cell.hyperlink = val
+                    cell.font = Font(name="Segoe UI", size=9.5, color="2563EB", underline="single")
+
+        ws_target.freeze_panes = "F2"
+        ws_target.auto_filter.ref = f"A1:AL{max(1, len(rows_list) + 1)}"
+        ws_target.page_setup.orientation = ws_target.ORIENTATION_LANDSCAPE
+        ws_target.page_setup.fitToWidth = 1
+        ws_target.page_setup.fitToHeight = 0
+        ws_target.sheet_properties.pageSetUpPr.fitToPage = True
+
+    # ===== SHEET 2: CẦN CHĂM NGAY (Action Queue) =====
+    priority_items = [
+        it for it in items
+        if it.get("need_reply") or it.get("stage") in ("need_reply", "close_bond") or int(it.get("total_coins") or 0) > 0
+    ]
+    priority_items.sort(
+        key=lambda x: (1 if x.get("need_reply") else 0, int(x.get("total_coins") or 0), int(x.get("bond_score") or 0)),
+        reverse=True,
+    )
+    ws_action = wb.create_sheet(title="Cần chăm ngay")
+    _populate_detail_sheet(ws_action, priority_items, "F43F5E")
+
+    # ===== SHEET 3: CHI TIẾT (All conversations) =====
+    ws_all = wb.create_sheet(title="Chi tiết")
+    _populate_detail_sheet(ws_all, items, "10B981")
+
+    out = io.BytesIO()
+    wb.save(out)
+    ts = datetime.now().strftime("%Y-%m-%d_%Hh%M")
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Bao_cao_inbox_{ts}.xlsx"'},
     )
 
 

@@ -162,6 +162,9 @@ function formatPronounAndNoteBlock(pronounStyle, contactNote, isToVietnamese = f
 const MAX_CACHE = 2500;
 const DISK_CACHE_KEY = "chattrans_disk_cache_v2";
 const VIP_DOSSIERS_KEY = "chattrans_vip_dossiers";
+const INBOX_REPORT_KEY = "chattrans_inbox_report_v1";
+const INBOX_REPORT_META_KEY = "chattrans_inbox_report_meta_v1";
+const MAX_INBOX_REPORT_ITEMS = 1000;
 const MAX_VIP_DOSSIERS = 300;
 const STUDIO_TABS_KEY = "chattrans_studio_tabs";
 
@@ -2758,6 +2761,742 @@ async function handleStudioIngestRadar(rooms, rawText = "") {
   return { ok: true, relayedTo, count: cleanRooms.length };
 }
 
+function classifyInboxStageLocal(item) {
+  if (item?.dm_locked) return "dm_locked";
+  let myC = Math.max(0, Number(item?.my_msg_count) || 0);
+  let thC = Math.max(0, Number(item?.their_msg_count) || 0);
+  const turns = Math.max(0, Number(item?.turn_count) || 0);
+  let lastS = String(item?.last_sender || "").toLowerCase();
+  const lastMsg = String(item?.last_message || "").trim();
+  const aiScore =
+    item?.ai_bond_score !== undefined && item?.ai_bond_score !== null && item?.ai_bond_score !== ""
+      ? Number(item.ai_bond_score)
+      : null;
+
+  // Smart inference for rows that previously had 0 parsed text counts
+  if (myC === 0 && thC === 0 && lastMsg) {
+    if (
+      /^(bạn|mình|you)\s*:/i.test(lastMsg) ||
+      /^(?:bạn đã gửi|you sent|bạn đã chia sẻ|you shared)/i.test(lastMsg) ||
+      /^(?:hey|hi)\s+[^!.,\n]{1,35}!\s*(?:love|loved|really like|came across|saw your|glad to)/i.test(lastMsg)
+    ) {
+      myC = 1;
+      lastS = "me";
+    } else if (item?.is_unread_verified || lastS === "them") {
+      thC = 1;
+      lastS = "them";
+    }
+  }
+  if (myC === 0 && thC === 0 && (item?.contacted || item?.contacted_at)) {
+    myC = 1;
+    lastS = lastS || "me";
+  }
+
+  if (myC >= 4 && thC >= 4 && turns >= 6) return "close_bond";
+  if (aiScore !== null && !Number.isNaN(aiScore) && aiScore >= 70 && thC >= 2) return "close_bond";
+  if (myC >= 2 && thC >= 2 && turns >= 3) return "chatting";
+  if (thC > 0 && lastS === "them") return "need_reply";
+  if (myC > 0 && thC > 0 && lastS === "me") return "replied_waiting";
+  if (myC > 0 && thC == 0) return "sent_no_reply";
+  if (thC > 0 && myC == 0) return "need_reply";
+  return "new_unclassified";
+}
+
+function extractYmdLocal(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const mIso = s.match(/(\d{4}-\d{2}-\d{2})/);
+  if (mIso) return mIso[1];
+  const mVn = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (mVn) return `${mVn[3]}-${String(mVn[2]).padStart(2, "0")}-${String(mVn[1]).padStart(2, "0")}`;
+  return "";
+}
+
+function mergeMessageDatesLocal(rawDates, firstTime = "", lastTime = "", existingDates = "") {
+  const found = new Set();
+  const pushSrc = (src) => {
+    if (!src) return;
+    const arr = Array.isArray(src) ? src : String(src).split(/[,\s;]+/);
+    for (const part of arr) {
+      const ymd = extractYmdLocal(part);
+      if (ymd) found.add(ymd);
+    }
+  };
+  pushSrc(rawDates);
+  pushSrc(existingDates);
+  const fYmd = extractYmdLocal(firstTime);
+  if (fYmd) found.add(fYmd);
+  const lYmd = extractYmdLocal(lastTime);
+  if (lYmd) found.add(lYmd);
+  return Array.from(found).sort();
+}
+
+function pickBoundaryTimeLocal(newT, oldT, pickMin = true) {
+  const nt = String(newT || "").trim().slice(0, 60);
+  const ot = String(oldT || "").trim().slice(0, 60);
+  if (!nt) return ot;
+  if (!ot) return nt;
+  const nY = extractYmdLocal(nt);
+  const oY = extractYmdLocal(ot);
+  if (nY && !oY) return nt;
+  if (oY && !nY) return ot;
+  const dn = Date.parse(nt.replace(" ", "T"));
+  const do_ = Date.parse(ot.replace(" ", "T"));
+  if (!Number.isNaN(dn) && !Number.isNaN(do_)) {
+    return pickMin ? (dn <= do_ ? nt : ot) : (dn >= do_ ? nt : ot);
+  }
+  return nt;
+}
+
+function computeInboxCareMetricsLocal(item) {
+  const myC = Math.max(0, Number(item?.my_msg_count) || 0);
+  const thC = Math.max(0, Number(item?.their_msg_count) || 0);
+  const turns = Math.max(0, Number(item?.turn_count) || 0);
+  const stage = String(item?.stage || "new_unclassified");
+  const totalCoins = Math.max(0, Number(item?.total_coins) || 0);
+  const coinsAfter = Math.max(0, Number(item?.coins_after_contact) || 0);
+  const enteredOwn = Boolean(item?.entered_own_live);
+  const enteredLive = Boolean(item?.entered_live);
+  const needReply = Boolean(item?.need_reply);
+  const gifterLv = Math.max(0, Number(item?.gifter_level) || 0);
+  const activeDays = Math.max(0, Number(item?.active_days) || 0);
+  const aiScore =
+    item?.ai_bond_score !== undefined && item?.ai_bond_score !== null && String(item.ai_bond_score).trim() !== ""
+      ? Number(item.ai_bond_score)
+      : null;
+
+  let behScore = 0;
+  if (stage !== "dm_locked") {
+    if (myC > 0) behScore += 8;
+    if (thC > 0) behScore += 18;
+    behScore += Math.min(32, turns * 4);
+    behScore += Math.min(18, thC * 2);
+    if (myC > 0 && thC > 0) {
+      behScore += Math.round((Math.min(myC, thC) / Math.max(myC, thC)) * 10);
+    }
+    if (enteredOwn) behScore += 10;
+    else if (enteredLive) behScore += 4;
+    if (coinsAfter > 0) behScore += 12;
+    else if (totalCoins > 0) behScore += 6;
+    behScore = Math.min(100, behScore);
+  }
+  const bondScore = Math.max(
+    0,
+    Math.min(100, aiScore !== null && !Number.isNaN(aiScore) ? Math.round(behScore * 0.5 + aiScore * 0.5) : behScore)
+  );
+  let bondTier = "cold";
+  let bondLabel = "Lạnh";
+  if (bondScore >= 85) {
+    bondTier = "vip_soulmate";
+    bondLabel = "Tri kỷ / VIP";
+  } else if (bondScore >= 70) {
+    bondTier = "close";
+    bondLabel = "Thân thiết";
+  } else if (bondScore >= 50) {
+    bondTier = "warm";
+    bondLabel = "Ấm / Hợp gu";
+  } else if (bondScore >= 25) {
+    bondTier = "warming";
+    bondLabel = "Mới quen";
+  }
+
+  const stageProgressMap = {
+    new_unclassified: 5,
+    dm_locked: 10,
+    sent_no_reply: 25,
+    replied_waiting: 50,
+    need_reply: 55,
+    chatting: 70,
+    close_bond: 85
+  };
+  let careProgress = stageProgressMap[stage] ?? 10;
+  if (enteredOwn) careProgress += 10;
+  else if (enteredLive) careProgress += 4;
+  if (coinsAfter > 0) careProgress = 100;
+  careProgress = Math.min(100, careProgress);
+
+  let nextAction = "Mở DM kiểm tra";
+  if (stage === "dm_locked") nextAction = "Tìm IG/TG ở Bio";
+  else if (needReply) nextAction = "Trả lời khách ngay";
+  else if (stage === "close_bond" && coinsAfter === 0) nextAction = "Rủ vào live mình";
+  else if (stage === "close_bond") nextAction = "Chăm VIP sát";
+  else if (stage === "chatting") nextAction = "Giữ nhiệt, hỏi thăm";
+  else if (stage === "replied_waiting") nextAction = "Chờ rep / nhắn bồi";
+  else if (stage === "sent_no_reply") nextAction = "Chờ rep (nhắc sau 24h)";
+
+  const datesList = mergeMessageDatesLocal(item?.message_dates, item?.first_message_time, item?.last_message_time);
+  const chatDaysCount = Math.max(
+    Number(item?.chat_days_count) || 0,
+    datesList.length,
+    String(item?.first_message_time || "").trim() && myC + thC > 0 ? 1 : 0
+  );
+  const totalMsgs = myC + thC;
+
+  let hardness = 0;
+  if (totalCoins >= 5000) hardness += 45;
+  else if (totalCoins >= 1000) hardness += 35;
+  else if (totalCoins >= 200) hardness += 22;
+  else if (totalCoins > 0) hardness += 12;
+  hardness += Math.min(18, activeDays * 6);
+  if (gifterLv >= 32) hardness += 15;
+  else if (gifterLv >= 28) hardness += 10;
+  else if (gifterLv >= 20) hardness += 5;
+  hardness += Math.min(14, chatDaysCount * 5);
+  hardness += Math.min(12, thC);
+  if (enteredOwn) hardness += 8;
+  if (coinsAfter > 0) hardness += 10;
+  const hardnessScore = Math.max(0, Math.min(100, Math.round(hardness * 0.7 + bondScore * 0.3)));
+
+  let customerTier = "lanh_im";
+  let customerTierLabel = "❄️ Lạnh / Ít rep";
+  if (
+    totalCoins >= 1000 ||
+    (activeDays >= 2 && totalCoins > 0) ||
+    (gifterLv >= 28 && thC >= 5) ||
+    (thC >= 12 && turns >= 10 && chatDaysCount >= 2)
+  ) {
+    customerTier = "khach_cung";
+    customerTierLabel = "💎 User Cứng / Ruột";
+  } else if (bondScore >= 65 || totalMsgs >= 14 || turns >= 6) {
+    customerTier = "than_thiet";
+    customerTierLabel = "💖 Thân thiết / Nhắn nhiều";
+  } else if (thC > 0 || totalCoins > 0) {
+    customerTier = "tiem_nang";
+    customerTierLabel = "🌱 Đang lên / Ấm";
+  }
+
+  return {
+    bond_score: bondScore,
+    bond_tier: bondTier,
+    bond_label: bondLabel,
+    care_progress: careProgress,
+    next_action: nextAction,
+    total_msgs: totalMsgs,
+    chat_days_count: chatDaysCount,
+    message_dates: datesList,
+    hardness_score: hardnessScore,
+    customer_tier: customerTier,
+    customer_tier_label: customerTierLabel
+  };
+}
+
+function buildLocalInboxReportResponse(storeObj, vipStore, ownIdols = "") {
+  const ownSet = new Set(
+    String(ownIdols || "")
+      .replace(/[\n\s]+/g, ",")
+      .split(",")
+      .map((s) => s.trim().replace(/^@+/, "").toLowerCase())
+      .filter(Boolean)
+  );
+  const stageCounts = {
+    sent_no_reply: 0,
+    replied_waiting: 0,
+    need_reply: 0,
+    chatting: 0,
+    close_bond: 0,
+    dm_locked: 0,
+    new_unclassified: 0
+  };
+  const stageCoins = { ...stageCounts };
+  const tierCounts = {
+    khach_cung: 0,
+    than_thiet: 0,
+    tiem_nang: 0,
+    lanh_im: 0
+  };
+  const tierCoins = { ...tierCounts };
+  const items = [];
+  let needReplyTotal = 0;
+  let giftedCount = 0;
+  let totalCoins = 0;
+  let enteredLiveCount = 0;
+  let enteredOwnLiveCount = 0;
+
+  for (const raw of Object.values(storeObj || {})) {
+    if (!raw || typeof raw !== "object") continue;
+    const uname = String(raw.username || "").replace(/^@+/, "").toLowerCase();
+    const vipKey = uname ? `tiktok:@${uname}` : "";
+    const vip = vipKey && vipStore ? vipStore[vipKey] : null;
+    const rawCoins = Math.max(0, Number(raw.manual_coins ?? 0) || 0);
+    const manualLive = Math.max(0, Number(raw.manual_entered_live ?? 0) || 0);
+    const coins = rawCoins;
+    const enteredLive = manualLive > 0 || coins > 0;
+    const enteredOwnLive = manualLive >= 2;
+    const idolsStr = String(raw.idols || vip?.idols || "");
+    const needReply = String(raw.last_sender || "") === "them" && Number(raw.their_msg_count || 0) > 0;
+    const stKey = stageCounts[raw.stage] !== undefined ? raw.stage : classifyInboxStageLocal(raw);
+    const baseItem = {
+      ...raw,
+      stage: stKey,
+      username: uname,
+      gifter_level: raw.gifter_level ?? vip?.lv ?? null,
+      detected_country: raw.detected_country || vip?.cc || "",
+      manual_entered_live: coins > 0 && manualLive === 0 ? 1 : manualLive,
+      manual_coins: coins,
+      total_coins: coins,
+      coins_after_contact: coins,
+      est_usd: Math.round(coins * 0.005 * 100) / 100,
+      biggest_gift: raw.biggest_gift || "",
+      gifts_summary: raw.gifts_summary || "",
+      idols: idolsStr,
+      entered_live: enteredLive,
+      entered_own_live: enteredOwnLive,
+      need_reply: needReply,
+      matched_db: Boolean(raw.matched_db || vip)
+    };
+    const careMetrics = computeInboxCareMetricsLocal(baseItem);
+    const enriched = { ...baseItem, ...careMetrics };
+    stageCounts[stKey]++;
+    stageCoins[stKey] += coins;
+    tierCounts[enriched.customer_tier] = (tierCounts[enriched.customer_tier] || 0) + 1;
+    tierCoins[enriched.customer_tier] = (tierCoins[enriched.customer_tier] || 0) + coins;
+    if (needReply) needReplyTotal++;
+    if (enteredLive) enteredLiveCount++;
+    if (enteredOwnLive) enteredOwnLiveCount++;
+    if (coins > 0) {
+      giftedCount++;
+      totalCoins += coins;
+    }
+    items.push(enriched);
+  }
+  // Auto-clean polluted duplicate nicknames (e.g. left-sidebar pinned name repeated across >= 4 distinct @usernames)
+  const nickUsersMap = new Map();
+  for (const it of items) {
+    const nLow = String(it.nickname || "").trim().toLowerCase();
+    const uLow = String(it.username || "").trim().toLowerCase();
+    if (!nLow || !uLow) continue;
+    if (!nickUsersMap.has(nLow)) nickUsersMap.set(nLow, new Set());
+    nickUsersMap.get(nLow).add(uLow);
+  }
+  const pollutedNicks = new Set();
+  for (const [nLow, uSet] of nickUsersMap.entries()) {
+    if (uSet.size >= 4) pollutedNicks.add(nLow);
+  }
+  if (pollutedNicks.size) {
+    for (const it of items) {
+      const nLow = String(it.nickname || "").trim().toLowerCase();
+      const uLow = String(it.username || "").trim().toLowerCase();
+      if (nLow && pollutedNicks.has(nLow)) {
+        const tokens = nLow.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter((t) => t.length >= 3);
+        const matchesUser = uLow && tokens.some((t) => uLow.includes(t));
+        if (!matchesUser) {
+          const vipHit = uLow && vipStore ? vipStore[`tiktok:@${uLow}`] : null;
+          it.nickname = vipHit?.n && String(vipHit.n).toLowerCase() !== nLow ? vipHit.n : "";
+        }
+      }
+    }
+  }
+
+  items.sort((a, b) => (Number(b.total_coins) || 0) - (Number(a.total_coins) || 0) || String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+  return {
+    ok: true,
+    total: items.length,
+    summary: {
+      total_scanned: items.length,
+      total_messaged: items.filter((x) => Number(x.my_msg_count || 0) > 0).length,
+      need_reply_total: needReplyTotal,
+      entered_live_count: enteredLiveCount,
+      entered_own_live_count: enteredOwnLiveCount,
+      gifted_count: giftedCount,
+      total_coins: totalCoins,
+      total_est_usd: Math.round(totalCoins * 0.005 * 100) / 100,
+      total_coins_after_contact: items.reduce((acc, x) => acc + (Number(x.coins_after_contact) || 0), 0),
+      stage_counts: stageCounts,
+      stage_coins: stageCoins,
+      tier_counts: tierCounts,
+      tier_coins: tierCoins
+    },
+    items
+  };
+}
+
+const INBOX_REPORT_RESET_TOKEN = "reset_20261220_manual_live_v1";
+const INBOX_REPORT_STAGE_FIX_TOKEN = "fix_noseen_needreply_20261221";
+
+async function ensureCleanInboxResetLocal() {
+  const data = await new Promise((resolve) => {
+    chrome.storage.local.get(
+      { [INBOX_REPORT_KEY]: {}, [INBOX_REPORT_META_KEY]: {} },
+      resolve
+    );
+  });
+  const meta = data?.[INBOX_REPORT_META_KEY] || {};
+  if (meta.resetToken !== INBOX_REPORT_RESET_TOKEN) {
+    const nextMeta = {
+      ...meta,
+      resetToken: INBOX_REPORT_RESET_TOKEN,
+      stageFixToken: INBOX_REPORT_STAGE_FIX_TOKEN,
+      lastResetAt: new Date().toISOString()
+    };
+    await new Promise((resolve) => {
+      chrome.storage.local.set(
+        { [INBOX_REPORT_KEY]: {}, [INBOX_REPORT_META_KEY]: nextMeta },
+        resolve
+      );
+    });
+    return true;
+  }
+  // Heal stale false-need_reply rows created before unread-detection fix (preserving all manual coins/notes/stages!)
+  if (meta.stageFixToken !== INBOX_REPORT_STAGE_FIX_TOKEN) {
+    const store = { ...(data?.[INBOX_REPORT_KEY] || {}) };
+    let mutated = false;
+    for (const [k, row] of Object.entries(store)) {
+      if (!row || typeof row !== "object") continue;
+      if (
+        !row.stage_manual &&
+        !row.is_unread_verified &&
+        Number(row.turn_count || 0) === 0 &&
+        Number(row.my_msg_count || 0) === 0 &&
+        Number(row.their_msg_count || 0) === 1 &&
+        row.stage === "need_reply"
+      ) {
+        const nextRow = { ...row, their_msg_count: 0, last_sender: "" };
+        nextRow.stage = classifyInboxStageLocal(nextRow);
+        store[k] = nextRow;
+        mutated = true;
+      }
+    }
+    const nextMeta = { ...meta, stageFixToken: INBOX_REPORT_STAGE_FIX_TOKEN };
+    await new Promise((resolve) => {
+      chrome.storage.local.set(
+        mutated ? { [INBOX_REPORT_KEY]: store, [INBOX_REPORT_META_KEY]: nextMeta } : { [INBOX_REPORT_META_KEY]: nextMeta },
+        resolve
+      );
+    });
+    return mutated;
+  }
+  return false;
+}
+
+async function handleInboxReportGet(ownIdols = "") {
+  await ensureCleanInboxResetLocal();
+  return new Promise((resolve) => {
+    chrome.storage.local.get(
+      { [INBOX_REPORT_KEY]: {}, [VIP_DOSSIERS_KEY]: {}, [INBOX_REPORT_META_KEY]: {} },
+      (data) => {
+        const meta = data?.[INBOX_REPORT_META_KEY] || {};
+        const useOwn = ownIdols || meta.ownIdols || "";
+        const res = buildLocalInboxReportResponse(
+          data?.[INBOX_REPORT_KEY] || {},
+          data?.[VIP_DOSSIERS_KEY] || {},
+          useOwn
+        );
+        resolve({ ...res, meta });
+      }
+    );
+  });
+}
+
+async function handleInboxReportSync(payload) {
+  await ensureCleanInboxResetLocal();
+  const incoming = Array.isArray(payload?.items) ? payload.items : [];
+  const ownIdols = String(payload?.ownIdols || "").trim();
+  const syncCrm = payload?.syncCrm !== false;
+  const nowIso = new Date().toISOString();
+
+  // 1. Merge into local storage first so data is never lost even if Studio is closed
+  const storageData = await new Promise((resolve) => {
+    chrome.storage.local.get(
+      { [INBOX_REPORT_KEY]: {}, [VIP_DOSSIERS_KEY]: {}, [INBOX_REPORT_META_KEY]: {} },
+      resolve
+    );
+  });
+  const store = { ...(storageData?.[INBOX_REPORT_KEY] || {}) };
+  const vipStore = storageData?.[VIP_DOSSIERS_KEY] || {};
+  const meta = {
+    ...(storageData?.[INBOX_REPORT_META_KEY] || {}),
+    ownIdols: ownIdols || storageData?.[INBOX_REPORT_META_KEY]?.ownIdols || "",
+    lastSyncedAt: nowIso
+  };
+
+  // Build unique nickname -> user_key map so No-Seen sidebar scans (which may lack @username) merge into existing rows
+  const nickToKey = new Map();
+  for (const [existingKey, existingObj] of Object.entries(store)) {
+    const nLow = String(existingObj?.nickname || "").trim().toLowerCase();
+    if (!nLow || nLow.length < 2) continue;
+    if (!nickToKey.has(nLow)) nickToKey.set(nLow, existingKey);
+    else if (nickToKey.get(nLow) !== existingKey) nickToKey.set(nLow, null);
+  }
+  for (const [vipKey, vipObj] of Object.entries(vipStore || {})) {
+    const nLow = String(vipObj?.n || vipObj?.nickname || "").trim().toLowerCase();
+    if (!nLow || nLow.length < 2) continue;
+    if (!nickToKey.has(nLow)) nickToKey.set(nLow, vipKey);
+  }
+
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== "object") continue;
+    const platform = String(raw.platform || "tiktok").toLowerCase();
+    let cleanU = String(raw.username || raw.u || "").trim().replace(/^@+/, "").toLowerCase();
+    const nick = String(raw.nickname || raw.n || "").trim();
+    const resolvedByNick = !cleanU && nick ? nickToKey.get(nick.toLowerCase()) : "";
+    if (!cleanU && resolvedByNick && resolvedByNick.startsWith(`${platform}:@`)) {
+      cleanU = resolvedByNick.slice(`${platform}:@`.length);
+    }
+    const key =
+      (cleanU ? `${platform}:@${cleanU}` : "") ||
+      resolvedByNick ||
+      String(raw.user_key || "").trim() ||
+      (nick ? `${platform}:nick:${nick.toLowerCase().slice(0, 60)}` : "");
+    if (!key) continue;
+    const existing = store[key] || {};
+    const firstT = pickBoundaryTimeLocal(raw.first_message_time, existing.first_message_time, true);
+    const lastT = pickBoundaryTimeLocal(raw.last_message_time, existing.last_message_time, false);
+    const mergedDates = mergeMessageDatesLocal(raw.message_dates, firstT, lastT, existing.message_dates);
+    const hasManualOverride = Boolean(raw.manual_live_override) || ("manual_entered_live" in raw) || ("manual_coins" in raw);
+    const nextManualCoins = hasManualOverride
+      ? Math.max(0, Number(raw.manual_coins ?? raw.total_coins ?? 0) || 0)
+      : Math.max(0, Number(existing.manual_coins ?? 0) || 0);
+    let nextManualLive = hasManualOverride
+      ? Math.max(0, Number(raw.manual_entered_live ?? (raw.entered_own_live ? 2 : raw.entered_live ? 1 : 0)) || 0)
+      : Math.max(0, Number(existing.manual_entered_live ?? 0) || 0);
+    if (nextManualCoins > 0 && nextManualLive === 0) nextManualLive = 1;
+    const allowPassiveOverwrite =
+      Boolean(raw.passive_sidebar_scan) &&
+      Number(existing.turn_count || 0) === 0 &&
+      Number(existing.my_msg_count || 0) + Number(existing.their_msg_count || 0) <= 1;
+    const merged = {
+      ...existing,
+      ...raw,
+      user_key: key,
+      platform,
+      username: cleanU || existing.username || "",
+      nickname: nick || existing.nickname || "",
+      profile_url: raw.profile_url || existing.profile_url || (cleanU && platform === "tiktok" ? `https://www.tiktok.com/@${cleanU}` : ""),
+      my_msg_count: allowPassiveOverwrite
+        ? Number(raw.my_msg_count || 0)
+        : Math.max(Number(raw.my_msg_count || 0), Number(existing.my_msg_count || 0)),
+      their_msg_count: allowPassiveOverwrite
+        ? Number(raw.their_msg_count || 0)
+        : Math.max(Number(raw.their_msg_count || 0), Number(existing.their_msg_count || 0)),
+      turn_count: Math.max(Number(raw.turn_count || 0), Number(existing.turn_count || 0)),
+      last_sender: allowPassiveOverwrite ? String(raw.last_sender || "") : (raw.last_sender || existing.last_sender || ""),
+      manual_entered_live: nextManualLive,
+      manual_coins: nextManualCoins,
+      first_message_time: firstT,
+      last_message_time: lastT,
+      message_dates: mergedDates,
+      chat_days_count: Math.max(mergedDates.length, Number(raw.chat_days_count || 0), Number(existing.chat_days_count || 0)),
+      updated_at: nowIso,
+      scanned_at: raw.scanned_at || nowIso
+    };
+    if (existing.stage_manual) {
+      merged.stage = existing.stage;
+      merged.stage_manual = 1;
+    } else if (!raw.stage_manual) {
+      merged.stage = classifyInboxStageLocal(merged);
+      merged.stage_manual = 0;
+    }
+    store[key] = merged;
+  }
+
+  // Cap local store size
+  const entries = Object.entries(store);
+  let finalStore = store;
+  if (entries.length > MAX_INBOX_REPORT_ITEMS) {
+    entries.sort((a, b) => String(a[1]?.updated_at || "").localeCompare(String(b[1]?.updated_at || "")));
+    finalStore = Object.fromEntries(entries.slice(-MAX_INBOX_REPORT_ITEMS));
+  }
+
+  await new Promise((resolve) => {
+    chrome.storage.local.set(
+      { [INBOX_REPORT_KEY]: finalStore, [INBOX_REPORT_META_KEY]: meta },
+      resolve
+    );
+  });
+
+async function discoverStudioTabIds() {
+  await ensureStudioTabsLoaded();
+  try {
+    if (chrome.tabs?.query) {
+      const tabs = await chrome.tabs.query({
+        url: ["http://localhost/*", "http://127.0.0.1/*", "https://*.trycloudflare.com/*"]
+      });
+      let changed = false;
+      for (const t of tabs || []) {
+        if (typeof t?.id === "number" && t.id > 0 && !studioTabIds.has(t.id)) {
+          studioTabIds.add(t.id);
+          changed = true;
+        }
+      }
+      if (changed) persistStudioTabs();
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(studioTabIds);
+}
+
+async function tryDirectStudioSync(syncItems, ownIdols, syncCrm) {
+  const bases = ["http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1:3000", "http://localhost:3000"];
+  for (const base of bases) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 3200);
+      const res = await fetch(`${base}/api/inbox-report/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ items: syncItems, own_idols: ownIdols, sync_crm: syncCrm }),
+        signal: ctrl.signal
+      });
+      clearTimeout(t);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data && data.ok && Array.isArray(data.items)) {
+        return data;
+      }
+    } catch {
+      // try next base URL
+    }
+  }
+  return null;
+}
+
+  // 2. Relay to open TikTok Studio tab (auto-discovered!) OR direct fetch to local backend to auto-fill coins/gifts/live!
+  const candidateTabIds = await discoverStudioTabIds();
+  let studioRes = null;
+  let pruned = false;
+  const syncItems = incoming.length ? incoming : Object.values(finalStore);
+  for (const tabId of candidateTabIds) {
+    try {
+      const resp = await chrome.tabs.sendMessage(tabId, {
+        type: "SYNC_INBOX_REPORT",
+        items: syncItems,
+        ownIdols: meta.ownIdols,
+        syncCrm
+      });
+      if (resp && resp.ok && Array.isArray(resp.items)) {
+        studioRes = resp;
+        break;
+      }
+    } catch {
+      studioTabIds.delete(tabId);
+      pruned = true;
+    }
+  }
+  if (pruned) persistStudioTabs();
+
+  // Fallback: direct authenticated fetch to localhost:8000 / 3000 when Studio tab wasn't open or reloaded
+  if (!studioRes) {
+    studioRes = await tryDirectStudioSync(syncItems, meta.ownIdols, syncCrm);
+  }
+
+  if (studioRes && studioRes.ok) {
+    const mergedFromStudio = { ...finalStore };
+    for (const stItem of studioRes.items || []) {
+      if (stItem?.user_key) {
+        mergedFromStudio[stItem.user_key] = stItem;
+      }
+    }
+    await new Promise((resolve) => {
+      chrome.storage.local.set(
+        {
+          [INBOX_REPORT_KEY]: mergedFromStudio,
+          [INBOX_REPORT_META_KEY]: { ...meta, studioMatchedAt: nowIso }
+        },
+        resolve
+      );
+    });
+    return {
+      ...studioRes,
+      studioConnected: true,
+      meta: { ...meta, studioMatchedAt: nowIso }
+    };
+  }
+
+  const localResp = buildLocalInboxReportResponse(finalStore, vipStore, meta.ownIdols);
+  return {
+    ...localResp,
+    studioConnected: false,
+    meta
+  };
+}
+
+async function handleInboxReportUpdateItem(payload) {
+  const userKey = String(payload?.user_key || "").trim();
+  if (!userKey) return { ok: false, error: "Thiếu user_key" };
+  const data = await new Promise((resolve) => {
+    chrome.storage.local.get({ [INBOX_REPORT_KEY]: {} }, resolve);
+  });
+  const store = { ...(data?.[INBOX_REPORT_KEY] || {}) };
+  if (!store[userKey]) return { ok: false, error: "Không tìm thấy hội thoại." };
+  const cur = { ...store[userKey], updated_at: new Date().toISOString() };
+  if (typeof payload.stage === "string") {
+    if (payload.stage === "auto") {
+      cur.stage_manual = 0;
+      cur.stage = classifyInboxStageLocal(cur);
+    } else {
+      cur.stage = payload.stage;
+      cur.stage_manual = 1;
+    }
+  }
+  if (typeof payload.note === "string") {
+    cur.note = payload.note.trim();
+  }
+  if (typeof payload.manual_coins === "number") {
+    cur.manual_coins = Math.max(0, Math.round(payload.manual_coins));
+    cur.total_coins = cur.manual_coins;
+    if (cur.manual_coins > 0 && typeof payload.manual_entered_live !== "number" && !cur.manual_entered_live) {
+      cur.manual_entered_live = 1;
+    }
+  }
+  if (typeof payload.manual_entered_live === "number") {
+    cur.manual_entered_live = Math.max(0, Math.round(payload.manual_entered_live));
+    cur.entered_live = cur.manual_entered_live > 0;
+    cur.entered_own_live = cur.manual_entered_live >= 2;
+  }
+  store[userKey] = cur;
+  await new Promise((resolve) => chrome.storage.local.set({ [INBOX_REPORT_KEY]: store }, resolve));
+
+  await ensureStudioTabsLoaded();
+  let pruned = false;
+  for (const tabId of Array.from(studioTabIds)) {
+    try {
+      await chrome.tabs.sendMessage(tabId, {
+        type: "UPDATE_INBOX_REPORT_ITEM",
+        payload: {
+          user_key: userKey,
+          stage: payload.stage,
+          note: payload.note,
+          manual_entered_live: payload.manual_entered_live,
+          manual_coins: payload.manual_coins
+        }
+      });
+    } catch {
+      studioTabIds.delete(tabId);
+      pruned = true;
+    }
+  }
+  if (pruned) persistStudioTabs();
+  return { ok: true, item: cur };
+}
+
+async function handleInboxReportScoreBond(transcript, username = "") {
+  const cfg = await getAllConfig();
+  if (!hasAnyAiKey(cfg)) {
+    return { ok: false, error: "Chưa có AI Key." };
+  }
+  const cleanText = String(transcript || "").trim().slice(0, 1800);
+  if (!cleanText) return { ok: false, error: "Hội thoại trống." };
+  const prompt =
+    `Analyze this TikTok DM conversation between [Me] (our host/team) and [Them] (@${username || "customer"}).\n` +
+    `Score how warm/close/trusting the relationship is from 0 to 100:\n` +
+    `- 0-25: cold / no reply / short polite reply only\n` +
+    `- 26-54: casual small talk / replied once or twice\n` +
+    `- 55-69: active friendly conversation\n` +
+    `- 70-100: warm/close/affectionate bond (personal sharing, flirting, promised to visit LIVE, shared IG/TG/WA, regular supporter)\n` +
+    `Return strict JSON: {"score": 0, "reason": "lý do ngắn gọn tối đa 10 từ tiếng Việt"}\n\n` +
+    `Chat:\n${cleanText}`;
+  try {
+    const { json } = await callActiveAiJson(prompt, cfg, 0.2, { compact: true });
+    const score = Math.max(0, Math.min(100, Math.round(Number(json?.score) || 0)));
+    const reason = String(json?.reason || "").trim().slice(0, 120);
+    return { ok: true, score, reason };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
 async function handleTestGemini(apiKey, model) {
   const cleanKey = String(apiKey || "").trim();
   if (!cleanKey) {
@@ -2845,6 +3584,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "STUDIO_INGEST_RADAR") {
     handleStudioIngestRadar(msg.rooms, msg.rawText)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "INBOX_REPORT_SYNC") {
+    handleInboxReportSync(msg.payload || msg)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "INBOX_REPORT_GET") {
+    handleInboxReportGet(msg.ownIdols || "")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "INBOX_REPORT_UPDATE_ITEM") {
+    handleInboxReportUpdateItem(msg.payload || msg)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "INBOX_REPORT_CLEAR") {
+    chrome.storage.local.set(
+      {
+        [INBOX_REPORT_KEY]: {},
+        [INBOX_REPORT_META_KEY]: { resetToken: INBOX_REPORT_RESET_TOKEN, lastResetAt: new Date().toISOString() }
+      },
+      async () => {
+        try {
+          const tabIds = await discoverStudioTabIds();
+          for (const tabId of tabIds) {
+            chrome.tabs.sendMessage(tabId, { type: "CLEAR_INBOX_REPORT" }).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+        sendResponse({ ok: true });
+      }
+    );
+    return true;
+  }
+
+  if (msg.type === "INBOX_REPORT_SCORE_BOND") {
+    handleInboxReportScoreBond(msg.transcript, msg.username)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;

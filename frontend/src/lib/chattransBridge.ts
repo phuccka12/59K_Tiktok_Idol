@@ -119,6 +119,70 @@ export function installChatTransStudioListener(onSynced?: () => void): () => voi
       }
       return;
     }
+    if (data.type === "SYNC_INBOX_REPORT") {
+      const requestId = data.requestId;
+      const items = Array.isArray(data.items) ? data.items : [];
+      const ownIdols = typeof data.ownIdols === "string" ? data.ownIdols : "";
+      const syncCrm = data.syncCrm !== false;
+      try {
+        const res = await apiFetch<Record<string, unknown>>("/api/inbox-report/sync", {
+          method: "POST",
+          body: JSON.stringify({ items, own_idols: ownIdols, sync_crm: syncCrm }),
+        });
+        window.dispatchEvent(new CustomEvent("tt-studio-inbox-report-updated"));
+        window.dispatchEvent(new CustomEvent("tt-studio-crm-updated"));
+        window.postMessage(
+          {
+            source: "OLYMPIC_TIKTOK_STUDIO",
+            type: "SYNC_INBOX_REPORT_RESULT",
+            requestId,
+            result: res,
+          },
+          "*"
+        );
+      } catch (err) {
+        window.postMessage(
+          {
+            source: "OLYMPIC_TIKTOK_STUDIO",
+            type: "SYNC_INBOX_REPORT_RESULT",
+            requestId,
+            result: { ok: false, error: err instanceof Error ? err.message : "Sync failed" },
+          },
+          "*"
+        );
+      }
+      return;
+    }
+    if (data.type === "UPDATE_INBOX_REPORT_ITEM") {
+      const p = data.payload || {};
+      const userKey = String(p.user_key || "").trim();
+      if (!userKey) return;
+      try {
+        const body: Record<string, unknown> = {};
+        if (typeof p.stage === "string") body.stage = p.stage;
+        if (typeof p.note === "string") body.note = p.note;
+        if (typeof p.manual_entered_live === "number") body.manual_entered_live = p.manual_entered_live;
+        if (typeof p.manual_coins === "number") body.manual_coins = p.manual_coins;
+        await apiFetch(`/api/inbox-report/${encodeURIComponent(userKey)}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        });
+        window.dispatchEvent(new CustomEvent("tt-studio-inbox-report-updated"));
+        window.dispatchEvent(new CustomEvent("tt-studio-crm-updated"));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (data.type === "CLEAR_INBOX_REPORT") {
+      try {
+        await apiFetch("/api/inbox-report", { method: "DELETE" });
+        window.dispatchEvent(new CustomEvent("tt-studio-inbox-report-updated"));
+      } catch {
+        // ignore
+      }
+      return;
+    }
     if (data.type !== "APPLY_CRM_UPDATE") {
       return;
     }

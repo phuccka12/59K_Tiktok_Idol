@@ -1352,3 +1352,282 @@ def test_gift_effects_seed_and_alpha_normalization() -> None:
     assert norm["aFrame"] == [720, 0, 720, 1280]
     assert norm["has_audio"] is True
 
+
+def test_inbox_report_classification_matching_and_routes(tmp_path: Path, monkeypatch) -> None:
+    db_path = tmp_path / "inbox_report_test.db"
+    st = ProfileStorage(db_path)
+    try:
+        # Prepare a whale who gifted BEFORE and AFTER being contacted in our own room
+        st.upsert(
+            UserProfile(
+                user_id="rep_w1",
+                username="boss_whale",
+                nickname="Boss Whale",
+                gifter_level=35,
+                nationality_status="foreign_confirmed",
+                detected_country="US",
+                idol_username="my_team_idol",
+                last_seen_at="2026-12-20T18:00:00+07:00",
+            )
+        )
+        st.record_gift(
+            user_id="rep_w1",
+            username="boss_whale",
+            nickname="Boss Whale",
+            profile_url="https://www.tiktok.com/@boss_whale",
+            gifter_level=35,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            idol_username="other_idol",
+            gift_id=1,
+            gift_name="Galaxy",
+            repeat_count=1,
+            unit_coins=1000,
+            total_coins=1000,
+            sent_at="2026-12-18T10:00:00+07:00",
+        )
+        st.update_crm(
+            "rep_w1",
+            contacted=True,
+            note="Initial hi",
+            actor="admin",
+            username="boss_whale",
+            nickname="Boss Whale",
+        )
+        # Force contacted_at to 2026-12-19 so the second gift counts as AFTER contact
+        st._conn.execute(
+            "UPDATE crm_contacts SET contacted_at = ? WHERE user_id = ?",
+            ("2026-12-19T09:00:00+07:00", "rep_w1"),
+        )
+        st.record_gift(
+            user_id="rep_w1",
+            username="boss_whale",
+            nickname="Boss Whale",
+            profile_url="https://www.tiktok.com/@boss_whale",
+            gifter_level=35,
+            nationality_status="foreign_confirmed",
+            detected_country="US",
+            idol_username="my_team_idol",
+            gift_id=2,
+            gift_name="Lion",
+            repeat_count=1,
+            unit_coins=5000,
+            total_coins=5000,
+            sent_at="2026-12-20T15:00:00+07:00",
+        )
+
+        # Classification checks
+        assert st.classify_inbox_stage(my_msg_count=1, their_msg_count=0, last_sender="me") == "sent_no_reply"
+        assert st.classify_inbox_stage(my_msg_count=2, their_msg_count=1, turn_count=2, last_sender="me") == "replied_waiting"
+        assert st.classify_inbox_stage(my_msg_count=1, their_msg_count=1, turn_count=1, last_sender="them") == "need_reply"
+        assert st.classify_inbox_stage(my_msg_count=2, their_msg_count=2, turn_count=3, last_sender="them") == "chatting"
+        assert st.classify_inbox_stage(my_msg_count=5, their_msg_count=4, turn_count=7, last_sender="me") == "close_bond"
+        assert st.classify_inbox_stage(my_msg_count=1, their_msg_count=0, dm_locked=True) == "dm_locked"
+
+        saved = st.save_inbox_reports_batch(
+            [
+                {
+                    "platform": "tiktok",
+                    "username": "boss_whale",
+                    "nickname": "Boss Whale",
+                    "my_msg_count": 5,
+                    "their_msg_count": 4,
+                    "turn_count": 7,
+                    "last_sender": "me",
+                    "last_message": "See you on LIVE tonight!",
+                    "first_message_time": "2026-12-18T11:00:00",
+                    "last_message_time": "2026-12-20T20:15:00",
+                    "message_dates": ["2026-12-18", "2026-12-19", "2026-12-20"],
+                    "chat_days_count": 3,
+                },
+                {
+                    "platform": "tiktok",
+                    "username": "chatty_friend",
+                    "nickname": "Chatty",
+                    "my_msg_count": 8,
+                    "their_msg_count": 8,
+                    "turn_count": 8,
+                    "last_sender": "them",
+                    "last_message": "What time is your live?",
+                    "first_message_time": "2026-12-19T14:00:00",
+                    "last_message_time": "2026-12-20T19:00:00",
+                    "message_dates": ["2026-12-19", "2026-12-20"],
+                    "chat_days_count": 2,
+                },
+                {
+                    "platform": "tiktok",
+                    "username": "silent_user",
+                    "nickname": "Silent",
+                    "my_msg_count": 1,
+                    "their_msg_count": 0,
+                    "turn_count": 0,
+                    "last_sender": "me",
+                    "last_message": "Hi!",
+                },
+                {
+                    "platform": "tiktok",
+                    "username": "locked_user",
+                    "nickname": "Locked",
+                    "my_msg_count": 0,
+                    "their_msg_count": 0,
+                    "turn_count": 0,
+                    "dm_locked": True,
+                },
+            ],
+            actor="tester",
+            own_idols="@my_team_idol",
+        )
+        assert saved["saved"] == 4
+        assert saved["summary"]["total_scanned"] == 4
+        assert saved["summary"]["total_messaged"] == 3
+        # Live attendance & live coins start at 0 until manually entered (not auto-filled from external DB)
+        assert saved["summary"]["entered_live_count"] == 0
+        assert saved["summary"]["total_coins"] == 0
+
+        # Manually mark live attendance & live coins on boss_whale via update_inbox_report_item
+        assert st.update_inbox_report_item(
+            "tiktok:@boss_whale",
+            manual_entered_live=2,
+            manual_coins=6000,
+        ) is True
+        after_manual = st.fetch_inbox_report(own_idols="@my_team_idol")
+        assert after_manual["summary"]["entered_live_count"] == 1
+        assert after_manual["summary"]["entered_own_live_count"] == 1
+        assert after_manual["summary"]["gifted_count"] == 1
+        assert after_manual["summary"]["total_coins"] == 6000
+        assert after_manual["summary"]["total_coins_after_contact"] == 6000
+        assert after_manual["summary"]["stage_counts"]["close_bond"] == 2
+        assert after_manual["summary"]["stage_counts"]["sent_no_reply"] == 1
+        assert after_manual["summary"]["stage_counts"]["dm_locked"] == 1
+        assert after_manual["summary"]["tier_counts"]["khach_cung"] == 1
+        assert after_manual["summary"]["tier_counts"]["than_thiet"] == 1
+
+        # Manual stage override must persist across re-scans
+        assert st.update_inbox_report_item("tiktok:@silent_user", stage="chatting", note="Follow up IG") is True
+        rescan = st.save_inbox_reports_batch(
+            [
+                {
+                    "platform": "tiktok",
+                    "username": "silent_user",
+                    "my_msg_count": 1,
+                    "their_msg_count": 0,
+                    "last_sender": "me",
+                }
+            ],
+            actor="tester",
+        )
+        by_key = {it["user_key"]: it for it in rescan["items"]}
+        assert by_key["tiktok:@silent_user"]["stage"] == "chatting"
+        assert by_key["tiktok:@silent_user"]["note"] == "Follow up IG"
+
+        # Passive No-Seen sidebar scan with nickname-only should merge into existing user_key and preserve deep counts
+        noseen_res = st.save_inbox_reports_batch(
+            [
+                {
+                    "platform": "tiktok",
+                    "username": "",
+                    "nickname": "Chatty",
+                    "my_msg_count": 0,
+                    "their_msg_count": 1,
+                    "last_sender": "them",
+                    "last_message": "Ping from sidebar without seen",
+                    "last_message_time": "2026-12-20T23:30:00",
+                }
+            ],
+            actor="noseen",
+        )
+        assert noseen_res["summary"]["total_scanned"] == 4
+        chatty_merged = next(x for x in noseen_res["items"] if x["user_key"] == "tiktok:@chatty_friend")
+        assert chatty_merged["my_msg_count"] == 8
+        assert chatty_merged["their_msg_count"] == 8
+        assert chatty_merged["last_message"] == "Ping from sidebar without seen"
+    finally:
+        st.close()
+
+    # Smoke test FastAPI routes
+    client, web_app = _login_as_test_admin(tmp_path, monkeypatch)
+    monkeypatch.setattr(web_app, "_open_storage", lambda: ProfileStorage(db_path))
+
+    r_get = client.get("/api/inbox-report?own_idols=my_team_idol")
+    assert r_get.status_code == 200
+    assert r_get.json()["summary"]["total_coins"] == 6000
+
+    r_sync = client.post(
+        "/api/inbox-report/sync",
+        json={
+            "own_idols": "my_team_idol",
+            "items": [
+                {
+                    "platform": "tiktok",
+                    "username": "waiting_guy",
+                    "my_msg_count": 2,
+                    "their_msg_count": 1,
+                    "turn_count": 2,
+                    "last_sender": "me",
+                    "last_message": "Are you free tonight?",
+                }
+            ],
+        },
+    )
+    assert r_sync.status_code == 200
+    assert r_sync.json()["summary"]["stage_counts"]["replied_waiting"] == 1
+
+    r_patch = client.patch(
+        "/api/inbox-report/tiktok:@waiting_guy",
+        json={"stage": "close_bond", "note": "Very warm", "manual_entered_live": 1, "manual_coins": 250},
+    )
+    assert r_patch.status_code == 200
+    r_after_patch = client.get("/api/inbox-report?own_idols=my_team_idol")
+    assert r_after_patch.status_code == 200
+    assert r_after_patch.json()["summary"]["entered_live_count"] == 2
+    assert r_after_patch.json()["summary"]["total_coins"] == 6250
+
+    r_csv = client.get("/api/export/inbox-report-csv?own_idols=my_team_idol")
+    assert r_csv.status_code == 200
+    assert "boss_whale" in r_csv.text
+    assert "6000" in r_csv.text
+
+    # Verify new dashboard metrics, customer tiers, Excel .xlsx export, and import endpoint
+    r_dash = client.get("/api/inbox-report?own_idols=my_team_idol&sort_by=hardness")
+    assert r_dash.status_code == 200
+    dash = r_dash.json()
+    assert "funnel" in dash["summary"]
+    assert "bond_distribution" in dash["summary"]
+    assert "tier_counts" in dash["summary"]
+    assert "avg_bond_score" in dash["summary"]
+    assert "daily_stats" in dash["summary"]
+    whale_row = next(it for it in dash["items"] if it["username"] == "boss_whale")
+    assert whale_row["bond_score"] >= 70
+    assert whale_row["care_progress"] >= 85
+    assert whale_row["user_first_seen_at"] != ""
+    assert whale_row["next_action"] != ""
+    assert whale_row["customer_tier"] == "khach_cung"
+    assert whale_row["chat_days_count"] == 3
+    assert whale_row["message_dates"] == ["2026-12-18", "2026-12-19", "2026-12-20"]
+
+    r_cung = client.get("/api/inbox-report?own_idols=my_team_idol&customer_tier=khach_cung")
+    assert r_cung.status_code == 200
+    assert [x["username"] for x in r_cung.json()["items"]] == ["boss_whale"]
+
+    r_heavy = client.get("/api/inbox-report?own_idols=my_team_idol&customer_tier=heavy_chat")
+    assert r_heavy.status_code == 200
+    assert any(x["username"] == "chatty_friend" for x in r_heavy.json()["items"])
+
+    r_xlsx = client.get("/api/export/inbox-report-xlsx?own_idols=my_team_idol")
+    assert r_xlsx.status_code == 200
+    assert r_xlsx.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument")
+
+    import base64
+    b64_xlsx = base64.b64encode(r_xlsx.content).decode("ascii")
+    r_imp = client.post(
+        "/api/inbox-report/import",
+        json={"filename": "report.xlsx", "content_base64": b64_xlsx, "own_idols": "my_team_idol"},
+    )
+    assert r_imp.status_code == 200
+    assert r_imp.json()["imported"] >= 1
+
+    r_del = client.delete("/api/inbox-report")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] >= 4
+    assert client.get("/api/inbox-report").json()["summary"]["total_scanned"] == 0
+

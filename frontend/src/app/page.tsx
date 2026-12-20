@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  BarChart3,
   Bell,
   BellOff,
   CheckCircle2,
@@ -37,6 +38,7 @@ import { UsersTab } from "@/components/UsersTab";
 import { LeadsTab } from "@/components/LeadsTab";
 import { IdolsTab } from "@/components/IdolsTab";
 import { ContactedTab } from "@/components/ContactedTab";
+import { InboxDashboardTab } from "@/components/InboxDashboardTab";
 import { SoloRoomTab } from "@/components/SoloRoomTab";
 import { LiveRadarTab } from "@/components/LiveRadarTab";
 import { ProfileModal } from "@/components/ProfileModal";
@@ -52,7 +54,7 @@ import {
   type GiftFxSettings,
 } from "@/components/TikTokGiftEffectStage";
 
-type NavId = "gifts" | "leads" | "users" | "contacted" | "idols" | "radar" | "solo" | "crawl";
+type NavId = "gifts" | "leads" | "users" | "contacted" | "inbox_report" | "idols" | "radar" | "solo" | "crawl";
 
 interface WhaleToast {
   id: number;
@@ -76,6 +78,10 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
   contacted: {
     title: "Lịch sử Khách Đã Nhắn",
     subtitle: "Theo dõi toàn bộ user/đại gia team đã nhắn để tránh nhắn trùng",
+  },
+  inbox_report: {
+    title: "Dashboard Báo cáo Chăm sóc",
+    subtitle: "Tiến độ chăm sóc, độ thân thiết, mốc giờ bắt user & nhắn tin, tỷ lệ vào live & đập xu",
   },
   idols: {
     title: "Xếp hạng Idol & Top Phòng",
@@ -419,6 +425,7 @@ export default function DashboardPage() {
     { id: "leads", label: "Khách tiềm năng", icon: Gem, badge: tabCounts.leads || null },
     { id: "users", label: "User lọc & CRM", icon: Users, badge: tabCounts.users },
     { id: "contacted", label: "Đã nhắn tin", icon: CheckCircle2, badge: s.crm_contacted_total ?? s.contacted_count },
+    { id: "inbox_report", label: "Báo cáo & Thống kê", icon: BarChart3, badge: "MỚI" },
     { id: "idols", label: "Xếp hạng Idol", icon: Trophy, badge: null },
     {
       id: "radar",
@@ -985,6 +992,12 @@ export default function DashboardPage() {
               onCopy={copyText}
               onNotify={notify}
               onChanged={loadState}
+            />
+          )}
+          {activeNav === "inbox_report" && (
+            <InboxDashboardTab
+              onSelectGifter={setSelectedUserId}
+              onNotify={notify}
             />
           )}
           {activeNav === "idols" && (

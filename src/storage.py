@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timedelta
 import json
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -426,6 +427,7 @@ class ProfileStorage:
             """
         )
         self._ensure_whale_insights_table()
+        self._ensure_inbox_reports_table()
         self._conn.commit()
 
     def _ensure_whale_insights_table(self) -> None:
@@ -439,6 +441,1162 @@ class ProfileStorage:
             )
             """
         )
+
+    def _ensure_inbox_reports_table(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS inbox_reports (
+                user_key TEXT PRIMARY KEY,
+                platform TEXT NOT NULL DEFAULT 'tiktok',
+                user_id TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                nickname TEXT DEFAULT '',
+                profile_url TEXT DEFAULT '',
+                stage TEXT NOT NULL DEFAULT 'new_unclassified',
+                stage_manual INTEGER NOT NULL DEFAULT 0,
+                my_msg_count INTEGER NOT NULL DEFAULT 0,
+                their_msg_count INTEGER NOT NULL DEFAULT 0,
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                last_sender TEXT DEFAULT '',
+                last_message TEXT DEFAULT '',
+                first_message_time TEXT DEFAULT '',
+                last_message_time TEXT DEFAULT '',
+                chat_days_count INTEGER NOT NULL DEFAULT 0,
+                message_dates TEXT DEFAULT '',
+                manual_entered_live INTEGER NOT NULL DEFAULT 0,
+                manual_coins INTEGER NOT NULL DEFAULT 0,
+                dm_locked INTEGER NOT NULL DEFAULT 0,
+                ai_bond_score INTEGER,
+                ai_reason TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                contacted_by TEXT DEFAULT '',
+                scanned_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        existing_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(inbox_reports)").fetchall()
+        }
+        if "first_message_time" not in existing_cols:
+            self._conn.execute("ALTER TABLE inbox_reports ADD COLUMN first_message_time TEXT DEFAULT ''")
+        if "chat_days_count" not in existing_cols:
+            self._conn.execute("ALTER TABLE inbox_reports ADD COLUMN chat_days_count INTEGER NOT NULL DEFAULT 0")
+        if "message_dates" not in existing_cols:
+            self._conn.execute("ALTER TABLE inbox_reports ADD COLUMN message_dates TEXT DEFAULT ''")
+        if "manual_entered_live" not in existing_cols:
+            self._conn.execute("ALTER TABLE inbox_reports ADD COLUMN manual_entered_live INTEGER NOT NULL DEFAULT 0")
+        if "manual_coins" not in existing_cols:
+            self._conn.execute("ALTER TABLE inbox_reports ADD COLUMN manual_coins INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_reports_stage ON inbox_reports(stage, updated_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_reports_username ON inbox_reports(username)"
+        )
+
+    @staticmethod
+    def classify_inbox_stage(
+        my_msg_count: int = 0,
+        their_msg_count: int = 0,
+        turn_count: int = 0,
+        last_sender: str = "",
+        dm_locked: bool = False,
+        ai_bond_score: Optional[int] = None,
+    ) -> str:
+        if dm_locked:
+            return "dm_locked"
+        my_c = max(0, int(my_msg_count or 0))
+        th_c = max(0, int(their_msg_count or 0))
+        turns = max(0, int(turn_count or 0))
+        last_s = str(last_sender or "").strip().lower()
+        if my_c == 0 and th_c == 0 and last_s == "me":
+            return "sent_no_reply"
+        if my_c == 0 and th_c == 0 and last_s == "them":
+            return "need_reply"
+        if my_c >= 4 and th_c >= 4 and turns >= 6:
+            return "close_bond"
+        if ai_bond_score is not None and int(ai_bond_score) >= 70 and th_c >= 2:
+            return "close_bond"
+        if my_c >= 2 and th_c >= 2 and turns >= 3:
+            return "chatting"
+        if th_c > 0 and last_s == "them":
+            return "need_reply"
+        if my_c > 0 and th_c > 0 and last_s == "me":
+            return "replied_waiting"
+        if my_c > 0 and th_c == 0:
+            return "sent_no_reply"
+        if th_c > 0 and my_c == 0:
+            return "need_reply"
+        return "new_unclassified"
+
+    def _parse_own_idols_set(self, own_idols: Optional[str]) -> set[str]:
+        raw = str(own_idols or "").strip()
+        if not raw:
+            return set()
+        out: set[str] = set()
+        for tok in raw.replace("\n", ",").replace(" ", ",").split(","):
+            cleaned = tok.strip().lstrip("@").lower()
+            if "tiktok.com/@" in cleaned:
+                cleaned = cleaned.split("tiktok.com/@", 1)[1].split("/", 1)[0].split("?", 1)[0]
+            if cleaned:
+                out.add(cleaned)
+        return out
+
+    def _build_inbox_lookup_maps(self) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict], dict[str, dict]]:
+        by_uid: dict[str, dict] = {}
+        by_username: dict[str, dict] = {}
+        by_nickname: dict[str, dict] = {}
+
+        def _register(row_dict: dict) -> None:
+            uid = str(row_dict.get("user_id") or "").strip()
+            uname = str(row_dict.get("username") or "").strip().lstrip("@").lower()
+            nick = str(row_dict.get("nickname") or "").strip().lower()
+            if uid and uid not in by_uid:
+                by_uid[uid] = row_dict
+            if uname and uname not in by_username:
+                by_username[uname] = row_dict
+            if nick and len(nick) >= 2 and nick not in by_nickname:
+                by_nickname[nick] = row_dict
+
+        for r in self._conn.execute(
+            """
+            SELECT user_id, username, nickname, profile_url, avatar_url, gifter_level,
+                   nationality_status, detected_country, gender, privacy_status,
+                   contact_in_bio, idol_username, first_seen_at, last_seen_at
+            FROM users
+            ORDER BY last_seen_at DESC
+            """
+        ).fetchall():
+            d = dict(r)
+            d["_source"] = "users"
+            _register(d)
+
+        gp_map: dict[str, dict] = {}
+        for r in self._conn.execute(
+            """
+            SELECT user_id, username, nickname, avatar_url, gifter_level,
+                   nationality_status, detected_country, gender, privacy_status,
+                   contact_in_bio
+            FROM gifter_profiles
+            """
+        ).fetchall():
+            d = dict(r)
+            gp_map[str(d["user_id"])] = d
+            _register(d)
+
+        gift_stats: dict[str, dict] = {}
+        for r in self._conn.execute(
+            """
+            SELECT user_id, username, nickname, avatar_url, gifter_level,
+                   detected_country, idol_username, gift_name, repeat_count,
+                   total_coins, sent_at
+            FROM gifts
+            ORDER BY sent_at DESC
+            """
+        ).fetchall():
+            uid = str(r["user_id"] or "").strip()
+            uname = str(r["username"] or "").strip().lstrip("@").lower()
+            if not uid:
+                continue
+            st = gift_stats.get(uid)
+            coins = int(r["total_coins"] or 0)
+            qty = int(r["repeat_count"] or 1)
+            idol = str(r["idol_username"] or "").strip().lstrip("@").lower()
+            sent_at = str(r["sent_at"] or "")
+            gname = str(r["gift_name"] or "Gift").strip()
+            if st is None:
+                st = {
+                    "user_id": uid,
+                    "username": str(r["username"] or "").strip(),
+                    "nickname": str(r["nickname"] or "").strip(),
+                    "avatar_url": str(r["avatar_url"] or "").strip(),
+                    "gifter_level": r["gifter_level"],
+                    "detected_country": str(r["detected_country"] or "").strip(),
+                    "total_coins": 0,
+                    "total_drops": 0,
+                    "total_qty": 0,
+                    "biggest_gift": "",
+                    "biggest_coins": 0,
+                    "first_gift_at": sent_at,
+                    "last_gift_at": "",
+                    "idols": set(),
+                    "gift_map": {},
+                    "gift_events": [],
+                }
+                gift_stats[uid] = st
+            st["total_coins"] += coins
+            st["total_drops"] += 1
+            st["total_qty"] += qty
+            if sent_at and (not st["first_gift_at"] or sent_at < st["first_gift_at"]):
+                st["first_gift_at"] = sent_at
+            if sent_at > st["last_gift_at"]:
+                st["last_gift_at"] = sent_at
+            if idol:
+                st["idols"].add(idol)
+            if coins >= st["biggest_coins"] and gname:
+                st["biggest_coins"] = coins
+                st["biggest_gift"] = f"{gname} x{qty}"
+            prev_g = st["gift_map"].get(gname, (0, 0))
+            st["gift_map"][gname] = (prev_g[0] + qty, prev_g[1] + coins)
+            st["gift_events"].append((sent_at, coins, idol))
+            if uname and uname not in by_username:
+                by_username[uname] = st
+            if uid not in by_uid:
+                by_uid[uid] = st
+            nick = str(r["nickname"] or "").strip().lower()
+            if nick and len(nick) >= 2 and nick not in by_nickname:
+                by_nickname[nick] = st
+
+        for r in self._conn.execute(
+            """
+            SELECT user_id, username, nickname, avatar_url, gifter_level,
+                   detected_country, idol_username, room_score, updated_at
+            FROM room_supporters
+            ORDER BY updated_at DESC
+            """
+        ).fetchall():
+            uid = str(r["user_id"] or "").strip()
+            uname = str(r["username"] or "").strip().lstrip("@").lower()
+            idol = str(r["idol_username"] or "").strip().lstrip("@").lower()
+            if uid in gift_stats and idol:
+                gift_stats[uid]["idols"].add(idol)
+            d = dict(r)
+            if uid and uid not in by_uid:
+                by_uid[uid] = d
+            if uname and uname not in by_username:
+                by_username[uname] = d
+            nick = str(r["nickname"] or "").strip().lower()
+            if nick and len(nick) >= 2 and nick not in by_nickname:
+                by_nickname[nick] = d
+
+        crm_map: dict[str, dict] = {}
+        for r in self._conn.execute("SELECT * FROM crm_contacts").fetchall():
+            d = dict(r)
+            crm_map[str(d["user_id"])] = d
+            uname = str(d.get("username") or "").strip().lstrip("@").lower()
+            if uname and uname not in by_username:
+                by_username[uname] = d
+            if str(d["user_id"]) not in by_uid:
+                by_uid[str(d["user_id"])] = d
+
+        return by_uid, by_username, by_nickname, {"gift_stats": gift_stats, "gp_map": gp_map, "crm_map": crm_map}
+
+    def save_inbox_reports_batch(
+        self,
+        items: list[dict],
+        actor: str = "extension",
+        own_idols: Optional[str] = None,
+        sync_crm: bool = True,
+    ) -> dict:
+        self._ensure_inbox_reports_table()
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        valid_stages = {
+            "sent_no_reply",
+            "replied_waiting",
+            "need_reply",
+            "chatting",
+            "close_bond",
+            "dm_locked",
+            "new_unclassified",
+        }
+        saved = 0
+        with _PROFILE_WRITE_LOCK:
+            by_uid, by_username, by_nickname, _ = self._build_inbox_lookup_maps()
+            for raw in items or []:
+                if not isinstance(raw, dict):
+                    continue
+                platform = str(raw.get("platform") or "tiktok").strip().lower() or "tiktok"
+                clean_user = str(raw.get("username") or raw.get("u") or "").strip().lstrip("@").lower()
+                nickname = str(raw.get("nickname") or raw.get("n") or "").strip()
+                uid = str(raw.get("user_id") or raw.get("uid") or "").strip()
+
+                if not uid and not clean_user and nickname and len(nickname) >= 2:
+                    nick_rows = self._conn.execute(
+                        "SELECT user_key, user_id, username FROM inbox_reports WHERE LOWER(nickname) = ? LIMIT 2",
+                        (nickname.lower(),),
+                    ).fetchall()
+                    if len(nick_rows) == 1:
+                        uid = str(nick_rows[0]["user_id"] or "").strip()
+                        clean_user = str(nick_rows[0]["username"] or "").strip().lstrip("@").lower()
+                        existing_key_override = str(nick_rows[0]["user_key"] or "").strip()
+                    else:
+                        existing_key_override = ""
+                else:
+                    existing_key_override = ""
+
+                if not uid:
+                    matched = (
+                        by_username.get(clean_user)
+                        if clean_user
+                        else None
+                    ) or (
+                        by_nickname.get(nickname.lower())
+                        if nickname and len(nickname) >= 2
+                        else None
+                    )
+                    if matched:
+                        uid = str(matched.get("user_id") or "").strip()
+                        if not clean_user:
+                            clean_user = str(matched.get("username") or "").strip().lstrip("@").lower()
+
+                if clean_user:
+                    user_key = f"{platform}:@{clean_user}"
+                elif uid:
+                    user_key = f"{platform}:id:{uid}"
+                elif existing_key_override:
+                    user_key = existing_key_override
+                elif nickname:
+                    user_key = f"{platform}:nick:{nickname.lower()[:60]}"
+                else:
+                    continue
+
+                profile_url = str(raw.get("profile_url") or "").strip()
+                if not profile_url and platform == "tiktok" and clean_user:
+                    profile_url = f"https://www.tiktok.com/@{clean_user}"
+
+                my_c = max(0, int(raw.get("my_msg_count") or 0))
+                th_c = max(0, int(raw.get("their_msg_count") or 0))
+                turns = max(0, int(raw.get("turn_count") or 0))
+                last_sender = str(raw.get("last_sender") or "").strip().lower()
+                last_msg = str(raw.get("last_message") or "").strip()[:300]
+                first_time = str(raw.get("first_message_time") or "").strip()[:60]
+                last_time = str(raw.get("last_message_time") or "").strip()[:60]
+                raw_dates = raw.get("message_dates")
+                raw_days_c = max(0, int(raw.get("chat_days_count") or 0))
+                dm_locked = 1 if raw.get("dm_locked") else 0
+                raw_score = raw.get("ai_bond_score")
+                ai_score = int(raw_score) if raw_score is not None and str(raw_score).strip() != "" else None
+                ai_reason = str(raw.get("ai_reason") or "").strip()[:240]
+                note = str(raw.get("note") or "").strip()
+                scanned_at = str(raw.get("scanned_at") or now_iso).strip()
+
+                existing = self._conn.execute(
+                    "SELECT stage, stage_manual, note, contacted_by, user_id, ai_bond_score, ai_reason, first_message_time, last_message_time, chat_days_count, message_dates, manual_entered_live, manual_coins FROM inbox_reports WHERE user_key = ?",
+                    (user_key,),
+                ).fetchone()
+
+                has_manual_live_flag = ("manual_entered_live" in raw) or bool(raw.get("manual_live_override"))
+                has_manual_coins_flag = ("manual_coins" in raw) or bool(raw.get("manual_live_override"))
+                req_manual_coins = max(0, int(raw.get("manual_coins") if "manual_coins" in raw else (raw.get("total_coins") or 0)))
+                req_manual_live = max(0, int(raw.get("manual_entered_live") if "manual_entered_live" in raw else (2 if raw.get("entered_own_live") else (1 if raw.get("entered_live") else 0))))
+                final_manual_coins = req_manual_coins if has_manual_coins_flag else (int(existing["manual_coins"] or 0) if existing else 0)
+                final_manual_live = req_manual_live if has_manual_live_flag else (int(existing["manual_entered_live"] or 0) if existing else 0)
+                if final_manual_coins > 0 and final_manual_live == 0:
+                    final_manual_live = 1
+
+                if existing and existing["stage_manual"]:
+                    stage = str(existing["stage"])
+                    stage_manual = 1
+                else:
+                    req_stage = str(raw.get("stage") or "").strip().lower()
+                    if raw.get("stage_manual") and req_stage in valid_stages:
+                        stage = req_stage
+                        stage_manual = 1
+                    else:
+                        use_score = ai_score if ai_score is not None else (existing["ai_bond_score"] if existing else None)
+                        stage = self.classify_inbox_stage(
+                            my_msg_count=my_c,
+                            their_msg_count=th_c,
+                            turn_count=turns,
+                            last_sender=last_sender,
+                            dm_locked=bool(dm_locked),
+                            ai_bond_score=use_score,
+                        )
+                        stage_manual = 0
+
+                final_uid = uid or (str(existing["user_id"]) if existing else "")
+                final_note = note if note else (str(existing["note"]) if existing else "")
+                final_actor = (str(existing["contacted_by"]) if existing and existing["contacted_by"] else actor)
+                final_ai_score = ai_score if ai_score is not None else (existing["ai_bond_score"] if existing else None)
+                final_ai_reason = ai_reason if ai_reason else (str(existing["ai_reason"]) if existing else "")
+                old_first_t = str(existing["first_message_time"]) if existing else ""
+                old_last_t = str(existing["last_message_time"]) if existing else ""
+                final_first_time = self._pick_boundary_time(first_time, old_first_t, pick_min=True)
+                final_last_time = self._pick_boundary_time(last_time, old_last_t, pick_min=False)
+                merged_dates = self._merge_message_dates(
+                    raw_dates,
+                    final_first_time,
+                    final_last_time,
+                    str(existing["message_dates"] or "") if existing else "",
+                )
+                final_message_dates = ",".join(merged_dates)
+                final_chat_days = max(
+                    len(merged_dates),
+                    raw_days_c,
+                    int(existing["chat_days_count"] or 0) if existing else 0,
+                )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO inbox_reports (
+                        user_key, platform, user_id, username, nickname, profile_url,
+                        stage, stage_manual, my_msg_count, their_msg_count, turn_count,
+                        last_sender, last_message, first_message_time, last_message_time,
+                        chat_days_count, message_dates, manual_entered_live, manual_coins, dm_locked,
+                        ai_bond_score, ai_reason, note, contacted_by, scanned_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_key) DO UPDATE SET
+                        user_id = CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE inbox_reports.user_id END,
+                        username = CASE WHEN excluded.username != '' THEN excluded.username ELSE inbox_reports.username END,
+                        nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE inbox_reports.nickname END,
+                        profile_url = CASE WHEN excluded.profile_url != '' THEN excluded.profile_url ELSE inbox_reports.profile_url END,
+                        stage = excluded.stage,
+                        stage_manual = excluded.stage_manual,
+                        my_msg_count = CASE WHEN inbox_reports.turn_count = 0 AND (inbox_reports.my_msg_count + inbox_reports.their_msg_count) <= 1 AND excluded.turn_count = 0 THEN excluded.my_msg_count ELSE MAX(inbox_reports.my_msg_count, excluded.my_msg_count) END,
+                        their_msg_count = CASE WHEN inbox_reports.turn_count = 0 AND (inbox_reports.my_msg_count + inbox_reports.their_msg_count) <= 1 AND excluded.turn_count = 0 THEN excluded.their_msg_count ELSE MAX(inbox_reports.their_msg_count, excluded.their_msg_count) END,
+                        turn_count = MAX(inbox_reports.turn_count, excluded.turn_count),
+                        last_sender = CASE WHEN inbox_reports.turn_count = 0 AND (inbox_reports.my_msg_count + inbox_reports.their_msg_count) <= 1 AND excluded.turn_count = 0 THEN excluded.last_sender WHEN excluded.last_sender != '' THEN excluded.last_sender ELSE inbox_reports.last_sender END,
+                        last_message = CASE WHEN excluded.last_message != '' THEN excluded.last_message ELSE inbox_reports.last_message END,
+                        first_message_time = CASE WHEN excluded.first_message_time != '' THEN excluded.first_message_time ELSE inbox_reports.first_message_time END,
+                        last_message_time = CASE WHEN excluded.last_message_time != '' THEN excluded.last_message_time ELSE inbox_reports.last_message_time END,
+                        chat_days_count = excluded.chat_days_count,
+                        message_dates = excluded.message_dates,
+                        manual_entered_live = excluded.manual_entered_live,
+                        manual_coins = excluded.manual_coins,
+                        dm_locked = excluded.dm_locked,
+                        ai_bond_score = excluded.ai_bond_score,
+                        ai_reason = excluded.ai_reason,
+                        note = CASE WHEN excluded.note != '' THEN excluded.note ELSE inbox_reports.note END,
+                        scanned_at = excluded.scanned_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        user_key, platform, final_uid, clean_user, nickname, profile_url,
+                        stage, stage_manual, my_c, th_c, turns,
+                        last_sender, last_msg, final_first_time, final_last_time,
+                        final_chat_days, final_message_dates, final_manual_live, final_manual_coins, dm_locked,
+                        final_ai_score, final_ai_reason, final_note, final_actor, scanned_at, now_iso,
+                    ),
+                )
+                saved += 1
+
+                if sync_crm and final_uid and (my_c > 0 or stage in ("sent_no_reply", "replied_waiting", "chatting", "close_bond")):
+                    existing_crm = self._conn.execute(
+                        "SELECT contacted, contacted_by, contacted_at, note FROM crm_contacts WHERE user_id = ?",
+                        (final_uid,),
+                    ).fetchone()
+                    if not existing_crm or not existing_crm["contacted"]:
+                        self._conn.execute(
+                            """
+                            INSERT INTO crm_contacts (
+                                user_id, username, nickname, profile_url, contacted,
+                                contacted_by, contacted_at, note, updated_at
+                            ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+                            ON CONFLICT(user_id) DO UPDATE SET
+                                contacted = 1,
+                                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE crm_contacts.username END,
+                                nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE crm_contacts.nickname END,
+                                profile_url = CASE WHEN excluded.profile_url != '' THEN excluded.profile_url ELSE crm_contacts.profile_url END,
+                                contacted_by = CASE WHEN COALESCE(crm_contacts.contacted_by, '') = '' THEN excluded.contacted_by ELSE crm_contacts.contacted_by END,
+                                contacted_at = CASE WHEN COALESCE(crm_contacts.contacted_at, '') = '' THEN excluded.contacted_at ELSE crm_contacts.contacted_at END,
+                                updated_at = excluded.updated_at
+                            """,
+                            (final_uid, clean_user, nickname, profile_url, final_actor, scanned_at, final_note, now_iso),
+                        )
+            self._conn.commit()
+
+        result = self.fetch_inbox_report(own_idols=own_idols, limit=500)
+        result["saved"] = saved
+        return result
+
+    def clear_inbox_reports(self) -> int:
+        self._ensure_inbox_reports_table()
+        with _PROFILE_WRITE_LOCK:
+            cur = self._conn.execute("DELETE FROM inbox_reports")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def update_inbox_report_item(
+        self,
+        user_key: str,
+        stage: Optional[str] = None,
+        note: Optional[str] = None,
+        first_message_time: Optional[str] = None,
+        last_message_time: Optional[str] = None,
+        manual_entered_live: Optional[int] = None,
+        manual_coins: Optional[int] = None,
+        actor: str = "admin",
+    ) -> bool:
+        self._ensure_inbox_reports_table()
+        key = str(user_key or "").strip()
+        if not key:
+            return False
+        valid_stages = {
+            "sent_no_reply",
+            "replied_waiting",
+            "need_reply",
+            "chatting",
+            "close_bond",
+            "dm_locked",
+            "new_unclassified",
+        }
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        with _PROFILE_WRITE_LOCK:
+            row = self._conn.execute("SELECT * FROM inbox_reports WHERE user_key = ?", (key,)).fetchone()
+            if not row:
+                return False
+            new_stage = str(row["stage"])
+            new_manual = int(row["stage_manual"] or 0)
+            if stage is not None:
+                st_clean = str(stage).strip().lower()
+                if st_clean == "auto":
+                    new_stage = self.classify_inbox_stage(
+                        my_msg_count=int(row["my_msg_count"] or 0),
+                        their_msg_count=int(row["their_msg_count"] or 0),
+                        turn_count=int(row["turn_count"] or 0),
+                        last_sender=str(row["last_sender"] or ""),
+                        dm_locked=bool(row["dm_locked"]),
+                        ai_bond_score=row["ai_bond_score"],
+                    )
+                    new_manual = 0
+                elif st_clean in valid_stages:
+                    new_stage = st_clean
+                    new_manual = 1
+            new_note = str(row["note"] or "") if note is None else str(note).strip()
+            new_first_t = str(row["first_message_time"] or "") if first_message_time is None else str(first_message_time).strip()[:60]
+            new_last_t = str(row["last_message_time"] or "") if last_message_time is None else str(last_message_time).strip()[:60]
+            new_coins = int(row["manual_coins"] or 0) if manual_coins is None else max(0, int(manual_coins))
+            new_live = int(row["manual_entered_live"] or 0) if manual_entered_live is None else max(0, int(manual_entered_live))
+            if manual_coins is not None and new_coins > 0 and manual_entered_live is None and new_live == 0:
+                new_live = 1
+            self._conn.execute(
+                "UPDATE inbox_reports SET stage = ?, stage_manual = ?, note = ?, first_message_time = ?, last_message_time = ?, manual_entered_live = ?, manual_coins = ?, updated_at = ? WHERE user_key = ?",
+                (new_stage, new_manual, new_note, new_first_t, new_last_t, new_live, new_coins, now_iso, key),
+            )
+            uid = str(row["user_id"] or "").strip()
+            if note is not None and uid:
+                self._conn.execute(
+                    """
+                    INSERT INTO crm_contacts (user_id, username, nickname, profile_url, contacted, contacted_by, contacted_at, note, updated_at)
+                    VALUES (?, ?, ?, ?, 0, ?, '', ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at
+                    """,
+                    (uid, str(row["username"] or ""), str(row["nickname"] or ""), str(row["profile_url"] or ""), actor, new_note, now_iso),
+                )
+            self._conn.commit()
+        return True
+
+    @staticmethod
+    def _extract_ymd(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+        if m_iso:
+            return m_iso.group(1)
+        m_vn = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+        if m_vn:
+            return f"{m_vn.group(3)}-{int(m_vn.group(2)):02d}-{int(m_vn.group(1)):02d}"
+        return ""
+
+    @classmethod
+    def _merge_message_dates(cls, raw_dates, first_time: str = "", last_time: str = "", existing_dates: str = "") -> list[str]:
+        found: set[str] = set()
+        sources = []
+        if isinstance(raw_dates, (list, tuple, set)):
+            sources.extend(str(x) for x in raw_dates)
+        elif raw_dates:
+            sources.extend(re.split(r"[,\s;]+", str(raw_dates)))
+        if existing_dates:
+            sources.extend(re.split(r"[,\s;]+", str(existing_dates)))
+        for s in sources:
+            ymd = cls._extract_ymd(s)
+            if ymd:
+                found.add(ymd)
+        for edge in (first_time, last_time):
+            ymd = cls._extract_ymd(edge)
+            if ymd:
+                found.add(ymd)
+        return sorted(found)
+
+    @classmethod
+    def _pick_boundary_time(cls, new_t: str, old_t: str, pick_min: bool = True) -> str:
+        nt = str(new_t or "").strip()[:60]
+        ot = str(old_t or "").strip()[:60]
+        if not nt:
+            return ot
+        if not ot:
+            return nt
+        n_ymd = cls._extract_ymd(nt)
+        o_ymd = cls._extract_ymd(ot)
+        if n_ymd and not o_ymd:
+            return nt
+        if o_ymd and not n_ymd:
+            return ot
+        d_new = cls._parse_iso_dt_safe(nt)
+        d_old = cls._parse_iso_dt_safe(ot)
+        if d_new and d_old:
+            return (nt if d_new <= d_old else ot) if pick_min else (nt if d_new >= d_old else ot)
+        return nt
+
+    @staticmethod
+    def _parse_iso_dt_safe(raw: str) -> Optional[datetime]:
+        s = str(raw or "").strip()
+        if not s or len(s) < 10:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        s = s.replace(" ", "T")
+        try:
+            dt = datetime.fromisoformat(s[:25] if len(s) > 25 else s)
+            return dt.replace(tzinfo=None)
+        except Exception:
+            try:
+                return datetime.strptime(s[:10], "%Y-%m-%d")
+            except Exception:
+                return None
+
+    @classmethod
+    def _format_speed_delta(cls, start_iso: str, end_iso: str) -> str:
+        d1 = cls._parse_iso_dt_safe(start_iso)
+        d2 = cls._parse_iso_dt_safe(end_iso)
+        if not d1 or not d2:
+            return ""
+        diff_sec = int((d2 - d1).total_seconds())
+        if diff_sec < 0:
+            return ""
+        if diff_sec < 60:
+            return "< 1 phút"
+        if diff_sec < 3600:
+            return f"{diff_sec // 60} phút"
+        if diff_sec < 86400:
+            return f"{diff_sec // 3600} giờ"
+        return f"{diff_sec // 86400} ngày"
+
+    @staticmethod
+    def compute_inbox_care_metrics(item: dict) -> dict:
+        my_c = max(0, int(item.get("my_msg_count") or 0))
+        th_c = max(0, int(item.get("their_msg_count") or 0))
+        turns = max(0, int(item.get("turn_count") or 0))
+        stage = str(item.get("stage") or "new_unclassified")
+        total_coins = max(0, int(item.get("total_coins") or 0))
+        coins_after = max(0, int(item.get("coins_after_contact") or 0))
+        entered_own = bool(item.get("entered_own_live"))
+        entered_live = bool(item.get("entered_live"))
+        need_reply = bool(item.get("need_reply"))
+        raw_ai = item.get("ai_bond_score")
+        ai_score = int(raw_ai) if raw_ai is not None and str(raw_ai).strip() != "" else None
+
+        # Deterministic intimacy score (0..100)
+        if stage == "dm_locked":
+            beh_score = 0
+        else:
+            beh_score = 0
+            if my_c > 0:
+                beh_score += 8
+            if th_c > 0:
+                beh_score += 18
+            beh_score += min(32, turns * 4)
+            beh_score += min(18, th_c * 2)
+            if my_c > 0 and th_c > 0:
+                balance = min(my_c, th_c) / max(my_c, th_c)
+                beh_score += round(balance * 10)
+            if entered_own:
+                beh_score += 10
+            elif entered_live:
+                beh_score += 4
+            if coins_after > 0:
+                beh_score += 12
+            elif total_coins > 0:
+                beh_score += 6
+            beh_score = min(100, beh_score)
+
+        bond_score = round(beh_score * 0.5 + ai_score * 0.5) if ai_score is not None else beh_score
+        bond_score = max(0, min(100, int(bond_score)))
+
+        if bond_score >= 85:
+            bond_tier, bond_label = "vip_soulmate", "Tri kỷ / VIP"
+        elif bond_score >= 70:
+            bond_tier, bond_label = "close", "Thân thiết"
+        elif bond_score >= 50:
+            bond_tier, bond_label = "warm", "Ấm / Hợp gu"
+        elif bond_score >= 25:
+            bond_tier, bond_label = "warming", "Mới quen"
+        else:
+            bond_tier, bond_label = "cold", "Lạnh"
+
+        stage_progress_map = {
+            "new_unclassified": 5,
+            "dm_locked": 10,
+            "sent_no_reply": 25,
+            "replied_waiting": 50,
+            "need_reply": 55,
+            "chatting": 70,
+            "close_bond": 85,
+        }
+        care_progress = stage_progress_map.get(stage, 10)
+        if entered_own:
+            care_progress += 10
+        elif entered_live:
+            care_progress += 4
+        if coins_after > 0:
+            care_progress = 100
+        care_progress = min(100, care_progress)
+
+        if stage == "dm_locked":
+            next_action = "Tìm IG/TG ở Bio"
+        elif need_reply:
+            next_action = "Trả lời khách ngay"
+        elif stage == "close_bond" and coins_after == 0:
+            next_action = "Rủ vào live mình"
+        elif stage == "close_bond":
+            next_action = "Chăm VIP sát"
+        elif stage == "chatting":
+            next_action = "Giữ nhiệt, hỏi thăm"
+        elif stage == "replied_waiting":
+            next_action = "Chờ rep / nhắn bồi"
+        elif stage == "sent_no_reply":
+            next_action = "Chờ rep (nhắc sau 24h)"
+        else:
+            next_action = "Mở DM kiểm tra"
+
+        raw_dates = item.get("message_dates")
+        if isinstance(raw_dates, (list, tuple, set)):
+            dates_list = sorted({str(x).strip()[:10] for x in raw_dates if len(str(x).strip()) >= 10})
+        else:
+            dates_list = sorted({x.strip()[:10] for x in str(raw_dates or "").split(",") if len(x.strip()) >= 10})
+        chat_days_count = max(
+            int(item.get("chat_days_count") or 0),
+            len(dates_list),
+            1 if (str(item.get("first_message_time") or "").strip() and (my_c + th_c) > 0) else 0,
+        )
+        active_days = max(0, int(item.get("active_days") or 0))
+        gifter_level = max(0, int(item.get("gifter_level") or 0))
+        total_msgs = my_c + th_c
+
+        # Hardness / VIP loyalty score (0..100)
+        hardness = 0
+        if total_coins >= 5000:
+            hardness += 45
+        elif total_coins >= 1000:
+            hardness += 35
+        elif total_coins >= 200:
+            hardness += 22
+        elif total_coins > 0:
+            hardness += 12
+        hardness += min(18, active_days * 6)
+        if gifter_level >= 32:
+            hardness += 15
+        elif gifter_level >= 28:
+            hardness += 10
+        elif gifter_level >= 20:
+            hardness += 5
+        hardness += min(14, chat_days_count * 5)
+        hardness += min(12, th_c)
+        if entered_own:
+            hardness += 8
+        if coins_after > 0:
+            hardness += 10
+        hardness_score = max(0, min(100, int(round(hardness * 0.7 + bond_score * 0.3))))
+
+        if (
+            total_coins >= 1000
+            or (active_days >= 2 and total_coins > 0)
+            or (gifter_level >= 28 and th_c >= 5)
+            or (th_c >= 12 and turns >= 10 and chat_days_count >= 2)
+        ):
+            customer_tier, customer_tier_label = "khach_cung", "💎 User Cứng / Ruột"
+        elif bond_score >= 65 or total_msgs >= 14 or turns >= 6:
+            customer_tier, customer_tier_label = "than_thiet", "💖 Thân thiết / Nhắn nhiều"
+        elif th_c > 0 or total_coins > 0:
+            customer_tier, customer_tier_label = "tiem_nang", "🌱 Đang lên / Ấm"
+        else:
+            customer_tier, customer_tier_label = "lanh_im", "❄️ Lạnh / Ít rep"
+
+        return {
+            "bond_score": bond_score,
+            "bond_tier": bond_tier,
+            "bond_label": bond_label,
+            "care_progress": care_progress,
+            "next_action": next_action,
+            "total_msgs": total_msgs,
+            "chat_days_count": chat_days_count,
+            "message_dates": dates_list,
+            "hardness_score": hardness_score,
+            "customer_tier": customer_tier,
+            "customer_tier_label": customer_tier_label,
+        }
+
+    def fetch_inbox_report(
+        self,
+        stage: str = "all",
+        customer_tier: str = "all",
+        search: str = "",
+        own_idols: Optional[str] = None,
+        only_gifted: bool = False,
+        only_need_reply: bool = False,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        sort_by: str = "coins",
+        limit: int = 500,
+    ) -> dict:
+        self._ensure_inbox_reports_table()
+        own_set = self._parse_own_idols_set(own_idols)
+        by_uid, by_username, by_nickname, extras = self._build_inbox_lookup_maps()
+        gift_stats = extras["gift_stats"]
+        gp_map = extras["gp_map"]
+        crm_map = extras["crm_map"]
+
+        raw_rows = self._conn.execute(
+            "SELECT * FROM inbox_reports ORDER BY updated_at DESC"
+        ).fetchall()
+
+        stage_counts: dict[str, int] = {
+            "sent_no_reply": 0,
+            "replied_waiting": 0,
+            "need_reply": 0,
+            "chatting": 0,
+            "close_bond": 0,
+            "dm_locked": 0,
+            "new_unclassified": 0,
+        }
+        stage_coins: dict[str, int] = {k: 0 for k in stage_counts}
+        bond_dist: dict[str, int] = {
+            "vip_soulmate": 0,
+            "close": 0,
+            "warm": 0,
+            "warming": 0,
+            "cold": 0,
+        }
+        tier_counts: dict[str, int] = {
+            "khach_cung": 0,
+            "than_thiet": 0,
+            "tiem_nang": 0,
+            "lanh_im": 0,
+        }
+        tier_coins: dict[str, int] = {k: 0 for k in tier_counts}
+        daily_map: dict[str, dict] = {}
+        enriched_all: list[dict] = []
+        entered_live_count = 0
+        entered_own_live_count = 0
+        gifted_count = 0
+        total_coins_all = 0
+        total_coins_after_contact = 0
+        need_reply_total = 0
+        bond_sum = 0
+        care_sum = 0
+
+        for r in raw_rows:
+            item = dict(r)
+            uname = str(item.get("username") or "").strip().lstrip("@").lower()
+            nick = str(item.get("nickname") or "").strip()
+            uid = str(item.get("user_id") or "").strip()
+
+            base_match = (
+                by_uid.get(uid)
+                or (by_username.get(uname) if uname else None)
+                or (by_nickname.get(nick.lower()) if nick and len(nick) >= 2 else None)
+            )
+            if not uid and base_match:
+                uid = str(base_match.get("user_id") or "").strip()
+                item["user_id"] = uid
+
+            gp = gp_map.get(uid) if uid else None
+            gs = gift_stats.get(uid) if uid else None
+            crm = crm_map.get(uid) if uid else None
+
+            if not uname and base_match:
+                uname = str(base_match.get("username") or "").strip().lstrip("@").lower()
+                item["username"] = uname
+
+            idols_set: set[str] = set()
+            if gs:
+                idols_set.update(gs["idols"])
+            if base_match and base_match.get("idol_username"):
+                for tok in str(base_match.get("idol_username") or "").split(","):
+                    t = tok.strip().lstrip("@").lower()
+                    if t:
+                        idols_set.add(t)
+
+            manual_live_val = int(item.get("manual_entered_live") or 0)
+            manual_coins_val = max(0, int(item.get("manual_coins") or 0))
+            if manual_coins_val > 0 and manual_live_val == 0:
+                manual_live_val = 1
+
+            # Đã vào live & Xu vào live hoàn toàn tính từ dữ liệu user tự nhập
+            entered_live = manual_live_val > 0
+            entered_own_live = manual_live_val >= 2
+            db_total_coins = int(gs["total_coins"]) if gs else 0
+            total_coins = manual_coins_val
+            total_drops = int(gs["total_drops"]) if gs else 0
+            gifts_summary = ""
+            if gs and gs["gift_map"]:
+                top_g = sorted(gs["gift_map"].items(), key=lambda kv: kv[1][1], reverse=True)[:4]
+                gifts_summary = ", ".join(f"{name} x{qty}" for name, (qty, _) in top_g)
+
+            contacted_at = str(crm.get("contacted_at") or "") if crm else ""
+            coins_after = manual_coins_val if manual_coins_val > 0 else 0
+            drops_after = 0
+            ref_contact_dt = str(item.get("first_message_time") or contacted_at or "")
+
+            caught_candidates = [
+                str((base_match or {}).get("first_seen_at") or ""),
+                str((gs or {}).get("first_gift_at") or ""),
+            ]
+            caught_candidates = [x for x in caught_candidates if x]
+            user_first_seen_at = min(caught_candidates) if caught_candidates else ""
+
+            live_last_candidates = [
+                str((base_match or {}).get("last_seen_at") or ""),
+                str((gs or {}).get("last_gift_at") or ""),
+            ]
+            live_last_candidates = [x for x in live_last_candidates if x]
+            last_live_at = max(live_last_candidates) if live_last_candidates else ""
+
+            need_reply = str(item.get("last_sender") or "") == "them" and int(item.get("their_msg_count") or 0) > 0
+
+            item["username"] = uname
+            item["profile_url"] = item.get("profile_url") or (
+                f"https://www.tiktok.com/@{uname}" if uname else ""
+            )
+            item["avatar_url"] = (
+                (gp or {}).get("avatar_url")
+                or (base_match or {}).get("avatar_url")
+                or (gs or {}).get("avatar_url")
+                or ""
+            )
+            item["gifter_level"] = (
+                (gp or {}).get("gifter_level")
+                if (gp and gp.get("gifter_level") is not None)
+                else (base_match or {}).get("gifter_level")
+            )
+            item["detected_country"] = (
+                (gp or {}).get("detected_country")
+                or (base_match or {}).get("detected_country")
+                or (gs or {}).get("detected_country")
+                or ""
+            )
+            item["gender"] = (gp or {}).get("gender") or (base_match or {}).get("gender") or "unknown"
+            item["contact_in_bio"] = (gp or {}).get("contact_in_bio") or (base_match or {}).get("contact_in_bio") or ""
+            item["manual_entered_live"] = manual_live_val
+            item["manual_coins"] = manual_coins_val
+            item["db_total_coins"] = db_total_coins
+            item["total_coins"] = total_coins
+            item["total_drops"] = total_drops
+            item["est_usd"] = round(total_coins * 0.005, 2)
+            item["biggest_gift"] = gs["biggest_gift"] if gs else ""
+            item["gifts_summary"] = gifts_summary
+            item["last_gift_at"] = gs["last_gift_at"] if gs else ""
+            item["user_first_seen_at"] = user_first_seen_at
+            item["last_live_at"] = last_live_at
+            item["contact_speed_label"] = self._format_speed_delta(user_first_seen_at, ref_contact_dt)
+            item["idols"] = ", ".join(sorted(idols_set))
+            item["entered_live"] = entered_live
+            item["entered_own_live"] = entered_own_live
+            item["coins_after_contact"] = coins_after
+            item["drops_after_contact"] = drops_after
+            item["contacted_at"] = contacted_at
+            item["need_reply"] = need_reply
+            item["matched_db"] = bool(uid)
+
+            active_days_set: set[str] = set()
+            if gs:
+                for sent_at, _c, _i in gs["gift_events"]:
+                    d_ymd = self._extract_ymd(sent_at)
+                    if d_ymd:
+                        active_days_set.add(d_ymd)
+            for dt_cand in (user_first_seen_at, last_live_at):
+                d_ymd = self._extract_ymd(dt_cand)
+                if d_ymd:
+                    active_days_set.add(d_ymd)
+            item["active_days"] = len(active_days_set)
+
+            merged_msg_dates = self._merge_message_dates(
+                item.get("message_dates"),
+                str(item.get("first_message_time") or ""),
+                str(item.get("last_message_time") or ""),
+            )
+            item["message_dates"] = merged_msg_dates
+            item["chat_days_count"] = max(int(item.get("chat_days_count") or 0), len(merged_msg_dates))
+
+            st_key = str(item.get("stage") or "new_unclassified")
+            if st_key not in stage_counts:
+                st_key = "new_unclassified"
+                item["stage"] = st_key
+
+            metrics = self.compute_inbox_care_metrics(item)
+            item.update(metrics)
+
+            stage_counts[st_key] += 1
+            stage_coins[st_key] += total_coins
+            bond_dist[item["bond_tier"]] = bond_dist.get(item["bond_tier"], 0) + 1
+            c_tier = item["customer_tier"]
+            tier_counts[c_tier] = tier_counts.get(c_tier, 0) + 1
+            tier_coins[c_tier] = tier_coins.get(c_tier, 0) + total_coins
+            bond_sum += int(item["bond_score"])
+            care_sum += int(item["care_progress"])
+            if entered_live:
+                entered_live_count += 1
+            if entered_own_live:
+                entered_own_live_count += 1
+            if total_coins > 0:
+                gifted_count += 1
+                total_coins_all += total_coins
+            total_coins_after_contact += coins_after
+            if need_reply:
+                need_reply_total += 1
+
+            # Daily timeline bucket
+            msg_day = (
+                self._extract_ymd(item.get("first_message_time") or "")
+                or self._extract_ymd(contacted_at)
+                or self._extract_ymd(item.get("scanned_at") or "")
+            )
+            if msg_day:
+                slot = daily_map.setdefault(msg_day, {"date": msg_day, "caught_count": 0, "messaged_count": 0, "gifted_coins": 0})
+                if int(item.get("my_msg_count") or 0) > 0:
+                    slot["messaged_count"] += 1
+                slot["gifted_coins"] += total_coins
+            caught_day = self._extract_ymd(user_first_seen_at)
+            if caught_day:
+                slot_c = daily_map.setdefault(caught_day, {"date": caught_day, "caught_count": 0, "messaged_count": 0, "gifted_coins": 0})
+                slot_c["caught_count"] += 1
+
+            enriched_all.append(item)
+
+        # Auto-heal polluted duplicate nicknames (e.g. pinned left-sidebar name repeated across >=4 distinct @usernames)
+        nick_to_users: dict[str, set[str]] = {}
+        for it in enriched_all:
+            n_low = str(it.get("nickname") or "").strip().lower()
+            u_low = str(it.get("username") or "").strip().lower()
+            if n_low and u_low:
+                nick_to_users.setdefault(n_low, set()).add(u_low)
+        polluted_nicks = {n for n, us in nick_to_users.items() if len(us) >= 4}
+        if polluted_nicks:
+            for it in enriched_all:
+                n_low = str(it.get("nickname") or "").strip().lower()
+                u_low = str(it.get("username") or "").strip().lower()
+                if n_low in polluted_nicks:
+                    tokens = [t for t in n_low.replace("_", " ").replace(".", " ").split() if len(t) >= 3]
+                    if not (u_low and any(t in u_low for t in tokens)):
+                        uid = str(it.get("user_id") or "").strip()
+                        real_match = by_uid.get(uid) if uid else None
+                        real_nick = str((real_match or {}).get("nickname") or "").strip()
+                        it["nickname"] = real_nick if (real_nick and real_nick.lower() not in polluted_nicks) else ""
+
+        # Apply filters
+        st_filter = str(stage or "all").strip().lower()
+        tier_filter = str(customer_tier or "all").strip().lower()
+        q = str(search or "").strip().lower().lstrip("@")
+        df = str(date_from or "").strip()[:10]
+        dt = str(date_to or "").strip()[:10]
+        filtered: list[dict] = []
+        for it in enriched_all:
+            if st_filter != "all" and it["stage"] != st_filter:
+                continue
+            if tier_filter != "all":
+                if tier_filter == "heavy_chat":
+                    if int(it.get("total_msgs") or 0) < 10 and int(it.get("their_msg_count") or 0) < 6:
+                        continue
+                elif tier_filter == "cung_or_than":
+                    if it.get("customer_tier") not in ("khach_cung", "than_thiet"):
+                        continue
+                elif it.get("customer_tier") != tier_filter:
+                    continue
+            if only_gifted and int(it.get("total_coins") or 0) <= 0:
+                continue
+            if only_need_reply and not it.get("need_reply"):
+                continue
+            if df or dt:
+                all_days = list(it.get("message_dates") or [])
+                fallback_day = (
+                    self._extract_ymd(it.get("first_message_time") or "")
+                    or self._extract_ymd(it.get("last_message_time") or "")
+                    or self._extract_ymd(it.get("contacted_at") or "")
+                    or self._extract_ymd(it.get("user_first_seen_at") or "")
+                    or self._extract_ymd(it.get("scanned_at") or "")
+                )
+                if fallback_day and fallback_day not in all_days:
+                    all_days.append(fallback_day)
+                if all_days:
+                    if not any((not df or d >= df) and (not dt or d <= dt) for d in all_days):
+                        continue
+            if q:
+                hay = " ".join([
+                    str(it.get("username") or ""),
+                    str(it.get("nickname") or ""),
+                    str(it.get("last_message") or ""),
+                    str(it.get("note") or ""),
+                    str(it.get("gifts_summary") or ""),
+                    str(it.get("idols") or ""),
+                    str(it.get("bond_label") or ""),
+                    str(it.get("customer_tier_label") or ""),
+                    str(it.get("next_action") or ""),
+                ]).lower()
+                if q not in hay:
+                    continue
+            filtered.append(it)
+
+        s_by = str(sort_by or "coins").strip().lower()
+        if s_by == "hardness":
+            filtered.sort(key=lambda x: (int(x.get("hardness_score") or 0), int(x.get("total_coins") or 0), int(x.get("total_msgs") or 0)), reverse=True)
+        elif s_by == "messages":
+            filtered.sort(key=lambda x: (int(x.get("total_msgs") or 0), int(x.get("chat_days_count") or 0), int(x.get("bond_score") or 0)), reverse=True)
+        elif s_by == "days":
+            filtered.sort(key=lambda x: (int(x.get("chat_days_count") or 0), int(x.get("total_msgs") or 0), int(x.get("total_coins") or 0)), reverse=True)
+        elif s_by == "bond":
+            filtered.sort(key=lambda x: (int(x.get("bond_score") or 0), int(x.get("total_coins") or 0)), reverse=True)
+        elif s_by == "care":
+            filtered.sort(key=lambda x: (int(x.get("care_progress") or 0), int(x.get("bond_score") or 0)), reverse=True)
+        elif s_by == "recent":
+            filtered.sort(key=lambda x: str(x.get("last_message_time") or x.get("updated_at") or ""), reverse=True)
+        elif s_by == "caught":
+            filtered.sort(key=lambda x: str(x.get("user_first_seen_at") or ""), reverse=True)
+        else:
+            filtered.sort(key=lambda x: (int(x.get("total_coins") or 0), int(x.get("hardness_score") or 0), int(x.get("bond_score") or 0), str(x.get("updated_at") or "")), reverse=True)
+
+        total_scanned = len(enriched_all)
+        total_messaged = sum(1 for x in enriched_all if int(x.get("my_msg_count") or 0) > 0)
+        replied_count = stage_counts["replied_waiting"] + stage_counts["need_reply"] + stage_counts["chatting"] + stage_counts["close_bond"]
+        active_chat_count = stage_counts["chatting"] + stage_counts["close_bond"]
+        close_count = stage_counts["close_bond"]
+        denom_msg = max(1, total_messaged)
+        denom_all = max(1, total_scanned)
+
+        funnel = [
+            {"key": "messaged", "label": "Tin nhắn", "count": total_messaged, "pct": round(total_messaged * 100 / denom_all, 1)},
+            {"key": "replied", "label": "Có phản hồi", "count": replied_count, "pct": round(replied_count * 100 / denom_msg, 1)},
+            {"key": "active", "label": "Đang nói chuyện+", "count": active_chat_count, "pct": round(active_chat_count * 100 / denom_msg, 1)},
+            {"key": "close", "label": "Đang thân thiết", "count": close_count, "pct": round(close_count * 100 / denom_msg, 1)},
+            {"key": "live", "label": "Đã vào Live", "count": entered_live_count, "pct": round(entered_live_count * 100 / denom_msg, 1)},
+            {"key": "gifted", "label": "Tặng xu vào Live", "count": gifted_count, "pct": round(gifted_count * 100 / denom_msg, 1)},
+        ]
+        daily_stats = sorted(daily_map.values(), key=lambda x: x["date"])[-14:]
+
+        return {
+            "total": total_scanned,
+            "filtered_total": len(filtered),
+            "summary": {
+                "total_scanned": total_scanned,
+                "total_messaged": total_messaged,
+                "replied_count": replied_count,
+                "active_chat_count": active_chat_count,
+                "close_count": close_count,
+                "need_reply_total": need_reply_total,
+                "entered_live_count": entered_live_count,
+                "entered_own_live_count": entered_own_live_count,
+                "gifted_count": gifted_count,
+                "total_coins": total_coins_all,
+                "total_est_usd": round(total_coins_all * 0.005, 2),
+                "total_coins_after_contact": total_coins_after_contact,
+                "avg_bond_score": round(bond_sum / denom_all, 1),
+                "avg_care_progress": round(care_sum / denom_all, 1),
+                "reply_rate_pct": round(replied_count * 100 / denom_msg, 1),
+                "active_rate_pct": round(active_chat_count * 100 / denom_msg, 1),
+                "close_rate_pct": round(close_count * 100 / denom_msg, 1),
+                "live_rate_pct": round(entered_live_count * 100 / denom_msg, 1),
+                "gift_rate_pct": round(gifted_count * 100 / denom_msg, 1),
+                "stage_counts": stage_counts,
+                "stage_coins": stage_coins,
+                "tier_counts": tier_counts,
+                "tier_coins": tier_coins,
+                "bond_distribution": bond_dist,
+                "funnel": funnel,
+                "daily_stats": daily_stats,
+            },
+            "items": filtered[: max(1, min(int(limit or 500), 2000))],
+        }
 
     def save_whale_ai_insight(self, user_id: str, insight: dict) -> dict:
         uid = str(user_id or "").strip()
